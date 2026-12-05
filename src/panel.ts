@@ -30,6 +30,13 @@ import { readWorkspaceTeams } from './team-config.js'
 import { definedRoleNames } from './team-view.js'
 import type { LogEntry } from './turn-log.js'
 import type { BackendUsage, UsageService } from './usage.js'
+import type { AcpEvent } from './event-bus.js'
+import type { EventDelivery, EventSinkDispatcher } from './event-sinks.js'
+import type { WorkflowRuntime } from './workflow-runtime.js'
+import type { WorkflowMemberOutput } from './output-store.js'
+import type { WorkflowCheckpoint } from './workflow-checkpoint.js'
+import type { WorkflowResult } from './workflow-engine.js'
+import { resumeWorkflowFromCheckpoint } from './tools.js'
 
 declare module '@deepseek-ai/dsh-typert-protocol' {
   interface RemoteErrorDetailsMap {
@@ -119,6 +126,19 @@ export interface SessionTeamState {
   readonly definedRoles: readonly string[]
   /** Invalid team files in the same workspace root (id + error summary only). */
   readonly errors?: readonly { readonly id: string; readonly error: string }[]
+}
+
+/** One workflow run as the detail page sees it. */
+export interface WorkflowRunView {
+  readonly runId: string
+  readonly template?: string
+  readonly ownerSessionId?: string
+  readonly status: 'running' | 'completed' | 'failed' | 'aborted' | 'suspended' | 'interrupted' | 'unknown'
+  readonly startedAt?: number
+  readonly endedAt?: number
+  readonly error?: string
+  readonly steps: readonly { readonly id: string; readonly members: readonly { readonly role: string; readonly chatId?: string; readonly outcome?: string }[] }[]
+  readonly pendingAsk?: WorkflowCheckpoint['pendingAsk']
 }
 
 /** What `acpResume/turns` returns. */
@@ -213,6 +233,8 @@ export class AcpResumePanelService extends TypertRemoteService {
       read: sessionId => readSessionPresetFallback(ctx, sessionId),
       restore: sessionId => restoreSessionDispatcherPreset(ctx, sessionId),
     },
+    private readonly workflowRuntime?: WorkflowRuntime,
+    private readonly eventSinks?: EventSinkDispatcher,
   ) {
     super(ctx, PANEL_SERVICE_KEY)
   }
@@ -248,6 +270,182 @@ export class AcpResumePanelService extends TypertRemoteService {
       throw new RemoteError('gateway/bad-request', 'acp-resume: ownerSessionId must be a non-empty string', {})
     }
     return this.pool.listWorkflows(ownerSessionId)
+  }
+
+  /**
+   * Live lifecycle events for one DSH session. The stream starts with the
+   * matching snapshot and then pushes each new event; a client can filter by
+   * `types` on its side.
+   */
+  @Remote({ mode: 'stream' })
+  async *watchEvents(ownerSessionId: string, signal: AbortSignal): AsyncIterable<AcpEvent> {
+    if (this.workflowRuntime === undefined) return
+    if (typeof ownerSessionId !== 'string' || ownerSessionId === '') {
+      throw new RemoteError('gateway/bad-request', 'acp-resume: ownerSessionId must be a non-empty string', {})
+    }
+    yield* this.workflowRuntime.bus.watch({ ownerSessionId }, signal)
+  }
+
+  /**
+   * One run's full state: a running/recent pool entry, or a suspended
+   * checkpoint. `ownerSessionId` narrows the pool search; without it a
+   * suspended checkpoint can still be resolved by run id.
+   */
+  @Remote
+  workflowRun(runId: string, ownerSessionId?: string): WorkflowRunView {
+    if (typeof runId !== 'string' || runId === '') {
+      throw new RemoteError('gateway/bad-request', 'acp-resume: runId must be a non-empty string', {})
+    }
+    if (ownerSessionId !== undefined) {
+      if (typeof ownerSessionId !== 'string' || ownerSessionId === '') {
+        throw new RemoteError('gateway/bad-request', 'acp-resume: ownerSessionId must be a non-empty string when given', {})
+      }
+      const workflows = this.pool.listWorkflows(ownerSessionId)
+      const running = workflows.running.find(run => run.runId === runId)
+      if (running !== undefined) {
+        return {
+          runId,
+          template: running.template,
+          ownerSessionId,
+          status: 'running',
+          startedAt: running.startedAt,
+          steps: running.steps,
+        }
+      }
+      const recent = workflows.recent.find(run => run.runId === runId)
+      if (recent !== undefined) {
+        return {
+          runId,
+          template: recent.template,
+          ownerSessionId,
+          status: recent.status,
+          startedAt: recent.startedAt,
+          ...(recent.endedAt === undefined ? {} : { endedAt: recent.endedAt }),
+          ...(recent.error === undefined ? {} : { error: recent.error }),
+          steps: recent.steps,
+        }
+      }
+    }
+    const checkpoint = this.workflowRuntime?.checkpoints.load(runId)
+    if (checkpoint !== undefined) {
+      return {
+        runId,
+        template: checkpoint.template,
+        ownerSessionId: checkpoint.ownerSessionId,
+        status: 'suspended',
+        startedAt: checkpoint.startedAt,
+        endedAt: checkpoint.updatedAt,
+        steps: checkpoint.done.map(step => ({
+          id: step.id,
+          members: 'results' in step
+            ? Object.entries(step.results).map(([role, value]) => ({ role, ...(typeof value === 'string' ? { outcome: 'completed' } : { outcome: 'failed' }) }))
+            : [],
+        })),
+        pendingAsk: checkpoint.pendingAsk,
+      }
+    }
+    return { runId, status: 'unknown', steps: [] }
+  }
+
+  /** Full untruncated output for one member, or undefined when it was not stored. */
+  @Remote
+  workflowOutput(runId: string, stepId: string, role: string): WorkflowMemberOutput | undefined {
+    if (this.workflowRuntime === undefined) return undefined
+    if (typeof runId !== 'string' || runId === '' || typeof stepId !== 'string' || stepId === '' || typeof role !== 'string' || role === '') {
+      throw new RemoteError('gateway/bad-request', 'acp-resume: runId, stepId and role must be non-empty strings', {})
+    }
+    return this.workflowRuntime.outputs.read(runId, stepId, role)
+  }
+
+  /** Abort a running run, or discard a suspended checkpoint. */
+  @Remote
+  cancelWorkflow(runId: string): { readonly cancelled: boolean } {
+    if (this.workflowRuntime === undefined) return { cancelled: false }
+    if (typeof runId !== 'string' || runId === '') {
+      throw new RemoteError('gateway/bad-request', 'acp-resume: runId must be a non-empty string', {})
+    }
+    const cancelled = this.workflowRuntime.cancel(runId)
+    const checkpoint = this.workflowRuntime.checkpoints.load(runId)
+    if (checkpoint !== undefined) {
+      this.workflowRuntime.checkpoints.remove(runId)
+      this.workflowRuntime.emit({
+        type: 'workflow.finished',
+        ownerSessionId: checkpoint.ownerSessionId,
+        runId,
+        template: checkpoint.template,
+        stepId: checkpoint.pendingAsk.sourceStep,
+        data: { status: 'aborted', reason: 'cancelled by the user' },
+      })
+    }
+    return { cancelled: cancelled || checkpoint !== undefined }
+  }
+
+  /**
+   * Resume a suspended run from the DSH page. The answer is injected into the
+   * checkpoint and the workflow continues; the result is the same JSON shape
+   * as `acp_workflow`.
+   */
+  @Remote
+  async resumeWorkflow(
+    runId: string,
+    gateId: string,
+    action: string,
+    choice: string,
+    text: string,
+    sessionId?: string,
+  ): Promise<WorkflowResult> {
+    if (this.workflowRuntime === undefined) {
+      throw new RemoteError('gateway/bad-request', 'acp-resume: workflow runtime is unavailable', {})
+    }
+    if (typeof runId !== 'string' || runId === '' || typeof gateId !== 'string' || gateId === '') {
+      throw new RemoteError('gateway/bad-request', 'acp-resume: runId and gateId must be non-empty strings', {})
+    }
+    const checkpoint = this.workflowRuntime.checkpoints.load(runId)
+    if (checkpoint === undefined) throw new RemoteError('gateway/bad-request', `acp-resume: workflow ${runId} has no suspended checkpoint`, {})
+    if (checkpoint.pendingAsk.gateId !== gateId) throw new RemoteError('gateway/bad-request', `acp-resume: workflow ${runId} is waiting on a different gate`, {})
+    if (sessionId !== undefined && sessionId !== '' && checkpoint.ownerSessionId !== sessionId) {
+      throw new RemoteError('gateway/bad-request', `acp-resume: workflow ${runId} belongs to another DSH session`, {})
+    }
+    const normalized = action === 'reject' ? 'reject' : action === 'rerun' ? 'rerun' : 'approve'
+    return await resumeWorkflowFromCheckpoint(
+      this.pool,
+      this.workflowRuntime,
+      checkpoint,
+      normalized,
+      typeof choice === 'string' ? choice : '',
+      typeof text === 'string' ? text : '',
+    )
+  }
+
+  /** Webhook sinks and their last delivery, for the integration panel. */
+  @Remote
+  sinks(): readonly { id: string; name?: string; enabled: boolean; url: string; events?: readonly string[]; last?: EventDelivery }[] {
+    return this.eventSinks?.sinksView() ?? []
+  }
+
+  /** Newest webhook deliveries, newest first. */
+  @Remote
+  deliveries(limit: number): readonly EventDelivery[] {
+    if (typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit < 1) {
+      throw new RemoteError('gateway/bad-request', 'acp-resume: limit must be a positive integer', {})
+    }
+    return this.eventSinks?.deliveries(limit) ?? []
+  }
+
+  /** Send one test event to a sink. */
+  @Remote
+  async testSink(sinkId: string): Promise<EventDelivery> {
+    if (this.eventSinks === undefined) throw new RemoteError('gateway/bad-request', 'acp-resume: event sinks are not configured', {})
+    if (typeof sinkId !== 'string' || sinkId === '') throw new RemoteError('gateway/bad-request', 'acp-resume: sinkId must be a non-empty string', {})
+    return await this.eventSinks.testSink(sinkId)
+  }
+
+  /** Re-deliver one recorded event payload. */
+  @Remote
+  async retryDelivery(deliveryId: string): Promise<EventDelivery> {
+    if (this.eventSinks === undefined) throw new RemoteError('gateway/bad-request', 'acp-resume: event sinks are not configured', {})
+    if (typeof deliveryId !== 'string' || deliveryId === '') throw new RemoteError('gateway/bad-request', 'acp-resume: deliveryId must be a non-empty string', {})
+    return await this.eventSinks.retryDelivery(deliveryId)
   }
 
   /**

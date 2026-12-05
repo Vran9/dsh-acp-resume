@@ -13,6 +13,7 @@
 import { appendFileSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { MemberOutcome } from './workflow-record.js'
+import type { PendingAsk } from './workflow-checkpoint.js'
 
 /** Runs kept after a trim. */
 export const RETAINED_RUNS = 50
@@ -27,7 +28,8 @@ export interface WorkflowStepSummary {
   readonly members: readonly { readonly role: string; readonly chatId?: string; readonly outcome?: MemberOutcome }[]
 }
 
-export type WorkflowRunStatus = 'completed' | 'failed' | 'aborted'
+/** A finished run can also be `suspended`: it stopped at an ask boundary and has a checkpoint. */
+export type WorkflowRunStatus = 'completed' | 'failed' | 'aborted' | 'suspended'
 
 interface RunStartLine {
   readonly v: 1
@@ -46,6 +48,7 @@ interface RunEndLine {
   readonly status: WorkflowRunStatus
   readonly error?: string
   readonly steps: readonly WorkflowStepSummary[]
+  readonly pendingAsk?: PendingAsk
 }
 
 type Line = RunStartLine | RunEndLine
@@ -62,6 +65,7 @@ export interface WorkflowRunRecord {
   readonly status: WorkflowRunStatus | 'interrupted'
   readonly error?: string
   readonly steps: readonly WorkflowStepSummary[]
+  readonly pendingAsk?: PendingAsk
 }
 
 /** Safe file stem: anything that could leave the directory is refused. */
@@ -95,8 +99,8 @@ export class WorkflowLog {
     this.append(ownerSessionId, { v: 1, kind: 'run-start', runId, template, startedAt, ...(jobId === undefined ? {} : { jobId }) })
   }
 
-  appendRunEnd(ownerSessionId: string, runId: string, at: number, status: WorkflowRunStatus, steps: readonly WorkflowStepSummary[], error?: string): void {
-    this.append(ownerSessionId, { v: 1, kind: 'run-end', runId, at, status, steps, ...(error === undefined ? {} : { error }) })
+  appendRunEnd(ownerSessionId: string, runId: string, at: number, status: WorkflowRunStatus, steps: readonly WorkflowStepSummary[], error?: string, pendingAsk?: PendingAsk): void {
+    this.append(ownerSessionId, { v: 1, kind: 'run-end', runId, at, status, steps, ...(error === undefined ? {} : { error }), ...(pendingAsk === undefined ? {} : { pendingAsk }) })
   }
 
   /**
@@ -120,6 +124,7 @@ export class WorkflowLog {
         status: end?.status ?? 'interrupted',
         ...(end?.error === undefined ? {} : { error: end.error }),
         steps: end?.steps ?? [],
+        ...(end?.pendingAsk === undefined ? {} : { pendingAsk: end.pendingAsk }),
       })
     }
     return runs.reverse().slice(0, limit)

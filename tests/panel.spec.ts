@@ -103,7 +103,12 @@ describe('AcpResumePanelService', () => {
     const { pool } = makePool()
     const { panel } = await mountPanel(pool)
     expect(panel.typertRemote.namespace).toBe('acpResume')
-    expect(remoteMethods(panel).map(m => m.exportName ?? m.method).sort()).toEqual(['backends', 'chatOptions', 'checkBackends', 'close', 'list', 'presetStatus', 'purge', 'restoreDispatcher', 'setChatEffort', 'setChatModel', 'setTeam', 'teamRoles', 'teamState', 'turn', 'turns', 'usage', 'watch', 'workflows'])
+    expect(remoteMethods(panel).map(m => m.exportName ?? m.method).sort()).toEqual([
+      'backends', 'cancelWorkflow', 'chatOptions', 'checkBackends', 'close', 'deliveries', 'list',
+      'presetStatus', 'purge', 'restoreDispatcher', 'resumeWorkflow', 'retryDelivery', 'setChatEffort', 'setChatModel',
+      'setTeam', 'sinks', 'teamRoles', 'teamState', 'testSink', 'turn', 'turns', 'usage', 'watch',
+      'watchEvents', 'workflowOutput', 'workflowRun', 'workflows',
+    ])
   })
 
   it('reads readiness with no chats and calls the probe only for the explicit check', async () => {

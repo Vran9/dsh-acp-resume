@@ -250,6 +250,7 @@ export interface PanelRunningWorkflow {
   readonly startedAt: number
   readonly jobId?: string
   readonly currentStep?: string
+  readonly status?: 'running' | 'suspended'
   readonly steps: readonly PanelWorkflowStep[]
 }
 
@@ -259,8 +260,18 @@ export interface PanelWorkflowRun {
   readonly template: string
   readonly startedAt: number
   readonly endedAt?: number
-  readonly status: 'completed' | 'failed' | 'aborted' | 'interrupted'
+  readonly status: 'completed' | 'failed' | 'aborted' | 'suspended' | 'interrupted'
   readonly error?: string
+  readonly pendingAsk?: {
+    readonly gateId: string
+    readonly title: string
+    readonly text: string
+    readonly options: readonly string[]
+    readonly recommend?: number
+    readonly allowFreeText?: boolean
+    readonly about?: string
+    readonly key?: string
+  }
   readonly steps: readonly PanelWorkflowStep[]
 }
 

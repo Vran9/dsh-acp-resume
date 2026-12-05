@@ -49,19 +49,51 @@ export interface RoleBlueprint {
   readonly summary?: string
   /** First message sent to a freshly provisioned chat, for the role ITSELF (its full brief); absent means none. */
   readonly seeding?: string
+  /** Free-form JSON metadata carried through events and checkpoints; the plugin never interprets it. */
+  readonly meta?: Readonly<Record<string, unknown>>
 }
 
 /** A role in a parallel step, optionally with its own prompt. */
 export interface RoleRef {
   readonly role: string
   readonly prompt?: string
+  readonly meta?: Readonly<Record<string, unknown>>
 }
+
+/** When a completed step asks the caller before continuing. */
+export type AskPolicy = 'never' | 'auto' | 'required'
+
+/** Declarative ask gate configuration for a step (supports `{param}` placeholders). */
+export interface AskConfig {
+  readonly policy: AskPolicy
+  readonly title?: string
+  readonly text?: string
+  readonly options?: readonly string[]
+  readonly recommend?: number
+  readonly allowFreeText?: boolean
+  readonly about?: string
+  readonly key?: string
+}
+
+/** Step ask declaration: shorthand policy or full AskConfig object. */
+export type StepAsk = AskPolicy | AskConfig
+
+/** Whether one failed member stops the whole run. */
+export type StepErrorPolicy = 'continue' | 'fail_fast'
 
 /** Run every listed role at once; consecutive steps run in order. */
 export interface ParallelStep {
   readonly id: string
   readonly parallel: readonly RoleRef[]
   readonly prompt?: string
+  /** Optional display title for the DSH workflow card. */
+  readonly title?: string
+  /** Free-form JSON metadata carried through events and checkpoints. */
+  readonly meta?: Readonly<Record<string, unknown>>
+  /** `never` (default), `auto` (only when the output contains an ask), `required`, or an AskConfig object. */
+  readonly ask?: StepAsk
+  /** `continue` (default) keeps partial failures; `fail_fast` stops on the first failed member. */
+  readonly onError?: StepErrorPolicy
 }
 
 /**
@@ -72,6 +104,10 @@ export interface ParallelStep {
 export interface MergeStep {
   readonly id: string
   readonly merge: { readonly mode: 'return_to_model' } | { readonly mode: 'role'; readonly role: string; readonly prompt?: string }
+  readonly title?: string
+  readonly meta?: Readonly<Record<string, unknown>>
+  readonly ask?: StepAsk
+  readonly onError?: StepErrorPolicy
 }
 
 export type Step = ParallelStep | MergeStep
@@ -81,6 +117,7 @@ export interface Template {
   readonly description: string
   readonly params: readonly string[]
   readonly steps: readonly Step[]
+  readonly meta?: Readonly<Record<string, unknown>>
 }
 
 export interface TeamConfig {
@@ -375,10 +412,10 @@ export function parseTeamConfig(text: string, root: string): TeamConfig {
   if (label !== undefined && label !== '' && Array.from(label).length > TEAM_LABEL_MAX_CHARS) {
     throw new Error(`file.name must be at most ${TEAM_LABEL_MAX_CHARS} characters`)
   }
-  const roles = list(top['roles'], 'roles').map((raw, i) => role(record(raw, `roles[${i}]`, ['name', 'backend', 'cwd', 'summary', 'seeding']), `roles[${i}]`, root))
+  const roles = list(top['roles'], 'roles').map((raw, i) => role(record(raw, `roles[${i}]`, ['name', 'backend', 'cwd', 'summary', 'seeding', 'meta']), `roles[${i}]`, root))
   unique(roles.map(r => r.name), 'role name')
   const known = new Set(roles.map(r => r.name))
-  const templates = list(top['templates'], 'templates').map((raw, i) => template(record(raw, `templates[${i}]`, ['name', 'description', 'params', 'steps']), `templates[${i}]`, known))
+  const templates = list(top['templates'], 'templates').map((raw, i) => template(record(raw, `templates[${i}]`, ['name', 'description', 'params', 'steps', 'meta']), `templates[${i}]`, known))
   unique(templates.map(t => t.name), 'template name')
   return { root, ...(label === undefined || label === '' ? {} : { label }), roles, templates }
 }
@@ -391,12 +428,14 @@ function role(raw: Record<string, unknown>, at: string, root: string): RoleBluep
   const seeding = str(raw['seeding'], `${at}.seeding`)
   // One line: a summary is shown in lists, so inner whitespace (newlines included) collapses.
   const summary = str(raw['summary'], `${at}.summary`)?.replace(/\s+/g, ' ').trim()
+  const meta = metaValue(raw['meta'], `${at}.meta`)
   return {
     name,
     cwd: resolve(root, cwd ?? '.'),
     ...(backend === undefined ? {} : { backend }),
     ...(summary === undefined || summary === '' ? {} : { summary }),
     ...(seeding === undefined || seeding.trim() === '' ? {} : { seeding }),
+    ...(meta === undefined ? {} : { meta }),
   }
 }
 
@@ -404,7 +443,7 @@ function template(raw: Record<string, unknown>, at: string, roles: ReadonlySet<s
   const name = str(raw['name'], `${at}.name`, true) as string
   const params = list(raw['params'], `${at}.params`).map((p, i) => placeholderName(str(p, `${at}.params[${i}]`, true) as string, `${at}.params[${i}]`))
   unique(params, `param in ${at}`)
-  const steps = list(raw['steps'], `${at}.steps`).map((s, i) => step(record(s, `${at}.steps[${i}]`, ['id', 'parallel', 'prompt', 'merge']), `${at}.steps[${i}]`, roles))
+  const steps = list(raw['steps'], `${at}.steps`).map((s, i) => step(record(s, `${at}.steps[${i}]`, ['id', 'parallel', 'prompt', 'merge', 'title', 'meta', 'ask', 'onError']), `${at}.steps[${i}]`, roles))
   if (steps.length === 0) throw new Error(`${at}.steps must not be empty`)
   unique(steps.map(s => s.id), `step id in ${at}`)
   // One namespace for {name} placeholders: a param and a step id may not share a name.
@@ -414,11 +453,22 @@ function template(raw: Record<string, unknown>, at: string, roles: ReadonlySet<s
       throw new Error(`${at}.steps[${i}]: a return_to_model merge must be the last step`)
     }
   })
-  return { name, description: str(raw['description'], `${at}.description`) ?? '', params, steps }
+  const meta = metaValue(raw['meta'], `${at}.meta`)
+  return { name, description: str(raw['description'], `${at}.description`) ?? '', params, steps, ...(meta === undefined ? {} : { meta }) }
 }
 
 function step(raw: Record<string, unknown>, at: string, roles: ReadonlySet<string>): Step {
   const id = placeholderName(str(raw['id'], `${at}.id`, true) as string, `${at}.id`)
+  const title = str(raw['title'], `${at}.title`)
+  const meta = metaValue(raw['meta'], `${at}.meta`)
+  const ask = askPolicy(raw['ask'], `${at}.ask`)
+  const onError = errorPolicy(raw['onError'], `${at}.onError`)
+  const common = {
+    ...(title === undefined ? {} : { title }),
+    ...(meta === undefined ? {} : { meta }),
+    ...(ask === undefined ? {} : { ask }),
+    ...(onError === undefined ? {} : { onError }),
+  }
   const knownRole = (name: string, where: string): string => {
     if (!roles.has(name)) throw new Error(`${where} names unknown role ${name}`)
     return name
@@ -429,25 +479,90 @@ function step(raw: Record<string, unknown>, at: string, roles: ReadonlySet<strin
     if (raw['prompt'] !== undefined) throw new Error(`${at} is a merge step; put its instruction in merge.prompt`)
     const merge = record(raw['merge'], `${at}.merge`, ['mode', 'role', 'prompt'])
     const mode = merge['mode']
-    if (mode === 'return_to_model') return { id, merge: { mode } }
+    if (mode === 'return_to_model') return { id, ...common, merge: { mode } }
     if (mode === 'role') {
       const prompt = str(merge['prompt'], `${at}.merge.prompt`)
-      return { id, merge: { mode, role: knownRole(str(merge['role'], `${at}.merge.role`, true) as string, `${at}.merge.role`), ...(prompt === undefined ? {} : { prompt }) } }
+      return { id, ...common, merge: { mode, role: knownRole(str(merge['role'], `${at}.merge.role`, true) as string, `${at}.merge.role`), ...(prompt === undefined ? {} : { prompt }) } }
     }
     throw new Error(`${at}.merge.mode must be return_to_model or role`)
   }
   const parallel = list(raw['parallel'], `${at}.parallel`).map((ref, i): RoleRef => {
     const where = `${at}.parallel[${i}]`
     if (typeof ref === 'string') return { role: knownRole(ref, where) }
-    const fields = record(ref, where, ['role', 'prompt'])
+    const fields = record(ref, where, ['role', 'prompt', 'meta'])
     const prompt = str(fields['prompt'], `${where}.prompt`)
-    return { role: knownRole(str(fields['role'], `${where}.role`, true) as string, where), ...(prompt === undefined ? {} : { prompt }) }
+    const roleMeta = metaValue(fields['meta'], `${where}.meta`)
+    return { role: knownRole(str(fields['role'], `${where}.role`, true) as string, where), ...(prompt === undefined ? {} : { prompt }), ...(roleMeta === undefined ? {} : { meta: roleMeta }) }
   })
   if (parallel.length === 0) throw new Error(`${at} needs a non-empty parallel list or a merge`)
   // A role serves one prompt at a time (D6 single flight): listing it twice in one step would fail the second.
   unique(parallel.map(r => r.role), `role in ${at}.parallel`)
   const prompt = str(raw['prompt'], `${at}.prompt`)
-  return { id, parallel, ...(prompt === undefined ? {} : { prompt }) }
+  return { id, ...common, parallel, ...(prompt === undefined ? {} : { prompt }) }
+}
+
+function askPolicy(value: unknown, at: string): StepAsk | undefined {
+  if (value === undefined || value === null) return undefined
+  if (typeof value === 'string') return askPolicyName(value, at)
+  const raw = record(value, at, ['policy', 'title', 'text', 'options', 'recommend', 'allowFreeText', 'about', 'key'])
+  const policy = askPolicyName(str(raw['policy'], `${at}.policy`, true) as string, `${at}.policy`)
+  const title = str(raw['title'], `${at}.title`)
+  const text = str(raw['text'], `${at}.text`)
+  const about = str(raw['about'], `${at}.about`)
+  const key = str(raw['key'], `${at}.key`)
+  let options: readonly string[] | undefined
+  if (raw['options'] !== undefined && raw['options'] !== null) {
+    const items = list(raw['options'], `${at}.options`).map((item, i) => str(item, `${at}.options[${i}]`, true) as string)
+    if (items.length === 0) throw new Error(`${at}.options must not be empty when given`)
+    options = items
+  }
+  let recommend: number | undefined
+  if (raw['recommend'] !== undefined && raw['recommend'] !== null) {
+    if (typeof raw['recommend'] !== 'number' || !Number.isSafeInteger(raw['recommend']) || raw['recommend'] < 0) {
+      throw new Error(`${at}.recommend must be a non-negative integer`)
+    }
+    recommend = raw['recommend']
+  }
+  let allowFreeText: boolean | undefined
+  if (raw['allowFreeText'] !== undefined && raw['allowFreeText'] !== null) {
+    if (typeof raw['allowFreeText'] !== 'boolean') throw new Error(`${at}.allowFreeText must be a boolean`)
+    allowFreeText = raw['allowFreeText']
+  }
+  return {
+    policy,
+    ...(title === undefined ? {} : { title }),
+    ...(text === undefined ? {} : { text }),
+    ...(options === undefined ? {} : { options }),
+    ...(recommend === undefined ? {} : { recommend }),
+    ...(allowFreeText === undefined ? {} : { allowFreeText }),
+    ...(about === undefined ? {} : { about }),
+    ...(key === undefined ? {} : { key }),
+  }
+}
+
+function askPolicyName(value: string, at: string): AskPolicy {
+  if (value === 'never' || value === 'auto' || value === 'required') return value
+  throw new Error(`${at} must be never, auto, or required`)
+}
+
+function errorPolicy(value: unknown, at: string): StepErrorPolicy | undefined {
+  const parsed = str(value, at)
+  if (parsed === undefined) return undefined
+  if (parsed === 'continue' || parsed === 'fail_fast') return parsed
+  throw new Error(`${at} must be continue or fail_fast`)
+}
+
+function metaValue(value: unknown, at: string): Readonly<Record<string, unknown>> | undefined {
+  if (value === undefined || value === null) return undefined
+  if (typeof value !== 'object' || Array.isArray(value)) throw new Error(`${at} must be a JSON object`)
+  let copy: unknown
+  try {
+    copy = JSON.parse(JSON.stringify(value))
+  } catch {
+    throw new Error(`${at} must be JSON-serializable`)
+  }
+  if (typeof copy !== 'object' || copy === null || Array.isArray(copy)) throw new Error(`${at} must be a JSON object`)
+  return copy as Record<string, unknown>
 }
 
 function placeholderName(name: string, at: string): string {

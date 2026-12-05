@@ -206,6 +206,11 @@ export interface PoolSendResult {
   readonly diagnostic: string | undefined
   /** Host-classified failure reason when `stopReason === 'error'` (D50); absent otherwise. */
   readonly failureKind?: FailureKind
+  /** Structured turn timeline blocks, when the host recorded any (D58). */
+  readonly blocks?: readonly unknown[]
+  /** Plan and usage reported by the turn, when present. */
+  readonly plan?: unknown
+  readonly usage?: unknown
 }
 
 /**
@@ -266,6 +271,10 @@ export interface PoolOptions {
   readonly backendDefaults?: () => Readonly<Record<string, BackendDefault>>
   /** Non-fatal pool conditions (e.g. a corrupt registry file set aside). */
   readonly onWarn?: (message: string) => void
+  /** Optional lifecycle observer for direct and workflow sends. */
+  readonly onEvent?: (event: PoolLifecycleEvent) => void
+  /** `turn.heartbeat` interval while a prompt is in flight (default 30 s). */
+  readonly heartbeatIntervalMs?: number
   /** Host admission for new chats, independent of existing chats' saved bindings. */
   readonly dispatch?: {
     select(backend?: string, signal?: AbortSignal): string | Promise<string>
@@ -277,6 +286,22 @@ export interface PoolOptions {
     version?(backend: string): string | undefined
     failure?(backend: string, reason: 'login-required'): void
   }
+}
+
+/** A direct turn event; workflow events are emitted by the tool layer. */
+export interface PoolLifecycleEvent {
+  readonly type: 'turn.started' | 'turn.heartbeat' | 'turn.finished'
+  readonly chatId: string
+  readonly ownerSessionId?: string
+  readonly startedAt?: number
+  readonly endedAt?: number
+  readonly output?: string
+  readonly stopReason?: string
+  readonly diagnostic?: string
+  readonly failureKind?: string
+  readonly blocks?: readonly unknown[]
+  readonly plan?: unknown
+  readonly usage?: unknown
 }
 
 interface RegistryEntry {
@@ -1050,6 +1075,21 @@ export class AcpSessionPool {
     chat.jobText = hooks.onText
     const timeline = new TurnTimeline()
     chat.timeline = timeline
+    this.emitLifecycle({
+      type: 'turn.started',
+      chatId,
+      ...(entry.ownerSessionId === undefined ? {} : { ownerSessionId: entry.ownerSessionId }),
+      startedAt,
+    })
+    let emittedFinish = false
+    const heartbeat = setInterval(() => {
+      this.emitLifecycle({
+        type: 'turn.heartbeat',
+        chatId,
+        ...(entry.ownerSessionId === undefined ? {} : { ownerSessionId: entry.ownerSessionId }),
+        startedAt,
+      })
+    }, Math.max(1000, this.opts.heartbeatIntervalMs ?? 30_000))
     const turnPromise = conn.prompt(
       [{ type: 'text', text: message }],
       signal ?? new AbortController().signal,
@@ -1083,6 +1123,21 @@ export class AcpSessionPool {
         ...(structured.plan === undefined ? {} : { plan: structured.plan }),
         ...(structured.usage === undefined ? {} : { usage: structured.usage }),
       })
+      this.emitLifecycle({
+        type: 'turn.finished',
+        chatId,
+        ...(entry.ownerSessionId === undefined ? {} : { ownerSessionId: entry.ownerSessionId }),
+        startedAt,
+        endedAt: settledAt,
+        output,
+        stopReason: turn.stopReason,
+        ...(turn.diagnostic === undefined ? {} : { diagnostic: turn.diagnostic }),
+        ...(failureKind === undefined ? {} : { failureKind }),
+        ...(structured.blocks.length === 0 ? {} : { blocks: structured.blocks }),
+        ...(structured.plan === undefined ? {} : { plan: structured.plan }),
+        ...(structured.usage === undefined ? {} : { usage: structured.usage }),
+      })
+      emittedFinish = true
       // A cancelled turn leaves the connection's stream state indeterminate: ACP
       // updates carry no turn identity, so a late chunk from the cancelled turn
       // would pollute the next turn on the SAME connection. A failed turn usually
@@ -1101,8 +1156,23 @@ export class AcpSessionPool {
         freshSessionReason,
         diagnostic: turn.diagnostic,
         ...(failureKind === undefined ? {} : { failureKind }),
+        ...(structured.blocks.length === 0 ? {} : { blocks: structured.blocks }),
+        ...(structured.plan === undefined ? {} : { plan: structured.plan }),
+        ...(structured.usage === undefined ? {} : { usage: structured.usage }),
       }
     } finally {
+      clearInterval(heartbeat)
+      if (!emittedFinish) {
+        this.emitLifecycle({
+          type: 'turn.finished',
+          chatId,
+          ...(entry.ownerSessionId === undefined ? {} : { ownerSessionId: entry.ownerSessionId }),
+          startedAt,
+          endedAt: Date.now(),
+          stopReason: 'error',
+          diagnostic: 'turn failed before it settled',
+        })
+      }
       this.recordBackendChoices(chatId, chat.conn.sessionChoices)
       chat.busy = false
       chat.busyPromise = undefined
@@ -1112,6 +1182,14 @@ export class AcpSessionPool {
       chat.buffer?.settle()
       chat.buffer = undefined
       if (!this.disposed) this.armIdle(chat)
+    }
+  }
+
+  private emitLifecycle(event: PoolLifecycleEvent): void {
+    try {
+      this.opts.onEvent?.(event)
+    } catch {
+      /* a lifecycle observer cannot break the turn */
     }
   }
 
@@ -1257,15 +1335,20 @@ export class AcpSessionPool {
    * the current step and each member's role, chat, and outcome. The run id is
    * minted here so the official progress card can share it.
    */
-  trackWorkflow(ownerSessionId: string, template: string, jobId?: string): WorkflowTracker {
-    const run: TrackedRun = { runId: randomUUID(), template, startedAt: Date.now(), jobId, currentStep: undefined, steps: [] }
+  trackWorkflow(
+    ownerSessionId: string,
+    template: string,
+    jobId?: string,
+    options: { readonly runId?: string; readonly resume?: boolean } = {},
+  ): WorkflowTracker {
+    const run: TrackedRun = { runId: options.runId ?? randomUUID(), template, startedAt: Date.now(), jobId, currentStep: undefined, steps: [] }
     let runs = this.runningWorkflows.get(ownerSessionId)
     if (runs === undefined) {
       runs = new Map()
       this.runningWorkflows.set(ownerSessionId, runs)
     }
     runs.set(run.runId, run)
-    this.workflowLog.appendRunStart(ownerSessionId, run.runId, template, run.startedAt, jobId)
+    if (options.resume !== true) this.workflowLog.appendRunStart(ownerSessionId, run.runId, template, run.startedAt, jobId)
     const stepFor = (id: string): TrackedRun['steps'][number] => {
       let step = run.steps.find(s => s.id === id)
       if (step === undefined) {
@@ -1303,7 +1386,7 @@ export class AcpSessionPool {
         finished = true
         runs.delete(run.runId)
         if (runs.size === 0) this.runningWorkflows.delete(ownerSessionId)
-        this.workflowLog.appendRunEnd(ownerSessionId, run.runId, Date.now(), result.status, summarize(run), result.error)
+        this.workflowLog.appendRunEnd(ownerSessionId, run.runId, Date.now(), result.status, summarize(run), result.error, result.pendingAsk)
       },
     }
   }

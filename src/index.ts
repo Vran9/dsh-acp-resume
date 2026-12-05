@@ -29,7 +29,7 @@ import { isAbsolute } from 'node:path'
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
 import { acpConfigurationFailure, type AcpRunSpec, DEFAULT_DISPOSE_EOF_GRACE_MS, DEFAULT_DISPOSE_GRACE_MS, type PermissionPolicy, startAcpRun } from './run.js'
 import { AcpSessionPool, DEFAULT_BACKEND, type BackendSpec } from './pool.js'
-import { backendStatusTool, chatSendTool, chatStaticTools, chatUsageTool, chatWorkflowTool, teamListName, teamListTool, type ChatJobsFace, type RoleSupport } from './tools.js'
+import { backendStatusTool, chatSendTool, chatStaticTools, chatUsageTool, chatWorkflowResumeTool, chatWorkflowTool, teamListName, teamListTool, type ChatJobsFace, type RoleSupport } from './tools.js'
 import { UsageService } from './usage.js'
 import { registerTeamPrompt } from './team-prompt.js'
 import { AcpResumeInfoService, AcpResumePanelService } from './panel.js'
@@ -41,6 +41,8 @@ import { userQuestionPermissionResolver, type PermissionRequestResolver } from '
 import { BackendReadinessService, backendPathEnv, type BackendCandidate } from './backend-readiness.js'
 import { WORKFLOW_REQUIRES_ROLES, AGY_EFFORT_LEVELS, KIRO_EFFORT_LEVELS, commandKind, effortKindFor, resolveEffectiveBackendDefault, validateBackendDefaultEffort, type BackendDefault, type EffortKind } from './settings-rules.js'
 import { verifyBackend } from './backend-verification.js'
+import { EventSinkDispatcher, type EventSinkConfig } from './event-sinks.js'
+import { WorkflowRuntime, workflowDirFor } from './workflow-runtime.js'
 
 // Cordis exposes an ambient const enum; pin its active value at compile time.
 const FIBER_ACTIVE = 2 satisfies FiberState.ACTIVE
@@ -195,6 +197,16 @@ export interface Config {
    */
   workflow?: boolean
   /**
+   * Webhook sinks for the standard lifecycle event stream. The plugin never
+   * interprets business fields in `meta`; each sink filters by event type and
+   * can include the full answer or only an `outputRef`.
+   */
+  eventSinks?: EventSinkConfig[]
+  /** Interval of `turn.heartbeat` while a turn is in flight (default 30 s). */
+  heartbeatIntervalMs?: number
+  /** Newest workflow output directories kept on disk (default 100). */
+  retainWorkflowOutputs?: number
+  /**
    * Live per-backend default model and reasoning effort overrides (D48).
    * Keyed by backend id (`default`, named backend, or auto-discovered `agy`/`codex`/`kiro`).
    * Takes precedence over static `model`/`effort` and `backends.<id>.model`/`effort`
@@ -208,7 +220,7 @@ type LiveConfig = Omit<Config, LiveField> & {
   [K in LiveField]-?: { get(): K extends 'probeTimeoutMs' | 'defaultBackend' ? Config[K] : NonNullable<Config[K]> }
 }
 
-export const Config: z<Config, LiveConfig> = z.object({
+export const Config = z.object({
   providerName: z.string().default('acp-resume'),
   command: z.string().required(),
   args: z.array(z.string()).default([]),
@@ -246,8 +258,23 @@ export const Config: z<Config, LiveConfig> = z.object({
   allowChatJobWait: z.boolean().default(false).volatile(),
   roles: z.boolean().default(true).volatile(),
   workflow: z.boolean().default(false).volatile(),
+  eventSinks: z.array(z.object({
+    id: z.string().required(),
+    name: z.string(),
+    enabled: z.boolean().default(true),
+    url: z.string().required(),
+    events: z.array(z.string()).default([]),
+    headers: z.dict(z.string()).default({}),
+    includeOutput: z.boolean().default(true),
+    includeTraceBlocks: z.boolean().default(true),
+    heartbeatIntervalMs: z.number().min(1000).max(MAX_TIMER_DELAY_MS),
+    timeoutMs: z.number().min(1).max(60000).default(8000),
+    retry: z.object({ maxAttempts: z.number().min(1).max(10).default(3), backoffMs: z.number().min(0).max(60000).default(1000) }),
+  })).default([]),
+  heartbeatIntervalMs: z.number().min(1000).max(MAX_TIMER_DELAY_MS).default(30000),
+  retainWorkflowOutputs: z.number().min(1).max(1000).default(100),
   backendDefaults: z.dict(z.object({ model: z.string(), effort: z.string() })).default({}).volatile(),
-})
+}) as unknown as z<Config, LiveConfig>
 
 /** A process grace must fit every Node timer that observes or terminates the child. */
 function assertPositiveFinite(name: string, value: number): void {
@@ -552,6 +579,18 @@ export function apply(ctx: Context, config: LiveConfig): void {
   const registryPath = resolved.registryPath === ''
     ? dshHomePath('storages', 'acp-resume', 'registry.json')
     : resolved.registryPath
+  const workflowRuntime = new WorkflowRuntime(workflowDirFor(registryPath), {
+    onWarn: message => { ctx.logger.warn(message) },
+    retainOutputs: resolved.retainWorkflowOutputs,
+  })
+  const eventSinks = new EventSinkDispatcher(resolved.eventSinks ?? [], {
+    onWarn: message => { ctx.logger.warn(message) },
+  })
+  const stopEventSinks = eventSinks.start(workflowRuntime.bus)
+  ctx.effect(() => () => {
+    stopEventSinks()
+    eventSinks.dispose()
+  })
   // The pool lives on the plugin fiber, not the tools scope: a tools-service
   // reload re-registers the tools without killing chat processes. It is built
   // on the first tools arrival, so a host without a tools service touches no registry file.
@@ -595,6 +634,25 @@ export function apply(ctx: Context, config: LiveConfig): void {
         get idleTimeoutMs() { return resolved.idleTimeoutMs.get() },
         backendDefaults: () => resolved.backendDefaults.get(),
         onWarn: message => { ctx.logger.warn(message) },
+        heartbeatIntervalMs: resolved.heartbeatIntervalMs,
+        onEvent: event => {
+          workflowRuntime.emit({
+            type: event.type,
+            ...(event.ownerSessionId === undefined ? {} : { ownerSessionId: event.ownerSessionId }),
+            chatId: event.chatId,
+            data: {
+              ...(event.startedAt === undefined ? {} : { startedAt: event.startedAt }),
+              ...(event.endedAt === undefined ? {} : { endedAt: event.endedAt }),
+              ...(event.output === undefined ? {} : { output: event.output }),
+              ...(event.stopReason === undefined ? {} : { stopReason: event.stopReason }),
+              ...(event.diagnostic === undefined ? {} : { diagnostic: event.diagnostic }),
+              ...(event.failureKind === undefined ? {} : { failureKind: event.failureKind }),
+              ...(event.blocks === undefined ? {} : { blocks: event.blocks }),
+              ...(event.plan === undefined ? {} : { plan: event.plan }),
+              ...(event.usage === undefined ? {} : { usage: event.usage }),
+            },
+          })
+        },
         dispatch: readiness,
       })
       // Registered in the tools scope: the tools are revoked when the service goes away.
@@ -627,7 +685,12 @@ export function apply(ctx: Context, config: LiveConfig): void {
           unregister?.()
           registeredJobs = jobs
           const definitions = [chatSendTool(chatPool, resolved.toolPrefix, jobs, permissionResolverFor, roles, resolved.allowChatJobWait.get()),
-            ...(roles === undefined || !resolved.workflow.get() ? [] : [chatWorkflowTool(chatPool, roles, jobs, permissionResolverFor)])]
+            ...(roles === undefined || !resolved.workflow.get()
+              ? []
+              : [
+                  chatWorkflowTool(chatPool, roles, jobs, permissionResolverFor, workflowRuntime),
+                  chatWorkflowResumeTool(chatPool, roles, jobs, permissionResolverFor, workflowRuntime),
+                ])]
           const revokers = definitions.map(tool => toolScope.tools.register(tool))
           unregister = () => { for (const revoke of revokers) revoke() }
         }
@@ -651,6 +714,9 @@ export function apply(ctx: Context, config: LiveConfig): void {
         readiness,
         sessionId => sessionWorkingDirectoryById(ctx, sessionId),
         () => resolved.roles.get(),
+        undefined,
+        workflowRuntime,
+        eventSinks,
       )
       if (!checkedAtStartup) {
         checkedAtStartup = true

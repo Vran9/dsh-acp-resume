@@ -30,6 +30,8 @@ import { WorkflowRecorder, type RunStopReason } from './workflow-record.js'
 import { DEFAULT_TEAM_ID, describeTeamConfig, readTeamConfig, readWorkspaceTeams } from './team-config.js'
 import type { UsageService } from './usage.js'
 import { describeBackendSnapshot, type BackendStatusService } from './backend-readiness.js'
+import type { PendingAsk, WorkflowCheckpoint } from './workflow-checkpoint.js'
+import type { WorkflowRuntime } from './workflow-runtime.js'
 
 declare module '@deepseek-ai/dsh-jobs' {
   interface JobKindMap {
@@ -754,9 +756,16 @@ const BACKGROUND_RECEIPT_GUIDANCE = `Send any other independent tasks. ${INBOX_W
 
 /** Name of the workflow tool (D27); fixed, not under the chat tools' prefix. */
 export const WORKFLOW_TOOL = 'acp_workflow'
+/** Resume a workflow that stopped at an ask boundary. */
+export const WORKFLOW_RESUME_TOOL = 'acp_workflow_resume'
 
 /** Workflow status → the official run stop reason. */
-const RUN_STOP_REASON: Readonly<Record<WorkflowResult['status'], RunStopReason>> = { completed: 'completed', failed: 'error', aborted: 'cancelled' }
+const RUN_STOP_REASON: Readonly<Record<WorkflowResult['status'], RunStopReason>> = {
+  completed: 'completed',
+  failed: 'error',
+  aborted: 'cancelled',
+  suspended: 'completed',
+}
 
 /**
  * A run's observer, combining three independent sinks: the pool's D29 tracker
@@ -772,33 +781,108 @@ function workflowObserver(
   ownerSessionId: string,
   onWarn: ((message: string) => void) | undefined,
   job?: { readonly id: string; updateProgress(line: string): void },
-): { observer: WorkflowObserver; finish: (result: WorkflowResult) => void } {
-  const tracker = pool.trackWorkflow(ownerSessionId, name, job?.id)
+  runtime?: WorkflowRuntime,
+  runMeta: Readonly<Record<string, unknown>> = {},
+  requestedRunId?: string,
+  resumed = false,
+): { observer: WorkflowObserver; finish: (result: WorkflowResult) => void; runId: string } {
+  const tracker = pool.trackWorkflow(ownerSessionId, name, job?.id, { ...(requestedRunId === undefined ? {} : { runId: requestedRunId }), resume: resumed })
+  const runId = tracker.runId
   const recorder = exec.parent === undefined && exec.agent !== undefined ? new WorkflowRecorder(exec.agent.session, onWarn, tracker.runId) : undefined
   recorder?.start(name)
   // The tracker's member seq is the engine's handle; the recorder keeps its own, mapped here.
   const recorderSeq = new Map<number, number>()
+  const members = new Map<number, { role: string; stepId: string; startedAt: number; meta: Readonly<Record<string, unknown>> }>()
   const tracked = tracker.observer
+  const emit = (input: Parameters<WorkflowRuntime['emit']>[0]): void => {
+    try {
+      runtime?.emit({ ownerSessionId, runId, template: name, meta: runMeta, ...input })
+    } catch {
+      /* an event sink cannot break the run */
+    }
+  }
+  if (!resumed) emit({ type: 'workflow.started', data: { ...(job === undefined ? {} : { jobId: job.id }) } })
   return {
+    runId,
     observer: {
-      stepStart: (id) => {
+      stepStart: (id, title) => {
         tracked.stepStart?.(id)
         job?.updateProgress(id)
+        emit({ type: 'workflow.step.started', stepId: id, data: title === undefined ? {} : { title } })
       },
-      memberStart: (role, stepId) => {
+      memberStart: (role, stepId, chatId, stepMeta) => {
         const seq = tracked.memberStart?.(role, stepId) ?? 0
+        const memberMeta = { ...runMeta, ...(stepMeta ?? {}) }
+        members.set(seq, { role, stepId, startedAt: Date.now(), meta: memberMeta })
         if (recorder !== undefined) recorderSeq.set(seq, recorder.memberStart(role, stepId))
+        emit({
+          type: 'workflow.member.started',
+          stepId,
+          role,
+          ...(chatId === undefined ? {} : { chatId }),
+          meta: memberMeta,
+          data: {},
+        })
         return seq
       },
-      memberEnd: (seq, outcome, chatId) => {
+      memberEnd: (seq, outcome, chatId, detail) => {
+        const member = members.get(seq)
         tracked.memberEnd?.(seq, outcome, chatId)
         const mapped = recorderSeq.get(seq)
         if (mapped !== undefined) recorder?.memberEnd(mapped, outcome)
+        emit({
+          type: 'workflow.member.finished',
+          ...(member === undefined ? {} : { stepId: member.stepId, role: member.role }),
+          ...(chatId === undefined ? {} : { chatId }),
+          ...(member === undefined ? {} : { meta: member.meta }),
+          data: { outcome, ...(detail === undefined ? {} : { ...detail }) },
+        })
+        if (member !== undefined && detail !== undefined && detail.output !== undefined) {
+          try {
+            runtime?.outputs.save({
+              runId,
+              stepId: member.stepId,
+              role: member.role,
+              ownerSessionId,
+              ...(chatId === undefined ? {} : { chatId }),
+              output: detail.output,
+              ...(detail.stopReason === undefined ? {} : { stopReason: detail.stopReason }),
+              ...(detail.diagnostic === undefined ? {} : { diagnostic: detail.diagnostic }),
+              ...(detail.failureKind === undefined ? {} : { failureKind: detail.failureKind }),
+              ...(detail.error === undefined ? {} : { error: detail.error }),
+              ...(detail.startedAt === undefined ? {} : { startedAt: detail.startedAt }),
+              ...(detail.endedAt === undefined ? {} : { endedAt: detail.endedAt }),
+              ...(detail.blocks === undefined ? {} : { blocks: detail.blocks }),
+              ...(detail.usage === undefined ? {} : { usage: detail.usage }),
+              ...(detail.plan === undefined ? {} : { plan: detail.plan }),
+              ...(member.meta === undefined ? {} : { meta: member.meta }),
+            })
+          } catch {
+            /* output storage is diagnostic */
+          }
+        }
+      },
+      stepEnd: (stepId, result) => {
+        emit({ type: 'workflow.step.finished', stepId, data: { result } })
+      },
+      suspended: (ask) => {
+        emit({ type: 'workflow.suspended', stepId: ask.sourceStep, data: { ask } })
       },
     },
     finish: (result) => {
       tracker.finish(result)
       recorder?.finish(RUN_STOP_REASON[result.status])
+      emit({
+        type: 'workflow.finished',
+        data: {
+          status: result.status,
+          ...(result.error === undefined ? {} : { error: result.error }),
+          steps: result.steps,
+          ...(result.pendingAsk === undefined ? {} : { pendingAsk: result.pendingAsk }),
+        },
+      })
+      runtime?.unregister(runId)
+      if (result.status !== 'suspended') runtime?.checkpoints.remove(runId)
     },
   }
 }
@@ -829,12 +913,16 @@ export function chatWorkflowTool(
   roles: RoleSupport,
   jobs?: ChatJobsFace,
   permissionResolverFor?: (agent: Agent | undefined) => PermissionRequestResolver | undefined,
+  runtime?: WorkflowRuntime,
 ): ToolDefinitionOf {
-  const prepare = (args: { readonly template: string; readonly params?: unknown }, agent: Agent | undefined) => {
+  const prepare = (args: { readonly template: string; readonly params?: unknown; readonly meta?: unknown }, agent: Agent | undefined) => {
     if (agent === undefined) throw new Error('acp_workflow needs a calling DSH session (rosters are per session)')
     const context: RoleCallContext = { ownerSessionId: agent.id, workspaceDir: roles.workspaceDirFor(agent) }
     const template = pool.templateFor(args.template, context)
-    return { context, template, params: bindParams(template, args.params) }
+    const meta = args.meta !== undefined && typeof args.meta === 'object' && args.meta !== null && !Array.isArray(args.meta)
+      ? args.meta as Readonly<Record<string, unknown>>
+      : {}
+    return { context, template, params: bindParams(template, args.params), meta }
   }
   return defineTool({
     name: WORKFLOW_TOOL,
@@ -852,33 +940,46 @@ export function chatWorkflowTool(
     parameters: {
       template: { type: 'string', required: true, description: 'Template name from the workspace team file.' },
       params: { type: 'object', additionalProperties: true, description: 'Template params as name → value (strings, numbers, or booleans).' },
+      meta: { type: 'object', additionalProperties: true, description: 'Optional JSON metadata passed through events and checkpoints.' },
     },
     output: SEND_OUTPUT,
     isConcurrencySafe: () => true,
     async execute(args, exec) {
       exec.signal.throwIfAborted()
-      const { context, template, params } = prepare(args, exec.agent)
+      const { context, template, params, meta } = prepare(args, exec.agent)
       const permissionResolver = permissionResolverFor?.(exec.agent)
+      const controller = new AbortController()
       if (jobs === undefined) {
-        const { observer, finish } = workflowObserver(pool, template.name, exec, context.ownerSessionId, roles.onWarn)
-        const result = await runWorkflow(pool, template, params, context, exec.signal, observer, permissionResolver)
+        const { observer, finish, runId } = workflowObserver(pool, template.name, exec, context.ownerSessionId, roles.onWarn, undefined, runtime, meta)
+        runtime?.register(runId, controller)
+        const result = await runWorkflow(pool, template, params, context, controller.signal, observer, permissionResolver, {
+          runId,
+          meta,
+          onCheckpoint: checkpoint => runtime?.checkpoints.save(checkpoint),
+        })
         finish(result)
-        if (result.status !== 'completed') throw new Error(`workflow ${template.name} ${result.status}: ${result.error ?? ''}\n${workflowText(result)}`)
+        if (result.status === 'failed' || result.status === 'aborted') {
+          throw new Error(`workflow ${template.name} ${result.status}: ${result.error ?? ''}\n${workflowText(result)}`)
+        }
         return { text: workflowText(result) }
       }
-      const controller = new AbortController()
       const jobId = jobs.start({
         kind: 'acp-chat',
         label: jobLabel(`workflow ${template.name}`, ''),
         toolCall: { callId: exec.callId, rootCallId: exec.rootCallId },
         ...(exec.agent === undefined ? {} : { owner: exec.agent.id }),
         run: (job) => {
-          const { observer, finish } = workflowObserver(pool, template.name, exec, context.ownerSessionId, roles.onWarn, job)
+          const { observer, finish, runId } = workflowObserver(pool, template.name, exec, context.ownerSessionId, roles.onWarn, job, runtime, meta)
+          runtime?.register(runId, controller)
           return {
-            done: runWorkflow(pool, template, params, context, controller.signal, observer, permissionResolver).then((result): JobOutcome => {
+            done: runWorkflow(pool, template, params, context, controller.signal, observer, permissionResolver, {
+              runId,
+              meta,
+              onCheckpoint: checkpoint => runtime?.checkpoints.save(checkpoint),
+            }).then((result): JobOutcome => {
               finish(result)
               job.append(workflowText(result))
-              if (result.status === 'completed') return { status: 'completed' }
+              if (result.status === 'completed' || result.status === 'suspended') return { status: 'completed' }
               return { status: result.status === 'aborted' ? 'killed' : 'failed', detail: result.error ?? result.status }
             }),
             cancel: (reason) => { controller.abort(new Error(reason ?? 'acp-resume: workflow job killed')) },
@@ -891,6 +992,282 @@ export function chatWorkflowTool(
       }
     },
   })
+}
+
+/**
+ * Resume a workflow that suspended at an `ask` boundary. The tool is
+ * intentionally separate from `acp_workflow`: the model sees the suspended
+ * JSON, asks the person, and calls this tool with the chosen option/text.
+ * With jobs, the resumed leg runs as a background job like `acp_workflow`.
+ */
+export function chatWorkflowResumeTool(
+  pool: AcpSessionPool,
+  roles: RoleSupport,
+  jobs?: ChatJobsFace,
+  permissionResolverFor?: (agent: Agent | undefined) => PermissionRequestResolver | undefined,
+  runtime?: WorkflowRuntime,
+): ToolDefinitionOf {
+  const prepare = (
+    args: { readonly runId: string; readonly gateId: string; readonly action?: string; readonly choice?: string; readonly text?: string; readonly cardId?: string | number },
+    agent: Agent | undefined,
+  ) => {
+    if (runtime === undefined) throw new Error('acp_workflow_resume needs workflow runtime storage')
+    const checkpoint = runtime.checkpoints.load(args.runId)
+    if (checkpoint === undefined) throw new Error(`workflow ${args.runId} has no suspended checkpoint`)
+    if (checkpoint.pendingAsk.gateId !== args.gateId) throw new Error(`workflow ${args.runId} is waiting on a different gate`)
+    if (agent === undefined) throw new Error('acp_workflow_resume needs a calling DSH session')
+    const context: RoleCallContext = { ownerSessionId: checkpoint.ownerSessionId, workspaceDir: checkpoint.workspaceDir }
+    const template = pool.templateFor(checkpoint.template, context)
+    const action = args.action === 'reject' || args.action === 'rerun' ? args.action : 'approve'
+    const choice = typeof args.choice === 'string' ? args.choice.trim() : ''
+    const freeText = typeof args.text === 'string' ? args.text.trim() : ''
+    const cardId = typeof args.cardId === 'string'
+      ? args.cardId.trim()
+      : typeof args.cardId === 'number' && Number.isFinite(args.cardId)
+        ? String(args.cardId)
+        : ''
+    const answer = [choice, freeText]
+      .filter(value => value !== '')
+      .join('\n')
+    const stepId = checkpoint.pendingAsk.sourceStep
+    const answers: Record<string, string> = {
+      ...checkpoint.answers,
+      [stepId]: answer,
+      [`${stepId}_answer`]: answer,
+      [`${stepId}_action`]: action,
+      ...(choice === '' ? {} : { [`${stepId}_choice`]: choice }),
+      ...(cardId === '' ? {} : { [`${stepId}_card_id`]: cardId }),
+    }
+    let resume = checkpoint
+    if (action === 'rerun') {
+      const index = template.steps.findIndex(step => step.id === stepId)
+      if (index < 0) throw new Error(`workflow ${args.runId} has no step ${stepId}`)
+      resume = {
+        ...checkpoint,
+        done: checkpoint.done.filter(step => step.id !== stepId),
+        nextStepIndex: index,
+        answers,
+        updatedAt: Date.now(),
+      }
+    } else {
+      resume = { ...checkpoint, answers, updatedAt: Date.now() }
+    }
+    return { checkpoint: resume, context, template, action, answer, choice, cardId }
+  }
+  return defineTool({
+    name: WORKFLOW_RESUME_TOOL,
+    description: 'Resume a workflow that suspended at an ask boundary. Pass the runId, gateId, and the person\'s choice/text (and optional cardId). '
+      + 'action approve continues; rerun re-runs the suspended step with the answer; reject ends the workflow while returning params and answers. '
+      + 'The result is the same JSON shape as acp_workflow, including status suspended when another ask is reached.',
+    parameters: {
+      runId: { type: 'string', required: true, description: 'runId from the suspended acp_workflow result.' },
+      gateId: { type: 'string', required: true, description: 'pendingAsk.gateId from the suspended result.' },
+      action: { type: 'string', enum: ['approve', 'rerun', 'reject'], description: 'What to do with the answer; default approve.' },
+      choice: { type: 'string', description: 'The chosen option text.' },
+      text: { type: 'string', description: 'Optional free-text answer or supplement.' },
+      cardId: { type: 'string', description: 'Optional caller card/decision id exposed as {<stepId>_card_id}.' },
+    },
+    output: SEND_OUTPUT,
+    isConcurrencySafe: () => false,
+    async execute(args, exec) {
+      exec.signal.throwIfAborted()
+      const prepared = prepare(args, exec.agent)
+      if (prepared.action === 'reject') {
+        runtime?.checkpoints.remove(prepared.checkpoint.runId)
+        runtime?.emit({
+          type: 'workflow.finished',
+          ownerSessionId: prepared.checkpoint.ownerSessionId,
+          runId: prepared.checkpoint.runId,
+          template: prepared.checkpoint.template,
+          stepId: prepared.checkpoint.pendingAsk.sourceStep,
+          data: {
+            status: 'aborted',
+            reason: 'rejected by the person',
+            action: 'reject',
+            ...(prepared.choice === '' ? {} : { choice: prepared.choice }),
+            ...(prepared.cardId === '' ? {} : { cardId: prepared.cardId }),
+          },
+        })
+        return {
+          text: JSON.stringify({
+            template: prepared.checkpoint.template,
+            status: 'aborted',
+            runId: prepared.checkpoint.runId,
+            ...(Object.keys(prepared.checkpoint.params).length === 0 ? {} : { params: prepared.checkpoint.params }),
+            answers: prepared.checkpoint.answers,
+          }, undefined, 2),
+        }
+      }
+      const permissionResolver = permissionResolverFor?.(exec.agent)
+      const controller = new AbortController()
+      const start = (job?: { readonly id: string; updateProgress(line: string): void }) => {
+        const { observer, finish, runId } = workflowObserver(
+          pool,
+          prepared.template.name,
+          exec,
+          prepared.checkpoint.ownerSessionId,
+          roles.onWarn,
+          job,
+          runtime,
+          prepared.checkpoint.meta,
+          prepared.checkpoint.runId,
+          true,
+        )
+        runtime?.register(runId, controller)
+        runtime?.emit({
+          type: 'workflow.resumed',
+          ownerSessionId: prepared.checkpoint.ownerSessionId,
+          runId,
+          template: prepared.template.name,
+          stepId: prepared.checkpoint.pendingAsk.sourceStep,
+          data: { action: prepared.action, answer: prepared.answer },
+        })
+        return {
+          runId,
+          done: runWorkflow(pool, prepared.template, prepared.checkpoint.params, prepared.context, controller.signal, observer, permissionResolver, {
+            runId,
+            meta: prepared.checkpoint.meta,
+            checkpoint: prepared.checkpoint,
+            answers: prepared.checkpoint.answers,
+            onCheckpoint: checkpoint => runtime?.checkpoints.save(checkpoint),
+          }).then(result => {
+            finish(result)
+            return result
+          }),
+        }
+      }
+      if (jobs === undefined) {
+        const { done } = start()
+        const result = await done
+        if (result.status === 'failed' || result.status === 'aborted') {
+          throw new Error(`workflow ${prepared.template.name} ${result.status}: ${result.error ?? ''}\n${workflowText(result)}`)
+        }
+        return { text: workflowText(result) }
+      }
+      const jobId = jobs.start({
+        kind: 'acp-chat',
+        label: jobLabel(`workflow ${prepared.template.name} resume`, ''),
+        toolCall: { callId: exec.callId, rootCallId: exec.rootCallId },
+        ...(exec.agent === undefined ? {} : { owner: exec.agent.id }),
+        run: (job) => {
+          const { done } = start(job)
+          return {
+            done: done.then((result): JobOutcome => {
+              job.append(workflowText(result))
+              if (result.status === 'completed' || result.status === 'suspended') return { status: 'completed' }
+              return { status: result.status === 'aborted' ? 'killed' : 'failed', detail: result.error ?? result.status }
+            }),
+            cancel: (reason) => { controller.abort(new Error(reason ?? 'acp-resume: workflow resume killed')) },
+          }
+        },
+      })
+      return {
+        text: `workflow ${prepared.template.name} resume started as background job ${jobId}. ${BACKGROUND_RECEIPT_GUIDANCE}`,
+        jobId,
+      }
+    },
+  })
+}
+
+/**
+ * Resume a checkpoint from a non-model caller (the panel or an external RPC).
+ * It shares the same event/output/checkpoint sinks as the tool, but has no
+ * official DSH progress record because it has no calling session.
+ */
+export async function resumeWorkflowFromCheckpoint(
+  pool: AcpSessionPool,
+  runtime: WorkflowRuntime,
+  checkpoint: WorkflowCheckpoint,
+  action: 'approve' | 'rerun' | 'reject',
+  choice: string,
+  text: string,
+  permissionResolver?: PermissionRequestResolver,
+  cardId?: string,
+): Promise<WorkflowResult> {
+  const context: RoleCallContext = { ownerSessionId: checkpoint.ownerSessionId, workspaceDir: checkpoint.workspaceDir }
+  const template = pool.templateFor(checkpoint.template, context)
+  const trimmedChoice = choice.trim()
+  const trimmedCardId = typeof cardId === 'string' ? cardId.trim() : ''
+  const answer = [trimmedChoice, text.trim()].filter(value => value !== '').join('\n')
+  const stepId = checkpoint.pendingAsk.sourceStep
+  const answers: Record<string, string> = {
+    ...checkpoint.answers,
+    [stepId]: answer,
+    [`${stepId}_answer`]: answer,
+    [`${stepId}_action`]: action,
+    ...(trimmedChoice === '' ? {} : { [`${stepId}_choice`]: trimmedChoice }),
+    ...(trimmedCardId === '' ? {} : { [`${stepId}_card_id`]: trimmedCardId }),
+  }
+  if (action === 'reject') {
+    runtime.checkpoints.remove(checkpoint.runId)
+    runtime.emit({
+      type: 'workflow.finished',
+      ownerSessionId: checkpoint.ownerSessionId,
+      runId: checkpoint.runId,
+      template: checkpoint.template,
+      stepId,
+      data: {
+        status: 'aborted',
+        reason: 'rejected by the person',
+        action: 'reject',
+        ...(trimmedChoice === '' ? {} : { choice: trimmedChoice }),
+        ...(trimmedCardId === '' ? {} : { cardId: trimmedCardId }),
+      },
+    })
+    return {
+      template: checkpoint.template,
+      status: 'aborted',
+      steps: checkpoint.done,
+      runId: checkpoint.runId,
+      ...(Object.keys(checkpoint.params).length === 0 ? {} : { params: checkpoint.params }),
+      answers,
+    }
+  }
+  let resume = checkpoint
+  if (action === 'rerun') {
+    const index = template.steps.findIndex(step => step.id === checkpoint.pendingAsk.sourceStep)
+    if (index < 0) throw new Error(`workflow ${checkpoint.runId} has no step ${checkpoint.pendingAsk.sourceStep}`)
+    resume = {
+      ...checkpoint,
+      done: checkpoint.done.filter(step => step.id !== checkpoint.pendingAsk.sourceStep),
+      nextStepIndex: index,
+      answers,
+      updatedAt: Date.now(),
+    }
+  } else {
+    resume = { ...checkpoint, answers, updatedAt: Date.now() }
+  }
+  const controller = new AbortController()
+  const { observer, finish, runId } = workflowObserver(
+    pool,
+    template.name,
+    {},
+    checkpoint.ownerSessionId,
+    undefined,
+    undefined,
+    runtime,
+    checkpoint.meta,
+    checkpoint.runId,
+    true,
+  )
+  runtime.register(runId, controller)
+  runtime.emit({
+    type: 'workflow.resumed',
+    ownerSessionId: checkpoint.ownerSessionId,
+    runId,
+    template: template.name,
+    stepId: checkpoint.pendingAsk.sourceStep,
+    data: { action, answer },
+  })
+  const result = await runWorkflow(pool, template, checkpoint.params, context, controller.signal, observer, permissionResolver, {
+    runId,
+    meta: checkpoint.meta,
+    checkpoint: resume,
+    answers,
+    onCheckpoint: saved => runtime.checkpoints.save(saved),
+  })
+  finish(result)
+  return result
 }
 
 /**
@@ -1033,9 +1410,15 @@ export function registerChatTools(
   jobs?: ChatJobsFace,
   roles?: RoleSupport,
   permissionResolverFor?: (agent: Agent | undefined) => PermissionRequestResolver | undefined,
+  runtime?: WorkflowRuntime,
 ): void {
   const [start, list, close, steer, stop] = chatStaticTools(pool, toolPrefix, [], roles)
-  const workflow = roles === undefined ? [] : [...(roles.templates === false ? [] : [chatWorkflowTool(pool, roles, jobs, permissionResolverFor)]), teamListTool(pool, roles, toolPrefix)]
+  const workflow = roles === undefined
+    ? []
+    : [
+        ...(roles.templates === false ? [] : [chatWorkflowTool(pool, roles, jobs, permissionResolverFor, runtime), chatWorkflowResumeTool(pool, roles, jobs, permissionResolverFor, runtime)]),
+        teamListTool(pool, roles, toolPrefix),
+      ]
   for (const definition of [start, chatSendTool(pool, toolPrefix, jobs, permissionResolverFor, roles), list, close, steer, stop, ...workflow]) {
     ctx.effect(() => tools.register(definition))
   }

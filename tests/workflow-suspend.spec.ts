@@ -1,0 +1,213 @@
+/**
+ * Ask-boundary behavior: required/auto suspension, checkpoint contents, answer
+ * injection, and fail_fast. Uses the same recording fake pool as workflow.spec.
+ */
+
+import { describe, expect, it } from 'vitest'
+import type { PoolSendResult } from '../src/pool.ts'
+import { parseTeamConfig, type Template } from '../src/team-config.ts'
+import { runWorkflow, type WorkflowPool, type WorkflowResult } from '../src/workflow-engine.ts'
+import type { WorkflowCheckpoint } from '../src/workflow-checkpoint.ts'
+
+const TEAM = `
+roles:
+  - name: worker
+templates:
+  - name: gated
+    params: [target]
+    steps:
+      - id: first
+        parallel: [worker]
+        prompt: "do {target}"
+        ask: required
+      - id: second
+        parallel: [worker]
+        prompt: "use {first_answer}"
+        ask: never
+  - name: auto
+    params: [target]
+    steps:
+      - id: first
+        parallel: [worker]
+        prompt: "do {target}"
+        ask: auto
+      - id: second
+        parallel: [worker]
+        prompt: "use {first_answer}"
+  - name: fast
+    steps:
+      - id: first
+        parallel: [worker]
+        onError: fail_fast
+`
+
+const templates = parseTeamConfig(TEAM, '/ws').templates
+const template = (name: string): Template => templates.find(t => t.name === name) as Template
+const CONTEXT = { ownerSessionId: 'session-a', workspaceDir: '/ws' }
+
+function result(output: string, stopReason = 'completed'): PoolSendResult {
+  return { chatId: 'chat-worker', remoteSessionId: 'r', output, stopReason, freshSession: false, freshSessionReason: undefined, diagnostic: undefined }
+}
+
+function pool(outputs: Record<string, string[]>): WorkflowPool & { prompts: Map<string, string[]> } {
+  const prompts = new Map<string, string[]>()
+  let index = 0
+  return {
+    prompts,
+    async sendByRole(role, message) {
+      const list = prompts.get(role) ?? []
+      list.push(message)
+      prompts.set(role, list)
+      const values = outputs[role] ?? []
+      const value = values[index] ?? values.at(-1) ?? ''
+      index += 1
+      return result(value)
+    },
+  }
+}
+
+describe('workflow ask boundaries', () => {
+  it('suspends a required step, persists a checkpoint, and injects the answer on resume', async () => {
+    const ask = JSON.stringify({ ask: { title: 'Need a choice', text: 'Pick one', options: ['continue', 'stop'], recommend: 0 } })
+    const fake = pool({ worker: [ask, 'second done'] })
+    let checkpoint: WorkflowCheckpoint | undefined
+    const first = await runWorkflow(fake, template('gated'), { target: 'T' }, CONTEXT, new AbortController().signal, {}, undefined, {
+      runId: 'run-1',
+      onCheckpoint: value => { checkpoint = value },
+    })
+    expect(first.status).toBe('suspended')
+    expect(first.pendingAsk).toMatchObject({ title: 'Need a choice', text: 'Pick one', sourceStep: 'first' })
+    expect(first.steps).toEqual([{ id: 'first', results: { worker: ask } }])
+    expect(checkpoint).toMatchObject({
+      runId: 'run-1',
+      template: 'gated',
+      nextStepIndex: 1,
+      pendingAsk: { title: 'Need a choice' },
+    })
+    expect(checkpoint?.done).toHaveLength(1)
+
+    const resumed = await runWorkflow(fake, template('gated'), { target: 'T' }, CONTEXT, new AbortController().signal, {}, undefined, {
+      runId: 'run-1',
+      checkpoint,
+      answers: { first_answer: 'continue' },
+    })
+    expect(resumed.status).toBe('completed')
+    expect(resumed.steps.map(step => step.id)).toEqual(['first', 'second'])
+    expect(fake.prompts.get('worker')?.at(-1)).toContain('continue')
+    expect(fake.prompts.get('worker')?.at(-1)).not.toContain('{first_answer}')
+  })
+
+  it('auto suspends only when the output contains an ask object', async () => {
+    const ask = JSON.stringify({ ask: { title: 'Optional', text: 'Need input' } })
+    const withAsk = await runWorkflow(pool({ worker: [ask] }), template('auto'), { target: 'T' }, CONTEXT, new AbortController().signal)
+    expect(withAsk.status).toBe('suspended')
+    const withoutAsk = await runWorkflow(pool({ worker: ['plain result'] }), template('auto'), { target: 'T' }, CONTEXT, new AbortController().signal)
+    expect(withoutAsk.status).toBe('completed')
+  })
+
+  it('a required step without an ask still suspends with a fallback question', async () => {
+    const fake = pool({ worker: ['plain result'] })
+    const suspended = await runWorkflow(fake, template('gated'), { target: 'T' }, CONTEXT, new AbortController().signal)
+    expect(suspended.status).toBe('suspended')
+    expect(suspended.pendingAsk).toMatchObject({
+      sourceStep: 'first',
+      options: ['继续执行', '终止流程'],
+      allowFreeText: true,
+    })
+    expect(suspended.pendingAsk?.text).toContain('plain result')
+  })
+
+  it('fail_fast stops after a failed member instead of carrying on', async () => {
+    const fake: WorkflowPool = {
+      async sendByRole() {
+        return result('', 'error')
+      },
+    }
+    const stopped = await runWorkflow(fake, template('fast'), {}, CONTEXT, new AbortController().signal)
+    expect(stopped).toMatchObject({ status: 'failed' })
+    expect(stopped.error).toMatch(/every role failed|one or more roles failed/)
+  })
+
+  it('keeps the result shape when no ask is configured', async () => {
+    const completed: WorkflowResult = await runWorkflow(pool({ worker: ['x'] }), template('auto'), { target: 'T' }, CONTEXT, new AbortController().signal)
+    expect(completed).toEqual({ template: 'auto', status: 'completed', steps: [{ id: 'first', results: { worker: 'x' } }, { id: 'second', results: { worker: 'x' } }] })
+  })
+
+  it('supports declarative ask config with placeholders on a return_to_model gate step', async () => {
+    const gateYaml = `
+roles: []
+templates:
+  - name: deliver_gate
+    params: [plan_id, ask_title, ask_text, ask_about]
+    steps:
+      - id: confirm_delivery
+        title: 策略下发确认
+        merge: { mode: return_to_model }
+        ask:
+          policy: required
+          title: "{ask_title}"
+          text: "{ask_text}"
+          options: ["确认下发", "取消"]
+          recommend: 0
+          about: "{ask_about}"
+          key: "delivery:{plan_id}"
+          allowFreeText: false
+`
+    const gateTemplate = parseTeamConfig(gateYaml, '/ws').templates[0]!
+    let checkpoint: WorkflowCheckpoint | undefined
+    const first = await runWorkflow(
+      pool({}),
+      gateTemplate,
+      {
+        plan_id: 'dlv_99',
+        ask_title: '确认下发 TAR 策略',
+        ask_text: '目标：TAR-1；1 组、2 条规则。',
+        ask_about: 'plan_id=dlv_99；回答后调用 submit_delivery',
+      },
+      CONTEXT,
+      new AbortController().signal,
+      {},
+      undefined,
+      { runId: 'run-gate', onCheckpoint: value => { checkpoint = value } },
+    )
+    expect(first.status).toBe('suspended')
+    expect(first.pendingAsk).toMatchObject({
+      sourceStep: 'confirm_delivery',
+      title: '确认下发 TAR 策略',
+      text: '目标：TAR-1；1 组、2 条规则。',
+      options: ['确认下发', '取消'],
+      recommend: 0,
+      about: 'plan_id=dlv_99；回答后调用 submit_delivery',
+      key: 'delivery:dlv_99',
+      allowFreeText: false,
+    })
+    expect(checkpoint?.nextStepIndex).toBe(1)
+
+    const resumed = await runWorkflow(
+      pool({}),
+      gateTemplate,
+      checkpoint!.params,
+      CONTEXT,
+      new AbortController().signal,
+      {},
+      undefined,
+      {
+        runId: 'run-gate',
+        checkpoint,
+        answers: {
+          confirm_delivery: '确认下发',
+          confirm_delivery_answer: '确认下发',
+          confirm_delivery_action: 'approve',
+          confirm_delivery_choice: '确认下发',
+          confirm_delivery_card_id: '253',
+        },
+      },
+    )
+    expect(resumed.status).toBe('completed')
+    expect(resumed.params).toMatchObject({ plan_id: 'dlv_99' })
+    expect(resumed.answers).toMatchObject({
+      confirm_delivery_choice: '确认下发',
+      confirm_delivery_card_id: '253',
+    })
+  })
+})

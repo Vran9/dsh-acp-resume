@@ -533,10 +533,10 @@ function BackendStatusSection({ source, view, visibleChats, usage, now, expanded
 }
 
 /** Dot of a finished run: green completed, red failed, orange cancelled or interrupted. */
-const RUN_DOT: Readonly<Record<'completed' | 'failed' | 'aborted' | 'interrupted', ChatDotState>> = { completed: 'done', failed: 'error', aborted: 'warning', interrupted: 'warning' }
+const RUN_DOT: Readonly<Record<'completed' | 'failed' | 'aborted' | 'suspended' | 'interrupted', ChatDotState>> = { completed: 'done', failed: 'error', aborted: 'warning', suspended: 'warning', interrupted: 'warning' }
 /** Dot of a member: by outcome; still running shows the spinner, never started (a finished run) grey. */
 const MEMBER_DOT: Readonly<Record<'completed' | 'failed' | 'cancelled', ChatDotState>> = { completed: 'done', failed: 'error', cancelled: 'warning' }
-const RUN_STATUS_COPY = { completed: 'workflowCompleted', failed: 'workflowFailed', aborted: 'workflowAborted', interrupted: 'workflowInterrupted' } as const
+const RUN_STATUS_COPY = { completed: 'workflowCompleted', failed: 'workflowFailed', aborted: 'workflowAborted', suspended: 'workflowSuspended', interrupted: 'workflowInterrupted' } as const
 
 function emptyWorkflows(): Observable<WorkflowsSnapshot> {
   const snapshot: WorkflowsSnapshot = { status: 'ready', running: [], recent: [] }
@@ -571,8 +571,8 @@ function WorkflowSteps({ steps, running, onOpenChat, t }: { readonly steps: read
 }
 
 /** Left 3px rail for a settled workflow run (D29 / D47). */
-const RUN_RAIL: Readonly<Record<'completed' | 'failed' | 'aborted' | 'interrupted', RailState>> = {
-  completed: 'none', failed: 'error', aborted: 'warn', interrupted: 'warn',
+const RUN_RAIL: Readonly<Record<'completed' | 'failed' | 'aborted' | 'suspended' | 'interrupted', RailState>> = {
+  completed: 'none', failed: 'error', aborted: 'warn', suspended: 'warn', interrupted: 'warn',
 }
 
 /**
@@ -632,7 +632,9 @@ function WorkflowsSection({ source, onOpenChat, animationsOn, t }: { readonly so
               {formatTurnTime(t, { startedAt: run.startedAt, endedAt: run.endedAt }, now)}
             </span>
           </>
-        ), run.error === undefined ? t(RUN_STATUS_COPY[run.status]) : `${t(RUN_STATUS_COPY[run.status])}: ${run.error}`, run.steps, false))}
+        ), run.error === undefined
+          ? (run.status === 'suspended' && run.pendingAsk !== undefined ? run.pendingAsk.title : t(RUN_STATUS_COPY[run.status]))
+          : `${t(RUN_STATUS_COPY[run.status])}: ${run.error}`, run.steps, false))}
       </ul>
     </section>
   )

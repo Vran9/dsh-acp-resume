@@ -5,37 +5,62 @@
  * that fails (rejected send, or a turn that did not complete) is recorded as
  * `{ error }` while the others carry on, and only a step whose every role
  * failed stops the run. Prompts fill `{param}` from the call's params and
- * `{stepId}` from an earlier step's rendered results; a prompt that names no
- * earlier step gets the previous step's results appended. A `role` merge
- * sends every earlier result to the merging role and records its answer; a
- * `return_to_model` merge (last step only) just ends the run with the
- * collected results. Cancellation is the caller's signal, passed to every
- * send, so each in-flight turn settles through the D6 cancel path. The
- * engine holds no state between runs.
+ * `{stepId}` from an earlier step's rendered results; an `ask` answer is
+ * available as `{stepId_answer}`. A `role` merge sends every earlier result to
+ * the merging role and records its answer; a `return_to_model` merge (last
+ * step only) just ends the run with the collected results.
+ *
+ * A step may declare `ask: auto | required`. After the step settles, an
+ * `auto` step suspends only when its output contains a valid `ask` object;
+ * a `required` step always suspends, using the output's ask when present and
+ * a minimal fallback otherwise. The engine is otherwise stateless: the caller
+ * persists the returned checkpoint and calls `runWorkflow` again with it.
  *
  * @module dsh-acp-resume/workflow-engine
  */
 
+import { randomUUID } from 'node:crypto'
 import type { PoolSendHooks, PoolSendResult, RoleCallContext } from './pool.js'
-import type { Step, Template } from './team-config.js'
+import type { AskConfig, Step, Template } from './team-config.js'
 import type { MemberOutcome } from './workflow-record.js'
 import type { PermissionRequestResolver } from './permission-request.js'
+import type { PendingAsk, WorkflowCheckpoint } from './workflow-checkpoint.js'
+
+/** Extra details a member settlement carries into events and the output store. */
+export interface WorkflowMemberDetail {
+  readonly output?: string
+  readonly stopReason?: string
+  readonly diagnostic?: string
+  readonly failureKind?: string
+  readonly error?: string
+  readonly startedAt?: number
+  readonly endedAt?: number
+  readonly blocks?: readonly unknown[]
+  readonly usage?: unknown
+  readonly plan?: unknown
+}
 
 /**
- * Optional run observer (progress records, job progress). Called around every
- * step and every role send; a throwing observer is contained.
+ * Optional run observer (progress records, job progress, lifecycle events).
+ * Called around every step and every role send; a throwing observer is contained.
  */
 export interface WorkflowObserver {
-  stepStart?(stepId: string): void
-  /** A role member is about to be sent to; returns its member seq. */
-  memberStart?(role: string, stepId: string): number
-  /** A role member settled; `chatId` is the chat that answered, when the send produced a result. */
-  memberEnd?(seq: number, outcome: MemberOutcome, chatId?: string): void
+  stepStart?(stepId: string, title?: string): void
+  /** A role member is about to be sent to; returns its member seq. `chatId` is known when the pool can resolve it before the turn. */
+  memberStart?(role: string, stepId: string, chatId?: string, meta?: Readonly<Record<string, unknown>>): number
+  /** A role member settled; `chatId` is the chat that answered, when known. */
+  memberEnd?(seq: number, outcome: MemberOutcome, chatId?: string, detail?: WorkflowMemberDetail): void
+  stepEnd?(stepId: string, result: StepResult): void
+  suspended?(ask: PendingAsk): void
 }
 
 /** What the engine needs from the pool. */
 export interface WorkflowPool {
   sendByRole(role: string, message: string, context: RoleCallContext, signal?: AbortSignal, hooks?: PoolSendHooks): Promise<PoolSendResult>
+  /** Resolve/provision a role's chat without sending, so a member's `chatId` is available at start. */
+  startForRole?(role: string, context: RoleCallContext, signal?: AbortSignal, permissionResolver?: PermissionRequestResolver): Promise<{ readonly chatId: string; readonly fallbackNotice?: string }>
+  /** Send to an already-resolved chat (used with {@link startForRole}). */
+  send?(chatId: string, message: string, signal?: AbortSignal, hooks?: PoolSendHooks): Promise<PoolSendResult>
 }
 
 /** One role's outcome in a parallel step: its answer, or why it has none. */
@@ -49,10 +74,34 @@ export type StepResult =
 /** The run's structured output (the job output, as JSON). */
 export interface WorkflowResult {
   readonly template: string
-  readonly status: 'completed' | 'failed' | 'aborted'
-  /** Why the run stopped early; absent when completed. */
+  readonly status: 'completed' | 'failed' | 'aborted' | 'suspended'
+  /** Why the run stopped early; absent when completed or suspended. */
   readonly error?: string
   readonly steps: readonly StepResult[]
+  /** Present when the caller supplied a run id, or when the run suspended. */
+  readonly runId?: string
+  /** Present only when the run suspended on an ask boundary. */
+  readonly pendingAsk?: PendingAsk
+  /** Present when resuming a run that declared params, so callers see the original inputs. */
+  readonly params?: Readonly<Record<string, string>>
+  /** Present when resuming a run that collected ask answers. */
+  readonly answers?: Readonly<Record<string, string>>
+}
+
+/** Extra run-level inputs for resume, metadata, and checkpoint persistence. */
+export interface WorkflowRunOptions {
+  /** Stable run id; the tool and panel use it across resume. */
+  readonly runId?: string
+  /** Caller metadata merged over the template's `meta` for events and asks. */
+  readonly meta?: Readonly<Record<string, unknown>>
+  /** Answers collected from earlier asks, keyed by step id or `<stepId>_answer`. */
+  readonly answers?: Readonly<Record<string, string>>
+  /** Previous checkpoint; `nextStepIndex` and `done` resume the run. */
+  readonly checkpoint?: WorkflowCheckpoint
+  /** Called when the run suspends, so the caller can persist the checkpoint. */
+  readonly onCheckpoint?: (checkpoint: WorkflowCheckpoint) => void
+  /** Injectable clock for tests. */
+  readonly now?: () => number
 }
 
 /**
@@ -93,15 +142,41 @@ export function renderStep(step: StepResult): string {
 const PLACEHOLDER = /\{([A-Za-z_][A-Za-z0-9_-]{0,63})\}/g
 
 /**
- * Fill `{name}` placeholders: params first, then earlier step results. Unknown
- * names stay as written (prompts may hold literal braces). Without any `{stepId}`
- * reference, the previous step's results are appended.
+ * Fill `{name}` placeholders without appending previous step results.
+ * Used for declarative ask fields (title/text/options/about/key).
  */
-export function fillPrompt(prompt: string, params: Readonly<Record<string, string>>, done: readonly StepResult[]): string {
+export function fillTemplate(
+  text: string,
+  params: Readonly<Record<string, string>>,
+  done: readonly StepResult[],
+  answers: Readonly<Record<string, string>> = {},
+): string {
+  const byId = new Map(done.map(step => [step.id, step]))
+  return text.replace(PLACEHOLDER, (whole, name: string) => {
+    if (Object.hasOwn(answers, name)) return answers[name] as string
+    if (Object.hasOwn(params, name)) return params[name] as string
+    const step = byId.get(name)
+    if (step === undefined) return whole
+    return renderStep(step)
+  })
+}
+
+/**
+ * Fill `{name}` placeholders: answers first, then params, then earlier step
+ * results. Unknown names stay as written (prompts may hold literal braces).
+ * Without any `{stepId}` reference, the previous step's results are appended.
+ */
+export function fillPrompt(
+  prompt: string,
+  params: Readonly<Record<string, string>>,
+  done: readonly StepResult[],
+  answers: Readonly<Record<string, string>> = {},
+): string {
   const byId = new Map(done.map(step => [step.id, step]))
   let referencedStep = false
   const filled = prompt.replace(PLACEHOLDER, (whole, name: string) => {
-    // Own params only: `{constructor}` or `{toString}` must not pick up Object.prototype members.
+    // Own maps only: `{constructor}` or `{toString}` must not pick up Object.prototype members.
+    if (Object.hasOwn(answers, name)) return answers[name] as string
     if (Object.hasOwn(params, name)) return params[name] as string
     const step = byId.get(name)
     if (step === undefined) return whole
@@ -126,15 +201,9 @@ function message(error: unknown): string {
 }
 
 /**
- * Run `template` to its end or to the first fatal step. Never rejects: a
- * cancelled run ends `aborted`, a fatal step `failed`, with the steps done so far.
- * @param pool - role sends (auto-provisioning included).
- * @param template - a validated workspace template.
- * @param params - bound params from {@link bindParams}.
- * @param context - the calling session and its working directory.
- * @param signal - cancels every in-flight send.
- * @param observer - optional progress observer.
- * @param permissionResolver - the caller's confirmation bridge under `permission: ask`, given to every role send (seeding included); absent fails closed.
+ * Run `template` to its end, its first fatal step, its first `fail_fast`
+ * member failure, or an `ask` boundary. Never rejects: a cancelled run ends
+ * `aborted`, a fatal step `failed`, and an ask boundary `suspended`.
  */
 export async function runWorkflow(
   pool: WorkflowPool,
@@ -144,23 +213,85 @@ export async function runWorkflow(
   signal: AbortSignal,
   observer: WorkflowObserver = {},
   permissionResolver?: PermissionRequestResolver,
+  options: WorkflowRunOptions = {},
 ): Promise<WorkflowResult> {
-  const done: StepResult[] = []
-  const reported: StepResult[] = []
-  const stop = (status: 'failed' | 'aborted', error: string): WorkflowResult => ({ template: template.name, status, error, steps: reported })
-  for (const step of template.steps) {
+  const now = options.now ?? Date.now
+  const runId = options.runId ?? randomUUID()
+  const checkpoint = options.checkpoint
+  const done: StepResult[] = checkpoint === undefined ? [] : [...checkpoint.done]
+  const reported: StepResult[] = [...done]
+  const startIndex = checkpoint?.nextStepIndex ?? 0
+  const answers: Record<string, string> = { ...(checkpoint?.answers ?? {}), ...(options.answers ?? {}) }
+  const startedAt = checkpoint?.startedAt ?? now()
+  const runMeta = { ...(template.meta ?? {}), ...(options.meta ?? {}) }
+  const exposeRunId = options.runId !== undefined
+  const stop = (status: 'failed' | 'aborted', error: string): WorkflowResult => ({
+    template: template.name,
+    status,
+    error,
+    steps: reported,
+    ...(exposeRunId ? { runId } : {}),
+  })
+
+  for (let index = startIndex; index < template.steps.length; index += 1) {
+    const step = template.steps[index]!
     if (signal.aborted) return stop('aborted', 'the workflow was cancelled')
-    contained(() => observer.stepStart?.(step.id))
+    contained(() => observer.stepStart?.(step.id, step.title))
     const notices = new Map<string, string>()
     const send = observedSend(pool, observer, context, signal, permissionResolver, notices)
-    const outcome = await runStep(send, step, params, done)
-    if (outcome.result !== undefined) done.push(outcome.result)
+    const outcome = await runStep(send, step, params, done, answers)
     const report = memberReport(step, outcome, notices)
-    if (report !== undefined) reported.push(report)
+    if (outcome.result !== undefined) {
+      done.push(outcome.result)
+      reported.push(report ?? outcome.result)
+      contained(() => observer.stepEnd?.(step.id, report ?? (outcome.result as StepResult)))
+    }
     if (signal.aborted) return stop('aborted', 'the workflow was cancelled')
     if (outcome.fatal !== undefined) return stop('failed', `step ${step.id}: ${outcome.fatal}`)
+    if (step.onError === 'fail_fast' && outcome.failedMember === true) {
+      return stop('failed', `step ${step.id}: one or more roles failed`)
+    }
+    const ask = askForStep(step, outcome, params, done, answers, runMeta, runId, now)
+    if (ask !== undefined) {
+      const saved: WorkflowCheckpoint = {
+        v: 1,
+        runId,
+        ownerSessionId: context.ownerSessionId,
+        workspaceDir: context.workspaceDir,
+        template: template.name,
+        params,
+        ...(Object.keys(runMeta).length === 0 ? {} : { meta: runMeta }),
+        done: [...done],
+        nextStepIndex: index + 1,
+        pendingAsk: ask,
+        answers,
+        startedAt,
+        updatedAt: now(),
+      }
+      try {
+        options.onCheckpoint?.(saved)
+      } catch {
+        /* a checkpoint observer cannot break the run */
+      }
+      contained(() => observer.suspended?.(ask))
+      return {
+        template: template.name,
+        status: 'suspended',
+        steps: reported,
+        runId,
+        pendingAsk: ask,
+      }
+    }
   }
-  return { template: template.name, status: 'completed', steps: reported }
+  const completed: WorkflowResult = {
+    template: template.name,
+    status: 'completed',
+    steps: reported,
+    ...(exposeRunId ? { runId } : {}),
+    ...(checkpoint !== undefined && Object.keys(params).length > 0 ? { params } : {}),
+    ...(checkpoint !== undefined && Object.keys(answers).length > 0 ? { answers } : {}),
+  }
+  return completed
 }
 
 /** Add creation receipts only to the caller's JSON. Later workers receive the original answers. */
@@ -184,10 +315,14 @@ function memberReport(step: Step, outcome: { result?: StepResult; fatal?: string
 }
 
 /** One role send in a given step. */
-type StepSend = (role: string, stepId: string, prompt: string) => Promise<PoolSendResult>
+type StepSend = (role: string, stepId: string, prompt: string, meta?: Readonly<Record<string, unknown>>) => Promise<PoolSendResult>
 
 function contained<T>(call: () => T): T | undefined {
-  try { return call() } catch { return undefined }
+  try {
+    return call()
+  } catch {
+    return undefined
+  }
 }
 
 /** Member outcome of a settled (or rejected) send. */
@@ -196,19 +331,64 @@ function outcomeOf(result: PoolSendResult | undefined, signal: AbortSignal): Mem
   return result?.stopReason === 'completed' ? 'completed' : 'failed'
 }
 
-/** Wrap each role send in the observer's member start and end. */
-function observedSend(pool: WorkflowPool, observer: WorkflowObserver, context: RoleCallContext, signal: AbortSignal, permissionResolver: PermissionRequestResolver | undefined, notices: Map<string, string>): StepSend {
-  return async (role, stepId, prompt) => {
-    const seq = contained(() => observer.memberStart?.(role, stepId))
+function detailOf(result: PoolSendResult | undefined, startedAt: number): WorkflowMemberDetail {
+  if (result === undefined) return { startedAt, endedAt: Date.now() }
+  return {
+    output: result.output,
+    stopReason: result.stopReason,
+    ...(result.diagnostic === undefined ? {} : { diagnostic: result.diagnostic }),
+    ...(result.failureKind === undefined ? {} : { failureKind: result.failureKind }),
+    ...(result.blocks === undefined ? {} : { blocks: result.blocks }),
+    ...(result.usage === undefined ? {} : { usage: result.usage }),
+    ...(result.plan === undefined ? {} : { plan: result.plan }),
+    startedAt,
+    endedAt: Date.now(),
+  }
+}
+
+/**
+ * Wrap each role send in the observer's member start and end. When the pool can
+ * resolve a role's chat before the turn, the start carries its `chatId`; a
+ * pool that only offers `sendByRole` still works and reports it at settlement.
+ */
+function observedSend(
+  pool: WorkflowPool,
+  observer: WorkflowObserver,
+  context: RoleCallContext,
+  signal: AbortSignal,
+  permissionResolver: PermissionRequestResolver | undefined,
+  notices: Map<string, string>,
+): StepSend {
+  return async (role, stepId, prompt, meta) => {
+    const startedAt = Date.now()
+    let resolved: { readonly chatId: string; readonly fallbackNotice?: string } | undefined
+    try {
+      resolved = pool.startForRole === undefined
+        ? undefined
+        : await pool.startForRole(role, context, signal, permissionResolver)
+    } catch (error: unknown) {
+      const seq = contained(() => observer.memberStart?.(role, stepId, undefined, meta))
+      if (seq !== undefined) {
+        contained(() => observer.memberEnd?.(seq, 'failed', undefined, { error: message(error), startedAt, endedAt: Date.now() }))
+      }
+      throw error
+    }
+    const seq = contained(() => observer.memberStart?.(role, stepId, resolved?.chatId, meta))
+    const hooks: PoolSendHooks = {
+      ...(permissionResolver === undefined ? {} : { permissionResolver }),
+      onBackendFallback: notice => { notices.set(role, notice) },
+    }
+    if (resolved?.fallbackNotice !== undefined) hooks.onBackendFallback?.(resolved.fallbackNotice)
     let result: PoolSendResult | undefined
     try {
-      result = await pool.sendByRole(role, prompt, context, signal, {
-        permissionResolver,
-        onBackendFallback: notice => { notices.set(role, notice) },
-      })
+      result = resolved !== undefined && pool.send !== undefined
+        ? await pool.send(resolved.chatId, prompt, signal, hooks)
+        : await pool.sendByRole(role, prompt, context, signal, hooks)
       return result
     } finally {
-      if (seq !== undefined) contained(() => { observer.memberEnd?.(seq, outcomeOf(result, signal), result?.chatId) })
+      if (seq !== undefined) {
+        contained(() => observer.memberEnd?.(seq, outcomeOf(result, signal), result?.chatId ?? resolved?.chatId, detailOf(result, startedAt)))
+      }
     }
   }
 }
@@ -218,23 +398,26 @@ async function runStep(
   step: Step,
   params: Readonly<Record<string, string>>,
   done: readonly StepResult[],
-): Promise<{ readonly result?: StepResult; readonly fatal?: string }> {
+  answers: Readonly<Record<string, string>>,
+): Promise<{ readonly result?: StepResult; readonly fatal?: string; readonly failedMember?: boolean }> {
   if ('merge' in step) {
     if (step.merge.mode === 'return_to_model') return { result: { id: step.id, mode: 'return_to_model' } }
     const context_ = done.map(renderStep).filter(text => text !== '').join('\n\n')
-    const prompt = `${fillPrompt(step.merge.prompt ?? DEFAULT_MERGE_PROMPT, params, [])}\n\n${context_}`
+    const prompt = `${fillPrompt(step.merge.prompt ?? DEFAULT_MERGE_PROMPT, params, [], answers)}\n\n${context_}`
     try {
-      const sent = await send(step.merge.role, step.id, prompt)
+      const sent = await send(step.merge.role, step.id, prompt, step.meta)
       const error = turnError(sent)
-      return error === undefined ? { result: { id: step.id, result: sent.output } } : { fatal: `merge role ${step.merge.role}: ${error}` }
+      return error === undefined
+        ? { result: { id: step.id, result: sent.output } }
+        : { fatal: `merge role ${step.merge.role}: ${error}`, failedMember: true }
     } catch (error: unknown) {
-      return { fatal: `merge role ${step.merge.role}: ${message(error)}` }
+      return { fatal: `merge role ${step.merge.role}: ${message(error)}`, failedMember: true }
     }
   }
   const settled = await Promise.all(step.parallel.map(async (ref): Promise<[string, RoleResult]> => {
-    const prompt = fillPrompt(ref.prompt ?? step.prompt ?? '', params, done)
+    const prompt = fillPrompt(ref.prompt ?? step.prompt ?? '', params, done, answers)
     try {
-      const sent = await send(ref.role, step.id, prompt)
+      const sent = await send(ref.role, step.id, prompt, { ...(step.meta ?? {}), ...(ref.meta ?? {}) })
       const error = turnError(sent)
       return [ref.role, error === undefined ? sent.output : { error }]
     } catch (error: unknown) {
@@ -242,6 +425,210 @@ async function runStep(
     }
   }))
   const results = Object.fromEntries(settled)
+  const failedMember = settled.some(([, result]) => typeof result !== 'string')
   const allFailed = settled.every(([, result]) => typeof result !== 'string')
-  return { result: { id: step.id, results }, ...(allFailed ? { fatal: 'every role failed' } : {}) }
+  return {
+    result: { id: step.id, results },
+    ...(allFailed ? { fatal: 'every role failed' } : {}),
+    ...(failedMember ? { failedMember: true } : {}),
+  }
+}
+
+function askConfigOf(step: Step): AskConfig {
+  if (step.ask === undefined) return { policy: 'never' }
+  return typeof step.ask === 'string' ? { policy: step.ask } : step.ask
+}
+
+/** Return a pending ask for a step, or undefined to continue. */
+function askForStep(
+  step: Step,
+  outcome: { readonly result?: StepResult; readonly fatal?: string },
+  params: Readonly<Record<string, string>>,
+  done: readonly StepResult[],
+  answers: Readonly<Record<string, string>>,
+  runMeta: Readonly<Record<string, unknown>>,
+  runId: string,
+  now: () => number,
+): PendingAsk | undefined {
+  const config = askConfigOf(step)
+  if (config.policy === 'never' || outcome.result === undefined) return undefined
+  const asked = extractAsk(outcome.result, step, config, params, done, answers, runMeta, runId, now)
+  if (asked !== undefined) return asked
+  if (config.policy === 'auto') return undefined
+  return synthesizeAsk(outcome.result, step, config, params, done, answers, runMeta, runId, now)
+}
+
+function askMeta(step: Step, runMeta: Readonly<Record<string, unknown>>): Readonly<Record<string, unknown>> {
+  return {
+    ...runMeta,
+    ...(step.meta ?? {}),
+    step_id: step.id,
+  }
+}
+
+function extractAsk(
+  result: StepResult,
+  step: Step,
+  config: AskConfig,
+  params: Readonly<Record<string, string>>,
+  done: readonly StepResult[],
+  answers: Readonly<Record<string, string>>,
+  runMeta: Readonly<Record<string, unknown>>,
+  runId: string,
+  now: () => number,
+): PendingAsk | undefined {
+  const texts: string[] = []
+  if ('results' in result) {
+    for (const value of Object.values(result.results)) if (typeof value === 'string') texts.push(value)
+  } else if ('result' in result) {
+    texts.push(result.result)
+  }
+  for (const text of texts) {
+    const value = parseJsonObject(text)
+    if (value === undefined) continue
+    const candidate = value['ask'] ?? value['pendingAsk']
+    const ask = normalizeAsk(candidate, step, config, params, done, answers, runMeta, runId, now)
+    if (ask !== undefined) return ask
+  }
+  return undefined
+}
+
+function configuredOptions(
+  config: AskConfig,
+  params: Readonly<Record<string, string>>,
+  done: readonly StepResult[],
+  answers: Readonly<Record<string, string>>,
+): string[] {
+  if (config.options === undefined) return []
+  return config.options
+    .map(option => fillTemplate(option, params, done, answers))
+    .filter(option => option.trim() !== '')
+}
+
+function normalizeAsk(
+  value: unknown,
+  step: Step,
+  config: AskConfig,
+  params: Readonly<Record<string, string>>,
+  done: readonly StepResult[],
+  answers: Readonly<Record<string, string>>,
+  runMeta: Readonly<Record<string, unknown>>,
+  runId: string,
+  now: () => number,
+): PendingAsk | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
+  const source = value as Record<string, unknown>
+  const title = typeof source['title'] === 'string' ? source['title'].trim() : ''
+  const text = typeof source['text'] === 'string'
+    ? source['text'].trim()
+    : typeof source['prompt'] === 'string'
+      ? source['prompt'].trim()
+      : typeof source['message'] === 'string'
+        ? source['message'].trim()
+        : ''
+  if (title === '' || text === '') return undefined
+  const sourceOptions = Array.isArray(source['options'])
+    ? source['options'].filter((option): option is string => typeof option === 'string' && option.trim() !== '')
+    : []
+  const options = sourceOptions.length > 0 ? sourceOptions : configuredOptions(config, params, done, answers)
+  const rawRecommend = typeof source['recommend'] === 'number' && Number.isSafeInteger(source['recommend']) && source['recommend'] >= 0
+    ? source['recommend']
+    : (config.recommend ?? 0)
+  const recommend = Math.min(rawRecommend, Math.max(0, options.length - 1))
+  const allowFreeText = typeof source['allowFreeText'] === 'boolean'
+    ? source['allowFreeText']
+    : (config.allowFreeText ?? false)
+  const rawAbout = typeof source['about'] === 'string' && source['about'].trim() !== ''
+    ? source['about']
+    : config.about !== undefined
+      ? fillTemplate(config.about, params, done, answers)
+      : ''
+  const rawKey = typeof source['key'] === 'string' && source['key'].trim() !== ''
+    ? source['key'].trim()
+    : config.key !== undefined
+      ? fillTemplate(config.key, params, done, answers).trim()
+      : ''
+  return {
+    gateId: randomUUID(),
+    runId,
+    sourceStep: step.id,
+    title,
+    text,
+    options,
+    recommend,
+    allowFreeText,
+    ...(rawAbout.trim() === '' ? {} : { about: rawAbout }),
+    ...(rawKey === '' ? {} : { key: rawKey }),
+    createdAt: now(),
+    meta: askMeta(step, runMeta),
+  }
+}
+
+function synthesizeAsk(
+  result: StepResult,
+  step: Step,
+  config: AskConfig,
+  params: Readonly<Record<string, string>>,
+  done: readonly StepResult[],
+  answers: Readonly<Record<string, string>>,
+  runMeta: Readonly<Record<string, unknown>>,
+  runId: string,
+  now: () => number,
+): PendingAsk {
+  const filledTitle = config.title !== undefined ? fillTemplate(config.title, params, done, answers) : ''
+  const title = filledTitle.trim() !== ''
+    ? filledTitle
+    : step.title === undefined || step.title.trim() === ''
+      ? `需要你确认：${step.id}`
+      : `需要你确认：${step.title.trim()}`
+  const filledText = config.text !== undefined ? fillTemplate(config.text, params, done, answers) : ''
+  const rendered = renderStep(result)
+  const text = filledText.trim() !== ''
+    ? filledText
+    : `“${step.title?.trim() || step.id}”已完成。请确认是否继续。\n\n${clip(rendered, 1800)}`
+  const customOptions = configuredOptions(config, params, done, answers)
+  const options = customOptions.length > 0 ? customOptions : ['继续执行', '终止流程']
+  const recommend = Math.min(config.recommend ?? 0, Math.max(0, options.length - 1))
+  const allowFreeText = config.allowFreeText ?? true
+  const about = config.about !== undefined ? fillTemplate(config.about, params, done, answers) : ''
+  const key = config.key !== undefined ? fillTemplate(config.key, params, done, answers).trim() : ''
+  return {
+    gateId: randomUUID(),
+    runId,
+    sourceStep: step.id,
+    title,
+    text,
+    options,
+    recommend,
+    allowFreeText,
+    ...(about.trim() === '' ? {} : { about }),
+    ...(key === '' ? {} : { key }),
+    createdAt: now(),
+    meta: askMeta(step, runMeta),
+  }
+}
+
+function parseJsonObject(text: string): Record<string, unknown> | undefined {
+  const trimmed = text.trim()
+  if (trimmed === '') return undefined
+  const candidates = [trimmed]
+  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(trimmed)
+  if (fenced?.[1] !== undefined) candidates.push(fenced[1].trim())
+  const first = trimmed.indexOf('{')
+  const last = trimmed.lastIndexOf('}')
+  if (first >= 0 && last > first) candidates.push(trimmed.slice(first, last + 1))
+  for (const candidate of candidates) {
+    try {
+      const value: unknown = JSON.parse(candidate)
+      if (typeof value === 'object' && value !== null && !Array.isArray(value)) return value as Record<string, unknown>
+    } catch {
+      /* try the next shape */
+    }
+  }
+  return undefined
+}
+
+function clip(text: string, limit: number): string {
+  const chars = Array.from(text)
+  return chars.length <= limit ? text : `${chars.slice(0, limit).join('')}…`
 }
