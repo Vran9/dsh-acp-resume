@@ -1,0 +1,309 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1360 860" width="1360" height="860" role="img" aria-label="AutoLoop 到 DSH 与 dsh-acp-resume 多智能体编排整体架构图">
+  <defs>
+    <style>
+      .font { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+      .title { font-size: 22px; font-weight: 700; fill: #0f172a; }
+      .subtitle { font-size: 13px; fill: #475569; }
+      .layer-title { font-size: 14px; font-weight: 700; }
+      .layer-sub { font-size: 11px; fill: #64748b; }
+      .box-title { font-size: 13px; font-weight: 700; fill: #0f172a; }
+      .box-text { font-size: 11.5px; fill: #334155; }
+      .box-mono { font-size: 11px; fill: #1e293b; }
+      .badge { font-size: 10.5px; font-weight: 600; }
+      .edge-label { font-size: 11px; font-weight: 600; }
+      .legend-text { font-size: 12px; fill: #334155; }
+    </style>
+    <filter id="shadow" x="-4%" y="-4%" width="108%" height="108%">
+      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#0f172a" flood-opacity="0.06"/>
+    </filter>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#2563eb"/>
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#059669"/>
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#d97706"/>
+    </marker>
+    <marker id="arrow-slate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#64748b"/>
+    </marker>
+  </defs>
+
+  <!-- Canvas Background -->
+  <rect x="0" y="0" width="1360" height="860" rx="14" fill="#f8fafc"/>
+
+  <!-- Header -->
+  <rect x="24" y="20" width="1312" height="68" rx="12" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.2" filter="url(#shadow)"/>
+  <rect x="24" y="20" width="8" height="68" rx="4" fill="#2563eb"/>
+  <text x="50" y="49" class="font title">AutoLoop → DSH → dsh-acp-resume 多智能体编排整体架构</text>
+  <text x="50" y="72" class="font subtitle">事件驱动调度 · 持久 ACP 会话池 · 声明式多角色工作流与人工确认门控 · 生命周期事件总线与远程容器扩展</text>
+  <rect x="1150" y="37" width="166" height="32" rx="16" fill="#eff6ff" stroke="#bfdbfe"/>
+  <text x="1233" y="57" text-anchor="middle" class="font badge" fill="#1d4ed8">dsh-acp-resume v1.0.1</text>
+
+  <!-- ====================================================================== -->
+  <!-- COLUMN 1: Upstream Business & AutoLoop Hub (x=24..304)                 -->
+  <!-- ====================================================================== -->
+  <rect x="24" y="106" width="280" height="670" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2" filter="url(#shadow)"/>
+  <rect x="24" y="106" width="280" height="40" rx="12" fill="#eef2ff"/>
+  <rect x="24" y="134" width="280" height="12" fill="#eef2ff"/>
+  <text x="42" y="131" class="font layer-title" fill="#3730a3">① 业务与事件中台层</text>
+
+  <!-- Box 1A: ad-dispatch -->
+  <rect x="40" y="162" width="248" height="176" rx="10" fill="#f8fafc" stroke="#c7d2fe" stroke-width="1.2"/>
+  <text x="54" y="184" class="font box-title">响应中心 · ad-dispatch</text>
+  <text x="54" y="203" class="font box-text">• 漏洞/业务事件触发与编排状态机</text>
+  <text x="54" y="221" class="font box-text">• 落库 MySQL / 只读 ClickHouse</text>
+  <text x="54" y="239" class="font box-text">• 提供 MCP 下发工具（ad_dispatch）</text>
+  <rect x="52" y="253" width="224" height="34" rx="6" fill="#ecfdf5" stroke="#a7f3d0"/>
+  <text x="62" y="268" class="mono box-mono" fill="#065f46">POST /api/v1/ad-dispatch</text>
+  <text x="62" y="282" class="mono box-mono" fill="#065f46">     /acp/events (Webhook)</text>
+  <rect x="52" y="294" width="224" height="32" rx="6" fill="#eff6ff" stroke="#bfdbfe"/>
+  <text x="62" y="314" class="font box-text" fill="#1e40af">前端响应页面 / BFF（轨迹与流）</text>
+
+  <!-- Box 1B: agent-autoloop -->
+  <rect x="40" y="356" width="248" height="252" rx="10" fill="#f8fafc" stroke="#c7d2fe" stroke-width="1.2"/>
+  <text x="54" y="378" class="font box-title">事件调度中台 · agent-autoloop</text>
+  <text x="54" y="397" class="font box-text">• 内核：只收、只分、只派、只记（事实日志）</text>
+  <text x="54" y="415" class="font box-text">• 按规则分派轮次，一轮不阻塞等人</text>
+
+  <rect x="52" y="428" width="224" height="84" rx="8" fill="#ffffff" stroke="#cbd5e1"/>
+  <text x="62" y="446" class="font box-title" style="font-size:12px;">接单插件：aidk-orchestration</text>
+  <text x="62" y="464" class="font box-text">• acp-resume.ts：映射 acp_&lt;chatId&gt;</text>
+  <text x="62" y="481" class="font box-text">• workflow-suspend.ts：挂起转确认卡</text>
+  <text x="62" y="498" class="font box-text">• report.ts / control.ts：绑定与心跳</text>
+
+  <rect x="52" y="522" width="224" height="72" rx="8" fill="#ffffff" stroke="#cbd5e1"/>
+  <text x="62" y="540" class="font box-title" style="font-size:12px;">宿主桥接：dsh-host Client</text>
+  <text x="62" y="558" class="font box-text">• 经 WebSocket /api/remote.mux</text>
+  <text x="62" y="575" class="font box-text">• 建会话 / 续聊 / 读事件 / 查 acpResume</text>
+
+  <!-- Box 1C: Human / Channels -->
+  <rect x="40" y="626" width="248" height="134" rx="10" fill="#fffbeb" stroke="#fcd34d" stroke-width="1.2"/>
+  <text x="54" y="648" class="font box-title" fill="#92400e">人工确认通道（飞书 / 卡片 / Webhook）</text>
+  <text x="54" y="668" class="font box-text">• 收到 suspended ask 确认卡片</text>
+  <text x="54" y="686" class="font box-text">• 携带 runId / gateId / cardId</text>
+  <text x="54" y="704" class="font box-text">• 人工拍板（确认 / 拒绝 / 重跑）</text>
+  <text x="54" y="722" class="font box-text">• 触发新一轮唤醒 AutoLoop 继续编排</text>
+  <rect x="54" y="732" width="220" height="20" rx="4" fill="#fef3c7"/>
+  <text x="164" y="746" text-anchor="middle" class="mono box-mono" fill="#92400e">acp_run/&lt;runId&gt;/gate/&lt;gateId&gt;</text>
+
+  <!-- Internal vertical arrows in Col 1 -->
+  <path d="M 164 338 L 164 354" stroke="#2563eb" stroke-width="1.8" marker-end="url(#arrow-blue)"/>
+  <path d="M 120 608 L 120 624" stroke="#d97706" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#arrow-amber)"/>
+  <path d="M 208 626 L 208 610" stroke="#d97706" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#arrow-amber)"/>
+
+  <!-- ====================================================================== -->
+  <!-- COLUMN 2: DSH Host (x=336..560)                                        -->
+  <!-- ====================================================================== -->
+  <rect x="336" y="106" width="224" height="670" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2" filter="url(#shadow)"/>
+  <rect x="336" y="106" width="224" height="40" rx="12" fill="#e0f2fe"/>
+  <rect x="336" y="134" width="224" height="12" fill="#e0f2fe"/>
+  <text x="354" y="131" class="font layer-title" fill="#075985">② DSH Host 执行宿主</text>
+
+  <!-- Box 2A: Agent Presets -->
+  <rect x="352" y="162" width="192" height="168" rx="10" fill="#f8fafc" stroke="#bae6fd" stroke-width="1.2"/>
+  <text x="366" y="184" class="font box-title">主智能体会话 / 预设</text>
+  <text x="366" y="204" class="font box-text">• standard（御枢主智能体）</text>
+  <text x="366" y="222" class="font box-text">• workflow（编排协调者）</text>
+  <text x="366" y="240" class="font box-text">• ACP Dispatcher（纯派工）</text>
+  <text x="366" y="258" class="font box-text">• chat（直连问答瘦预设）</text>
+  <rect x="364" y="272" width="168" height="44" rx="6" fill="#ffffff" stroke="#e2e8f0"/>
+  <text x="372" y="289" class="font box-text">通过 Cordis Profile 加载：</text>
+  <text x="372" y="306" class="mono box-mono">patch.yml / skills</text>
+
+  <!-- Box 2B: Host Runtime Services -->
+  <rect x="352" y="348" width="192" height="218" rx="10" fill="#f8fafc" stroke="#bae6fd" stroke-width="1.2"/>
+  <text x="366" y="370" class="font box-title">DSH 宿主基础服务</text>
+  <text x="366" y="392" class="font box-text">• ctx.tools 工具运行时</text>
+  <text x="366" y="412" class="font box-text">• ctx.jobs 后台任务队列</text>
+  <text x="366" y="430" class="font box-text">  （acp-chat / wait_agent）</text>
+  <text x="366" y="450" class="font box-text">• ctx.subagents 扩展点</text>
+  <text x="366" y="470" class="font box-text">• Remote Mux (WebSocket)</text>
+  <text x="366" y="488" class="font box-text">  /api/remote.mux 多路复用</text>
+  <text x="366" y="508" class="font box-text">• MCP Client（业务下发等）</text>
+  <text x="366" y="528" class="font box-text">• LLM Router（模型接入）</text>
+  <text x="366" y="548" class="font box-text">• job-wait-gate 等待门控</text>
+
+  <!-- Box 2C: Panel UI -->
+  <rect x="352" y="584" width="192" height="176" rx="10" fill="#f8fafc" stroke="#bae6fd" stroke-width="1.2"/>
+  <text x="366" y="606" class="font box-title">右侧栏可观测面板</text>
+  <text x="366" y="626" class="font box-text">• 团队派工（多队切换）</text>
+  <text x="366" y="644" class="font box-text">• 工作流进度与挂起提示</text>
+  <text x="366" y="662" class="font box-text">  （running / suspended）</text>
+  <text x="366" y="680" class="font box-text">• 在途结构化时间线流</text>
+  <text x="366" y="698" class="font box-text">  （TurnBlocks / Plan / Usage）</text>
+  <text x="366" y="716" class="font box-text">• 后端状态 / 额度 / 热设置</text>
+  <text x="366" y="734" class="font box-text">• Dispatcher 回落一键切回</text>
+
+  <!-- ====================================================================== -->
+  <!-- COLUMN 3: dsh-acp-resume Plugin Core (x=594..1026)                     -->
+  <!-- ====================================================================== -->
+  <rect x="594" y="106" width="432" height="670" rx="12" fill="#ffffff" stroke="#2563eb" stroke-width="2" filter="url(#shadow)"/>
+  <rect x="594" y="106" width="432" height="42" rx="12" fill="#dbeafe"/>
+  <rect x="594" y="136" width="432" height="12" fill="#dbeafe"/>
+  <text x="612" y="132" class="font layer-title" fill="#1e3a8a">③ dsh-acp-resume 编排与会话插件（本仓库核心）</text>
+
+  <!-- Sub-box 3A: Model Tools -->
+  <rect x="612" y="162" width="396" height="106" rx="10" fill="#f8fafc" stroke="#93c5fd" stroke-width="1.2"/>
+  <text x="626" y="183" class="font box-title" fill="#1e40af">A. 模型工具层（src/tools.ts · 11 个工具）</text>
+  <text x="626" y="203" class="mono box-mono">会话：acp_chat_start | send | list | steer | stop | close</text>
+  <text x="626" y="222" class="mono box-mono">编排：acp_team_list  | acp_workflow | acp_workflow_resume</text>
+  <text x="626" y="241" class="mono box-mono">状态：acp_backend_status | acp_backend_usage</text>
+  <text x="626" y="258" class="font layer-sub">支持后台 Job 立即返回 jobId + cardId 透传；保留官方 one-shot provider 隔离</text>
+
+  <!-- Sub-box 3B: Workflow Engine + Checkpoint -->
+  <rect x="612" y="282" width="396" height="162" rx="10" fill="#fffbeb" stroke="#fbbf24" stroke-width="1.3"/>
+  <text x="626" y="303" class="font box-title" fill="#92400e">B. 声明式工作流引擎与人工确认门控</text>
+  <text x="626" y="321" class="mono box-mono" fill="#78350f">workflow-engine.ts · workflow-checkpoint.ts · team-config.ts</text>
+  <text x="626" y="341" class="font box-text">• 读取工作区 .agents/acp-team.yml 与 acp-teams/*.yml 蓝图</text>
+  <text x="626" y="359" class="font box-text">• 步骤编排：parallel 并行 / merge(role | return_to_model) / onError</text>
+  <text x="626" y="377" class="font box-text">• 占位符注入：{param}、{stepId}、{stepId_answer}，meta 原样透传</text>
+  <text x="626" y="395" class="font box-text">• 声明式门控 step.ask（never | auto | required + AskConfig）：</text>
+  <text x="626" y="413" class="font box-text">  到达门控 → 写 checkpoints/&lt;runId&gt;.json → 返回 suspended 挂起</text>
+  <text x="626" y="431" class="font box-text">• 跨轮恢复：approve / reject / rerun，完结回传 params 与 answers</text>
+
+  <!-- Sub-box 3C: Persistent Session Pool -->
+  <rect x="612" y="458" width="396" height="142" rx="10" fill="#f8fafc" stroke="#93c5fd" stroke-width="1.2"/>
+  <text x="626" y="479" class="font box-title" fill="#1e40af">C. 持久会话池、花名册与协议适配</text>
+  <text x="626" y="497" class="mono box-mono">pool.ts · roster.ts · connection.ts · connection-codex.ts</text>
+  <text x="626" y="517" class="font box-text">• 按 ownerSessionId 隔离花名册（role → chatId），首轮自动 seeding</text>
+  <text x="626" y="535" class="font box-text">• 进程保活、单飞互斥、空闲释放、断连自动 session/load 重连与降级</text>
+  <text x="626" y="553" class="font box-text">• 多协议适配：标准 ACP JSON-RPC 2.0 (stdio) + Codex app-server</text>
+  <text x="626" y="571" class="font box-text">• 持久存储：registry.json · turns/*.jsonl · workflows/*.jsonl</text>
+  <text x="626" y="589" class="font box-text">  · outputs/&lt;runId&gt;/&lt;step&gt;__&lt;role&gt;.json（全量未截断产物）</text>
+
+  <!-- Sub-box 3D: Event Bus + Sinks + Panel RPC -->
+  <rect x="612" y="614" width="396" height="146" rx="10" fill="#ecfdf5" stroke="#34d399" stroke-width="1.3"/>
+  <text x="626" y="635" class="font box-title" fill="#065f46">D. 生命周期事件总线、Webhook 与 Remote 服务</text>
+  <text x="626" y="653" class="mono box-mono" fill="#065f46">event-bus.ts · event-sinks.ts · output-store.ts · panel.ts</text>
+  <text x="626" y="673" class="font box-text">• AcpEventBus（1000 条环形缓冲）：workflow.* / turn.*（含 30s 心跳）</text>
+  <text x="626" y="691" class="font box-text">• EventSinkDispatcher：异步队列 Webhook、过滤、重试、${ENV} 头展开</text>
+  <text x="626" y="709" class="font box-text">  支持 includeOutput / includeTraceBlocks 或轻载 outputRef</text>
+  <text x="626" y="727" class="font box-text">• Remote RPC (acpResume/*)：list / turns / watch / watchEvents /</text>
+  <text x="626" y="745" class="font box-text">  workflowRun / workflowOutput / resumeWorkflow / sinks / deliveries</text>
+
+  <!-- Internal vertical flow inside Col 3 -->
+  <path d="M 810 268 L 810 280" stroke="#2563eb" stroke-width="1.6" marker-end="url(#arrow-blue)"/>
+  <path d="M 810 444 L 810 456" stroke="#2563eb" stroke-width="1.6" marker-end="url(#arrow-blue)"/>
+  <path d="M 810 600 L 810 612" stroke="#059669" stroke-width="1.6" marker-end="url(#arrow-green)"/>
+
+  <!-- ====================================================================== -->
+  <!-- COLUMN 4: ACP Sub-Agents Layer (x=1060..1336)                          -->
+  <!-- ====================================================================== -->
+  <rect x="1060" y="106" width="276" height="670" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2" filter="url(#shadow)"/>
+  <rect x="1060" y="106" width="276" height="40" rx="12" fill="#f3e8ff"/>
+  <rect x="1060" y="134" width="276" height="12" fill="#f3e8ff"/>
+  <text x="1078" y="131" class="font layer-title" fill="#6b21a8">④ ACP 子智能体执行层</text>
+
+  <!-- Box 4A: Local stdio mode -->
+  <rect x="1076" y="162" width="244" height="162" rx="10" fill="#faf5ff" stroke="#d8b4fe" stroke-width="1.2"/>
+  <text x="1090" y="184" class="font box-title" fill="#581c87">接入方式 A · 本地子进程 (stdio)</text>
+  <text x="1090" y="204" class="font box-text">• 通用 CLI：kiro-cli acp / agy acp</text>
+  <text x="1090" y="222" class="font box-text">• 私有协议：codex app-server</text>
+  <text x="1090" y="240" class="font box-text">• 自定义包装脚本：</text>
+  <rect x="1088" y="250" width="220" height="24" rx="5" fill="#ffffff" stroke="#e9d5ff"/>
+  <text x="1096" y="266" class="mono box-mono">/opt/acp-agents/run-agent.sh</text>
+  <text x="1090" y="294" class="font box-text">• 直接通过 stdin/stdout 管道通信</text>
+  <text x="1090" y="312" class="font box-text">• 同容器/宿主机零网络延迟</text>
+
+  <!-- Box 4B: Remote WebSocket mode -->
+  <rect x="1076" y="342" width="244" height="170" rx="10" fill="#faf5ff" stroke="#d8b4fe" stroke-width="1.2"/>
+  <text x="1090" y="364" class="font box-title" fill="#581c87">接入方式 B · 远程容器 (WS-stdio)</text>
+  <text x="1090" y="384" class="font box-text">• DSH 侧零改造，command 指向：</text>
+  <rect x="1088" y="394" width="220" height="24" rx="5" fill="#ffffff" stroke="#e9d5ff"/>
+  <text x="1096" y="410" class="mono box-mono">acp-ws-proxy.mjs ws://.../acp</text>
+  <text x="1090" y="438" class="font box-text">• NDJSON 透明桥接 + Bearer Token</text>
+  <text x="1090" y="456" class="font box-text">• WS Ping/Pong 保活防网关断连</text>
+  <text x="1090" y="474" class="font box-text">• 远端容器按连接 spawn 子进程</text>
+  <text x="1090" y="492" class="font box-text">• 支持单容器聚合或独立 Pod 拆分</text>
+
+  <!-- Box 4C: Typical Role Fleet -->
+  <path d="M 1198 512 L 1198 528" stroke="#64748b" stroke-width="1.6" stroke-dasharray="3 2" marker-end="url(#arrow-slate)"/>
+  <rect x="1076" y="530" width="244" height="230" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+  <text x="1090" y="552" class="font box-title">典型专业角色集群（示例）</text>
+  <text x="1090" y="571" class="font layer-sub">各自独立持久会话与 results/ 卷</text>
+
+  <rect x="1088" y="582" width="106" height="44" rx="6" fill="#ffffff" stroke="#cbd5e1"/>
+  <text x="1141" y="601" text-anchor="middle" class="mono box-mono" style="font-weight:600;">intel-analyst</text>
+  <text x="1141" y="617" text-anchor="middle" class="font layer-sub">01 情报研判</text>
+
+  <rect x="1202" y="582" width="106" height="44" rx="6" fill="#ffffff" stroke="#cbd5e1"/>
+  <text x="1255" y="601" text-anchor="middle" class="mono box-mono" style="font-weight:600;">exposure-hunter</text>
+  <text x="1255" y="617" text-anchor="middle" class="font layer-sub">02 暴露面排查</text>
+
+  <rect x="1088" y="636" width="106" height="44" rx="6" fill="#ffffff" stroke="#cbd5e1"/>
+  <text x="1141" y="655" text-anchor="middle" class="mono box-mono" style="font-weight:600;">vuln-verifier</text>
+  <text x="1141" y="671" text-anchor="middle" class="font layer-sub">03/04 漏洞核验</text>
+
+  <rect x="1202" y="636" width="106" height="44" rx="6" fill="#ffffff" stroke="#cbd5e1"/>
+  <text x="1255" y="655" text-anchor="middle" class="mono box-mono" style="font-weight:600;">defense-arch</text>
+  <text x="1255" y="671" text-anchor="middle" class="font layer-sub">05 防御决策</text>
+
+  <rect x="1088" y="690" width="106" height="44" rx="6" fill="#eef2ff" stroke="#818cf8"/>
+  <text x="1141" y="709" text-anchor="middle" class="mono box-mono" style="font-weight:600;" fill="#3730a3">p2r</text>
+  <text x="1141" y="725" text-anchor="middle" class="font layer-sub" fill="#4338ca">06 规则生成/返工</text>
+
+  <rect x="1202" y="690" width="106" height="44" rx="6" fill="#ffffff" stroke="#cbd5e1"/>
+  <text x="1255" y="709" text-anchor="middle" class="mono box-mono" style="font-weight:600;">closure-val</text>
+  <text x="1255" y="725" text-anchor="middle" class="font layer-sub">08 复验闭环</text>
+
+  <text x="1198" y="751" text-anchor="middle" class="font layer-sub">任意实现 ACP 协议的智能体均可接入</text>
+
+  <!-- ====================================================================== -->
+  <!-- CROSS-COLUMN CONNECTORS                                                -->
+  <!-- ====================================================================== -->
+
+  <!-- 1. AutoLoop (dsh-host) -> DSH Host (Remote Mux) -->
+  <path d="M 288 548 L 350 548" stroke="#2563eb" stroke-width="2.2" marker-end="url(#arrow-blue)"/>
+  <rect x="292" y="524" width="54" height="18" rx="4" fill="#eff6ff"/>
+  <text x="319" y="537" text-anchor="middle" class="font edge-label" fill="#1d4ed8">派轮/续聊</text>
+
+  <!-- 2. DSH Host (Presets/Tools) -> dsh-acp-resume (Tools) -->
+  <path d="M 544 218 L 610 218" stroke="#2563eb" stroke-width="2.2" marker-end="url(#arrow-blue)"/>
+  <rect x="550" y="194" width="56" height="18" rx="4" fill="#eff6ff"/>
+  <text x="578" y="207" text-anchor="middle" class="font edge-label" fill="#1d4ed8">工具调用</text>
+
+  <!-- 3. DSH Host (Jobs/Runtime) <-> dsh-acp-resume (Workflow/Pool) -->
+  <path d="M 544 410 L 610 410" stroke="#2563eb" stroke-width="1.8" marker-end="url(#arrow-blue)"/>
+  <path d="M 612 430 L 546 430" stroke="#d97706" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#arrow-amber)"/>
+  <rect x="547" y="435" width="60" height="18" rx="4" fill="#fffbeb"/>
+  <text x="577" y="448" text-anchor="middle" class="font edge-label" fill="#b45309">挂起/恢复</text>
+
+  <!-- 4. dsh-acp-resume (Panel/Remote) -> DSH Panel UI -->
+  <path d="M 612 690 L 546 690" stroke="#059669" stroke-width="2" marker-end="url(#arrow-green)"/>
+  <rect x="546" y="666" width="62" height="18" rx="4" fill="#ecfdf5"/>
+  <text x="577" y="679" text-anchor="middle" class="font edge-label" fill="#047857">Remote 流</text>
+
+  <!-- 5. dsh-acp-resume (Pool) -> ACP Sub-Agents (Local & Remote) -->
+  <path d="M 1008 498 L 1034 498 L 1034 242 L 1074 242" fill="none" stroke="#2563eb" stroke-width="2" marker-end="url(#arrow-blue)"/>
+  <path d="M 1008 530 L 1044 530 L 1044 426 L 1074 426" fill="none" stroke="#2563eb" stroke-width="2" marker-end="url(#arrow-blue)"/>
+  <rect x="1008" y="346" width="52" height="34" rx="4" fill="#eff6ff" stroke="#bfdbfe"/>
+  <text x="1034" y="361" text-anchor="middle" class="mono edge-label" fill="#1d4ed8">ACP</text>
+  <text x="1034" y="374" text-anchor="middle" class="font" style="font-size:9.5px;font-weight:600;" fill="#1d4ed8">JSON-RPC</text>
+
+  <!-- 6. Webhook Event Sink feedback: dsh-acp-resume (Event Sinks) -> ad-dispatch -->
+  <path d="M 780 760 L 780 794 L 14 794 L 14 270 L 50 270" fill="none" stroke="#059669" stroke-width="2.2" marker-end="url(#arrow-green)"/>
+  <rect x="278" y="782" width="388" height="22" rx="6" fill="#ecfdf5" stroke="#6ee7b7"/>
+  <text x="472" y="797" text-anchor="middle" class="font edge-label" fill="#065f46">异步 Webhook 推送：workflow.* / turn.*（带全量输出或 outputRef + 退避重试）</text>
+
+  <!-- 7. Remote Mux direct read: ad-dispatch -> DSH Remote Mux -->
+  <path d="M 288 310 L 318 310 L 318 476 L 350 476" fill="none" stroke="#059669" stroke-width="1.8" stroke-dasharray="5 3" marker-end="url(#arrow-green)"/>
+  <rect x="292" y="384" width="52" height="32" rx="4" fill="#ecfdf5" stroke="#a7f3d0"/>
+  <text x="318" y="398" text-anchor="middle" class="font" style="font-size:10px;font-weight:600;" fill="#047857">读轨迹</text>
+  <text x="318" y="411" text-anchor="middle" class="font" style="font-size:10px;font-weight:600;" fill="#047857">与流</text>
+
+  <!-- ====================================================================== -->
+  <!-- LEGEND BAR (y=816..848)                                                -->
+  <!-- ====================================================================== -->
+  <rect x="24" y="814" width="1312" height="34" rx="8" fill="#ffffff" stroke="#e2e8f0"/>
+  <line x1="48" y1="831" x2="84" y2="831" stroke="#2563eb" stroke-width="2.4" marker-end="url(#arrow-blue)"/>
+  <text x="94" y="835" class="font legend-text">控制与派发流（AutoLoop 派轮 → DSH 工具调用 → ACP 子进程/WS 网关）</text>
+
+  <line x1="518" y1="831" x2="554" y2="831" stroke="#d97706" stroke-width="2.2" stroke-dasharray="4 3" marker-end="url(#arrow-amber)"/>
+  <text x="564" y="835" class="font legend-text">人工确认门控流（step.ask 挂起写 Checkpoint → 确认卡 → acp_workflow_resume）</text>
+
+  <line x1="1032" y1="831" x2="1068" y2="831" stroke="#059669" stroke-width="2.4" marker-end="url(#arrow-green)"/>
+  <text x="1078" y="835" class="font legend-text">事件推送与实时观测（Webhook / Remote 流）</text>
+</svg>

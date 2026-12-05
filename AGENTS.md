@@ -40,11 +40,16 @@ src/
   usage.ts       D28:后端额度统一结构与缓存(5 分钟，失败 1 分钟，过期先回旧值后台刷新、按后端单飞);Codex 只读 account/read + account/rateLimits/read
   roster.ts      D27/D57:按 ownerSessionId 隔离的花名册(角色 → chatId),持久化在注册表 rosters 节;D57:`team?` 可选字段,default 写盘省略、旧记录读作 default;同名角色可跨队并存
   team-view.ts   D47/D57:纯函数团队视图投影(从既有花名册与缓存轮日志派生内存可选 `role?`/`team?`/`latestTurn?`、五态分类排序、按 owner 互斥分流与按 `activeTeam` 过滤;零新存储、零额外磁盘 IO)
-  workflow-engine.ts D27:按模板执行工作流(parallel 部分容错、{param}/{stepId} 注入、merge 两模式),无状态;可选观察者
+  workflow-engine.ts D27:按模板执行工作流(parallel 部分容错/fail_fast、{param}/{stepId}/{stepId_answer} 注入、merge 两模式、step.ask 声明式门控与挂起恢复),无状态;可选观察者
+  workflow-checkpoint.ts 挂起工作流的持久化 Checkpoint(`workflows/checkpoints/<runId>.json` 原子写/读/删/列)
+  workflow-runtime.ts 工作流侧运行时聚合(AcpEventBus + OutputStore + WorkflowCheckpointStore + 在途 AbortController)
+  event-bus.ts    进程内生命周期事件总线(1000 条环形缓冲,13 种标准事件 `workflow.*`/`turn.*`/`sink.test`,支持通配符过滤与 `watch` 实时流)
+  event-sinks.ts  异步 Webhook 下发调度器(按 sink 独立队列、过滤、退避重试、`${ENV}` 请求头展开、`includeOutput`/`includeTraceBlocks`/`outputRef` 与最近 200 条投递记录)
+  output-store.ts 成员未截断全量输出存储(`workflows/outputs/<runId>/<stepId>__<role>.json` 原子写,默认保留最近 100 次运行)
   workflow-log.ts D29:按会话的工作流运行日志 workflows/<ownerSessionId>.jsonl(run-start + run-end 摘要，不存原文与 params;同 D18 纪律)
   workflow-record.ts D27:向调用会话写官方 tool-workflow/* 四种进度记录(仅顶层调用;写失败告警一次后停写)
   turn-log.ts    按轮日志 `turns/<chatId>.jsonl`(追加、截断、裁剪、容错读、删除;写失败只告警,D18);D58 可选 `blocks`(二进制换成 `*-ref`)/`blocksTruncated`/`plan`/`usage`,块按序装入至整行 128 KiB,纯文本且等于 `output` 的轮不存块
-  panel.ts       D46:watch 是按 chatId 存在性校验的只读 Remote 流，支持取消。D44:close/purge/chatOptions/setChatModel/setChatEffort 核对 seat sessionId 与 owner;D54:`purge(chatId, sessionId, remote?)` 第三参数可选,旧客户端行为不变;D57:新增 `teamState(sessionId)` / `setTeam(sessionId, teamId)`(走 D44 `requireSessionId`)并保留旧 `teamRoles`;D60:新增 `presetStatus(sessionId)` / `restoreDispatcher(sessionId)` 检出启动窗口期 Dispatcher 回落并复用 DSH `agentPresets.select` 一键切回。面板 host 半:`acpResume/list|close|purge|turns|turn|usage|workflows|backends|checkBackends|teamRoles|teamState|setTeam|presetStatus|restoreDispatcher`；状态只读，手动重查复用启动检测(D31)；另有独立的 `acpResumeInfo/features` 返回开关和创建工具名(D35)，关闭持久会话时仍可读
+  panel.ts       D46:watch 是按 chatId 存在性校验的只读 Remote 流，支持取消。D44:close/purge/chatOptions/setChatModel/setChatEffort 核对 seat sessionId 与 owner;D54:`purge(chatId, sessionId, remote?)` 第三参数可选,旧客户端行为不变;D57:新增 `teamState(sessionId)` / `setTeam(sessionId, teamId)`(走 D44 `requireSessionId`)并保留旧 `teamRoles`;D60:新增 `presetStatus(sessionId)` / `restoreDispatcher(sessionId)` 检出启动窗口期 Dispatcher 回落并复用 DSH `agentPresets.select` 一键切回。面板 host 半:`acpResume/list|close|purge|turns|turn|usage|workflows|workflowRun|workflowOutput|resumeWorkflow|cancelWorkflow|watchEvents|sinks|deliveries|testSink|retryDelivery|backends|checkBackends|teamRoles|teamState|setTeam|presetStatus|restoreDispatcher`；状态只读，手动重查复用启动检测(D31)；另有独立的 `acpResumeInfo/features` 返回开关和创建工具名(D35)，关闭持久会话时仍可读
   preset-fallback.ts D60:纯函数 `detectPresetFallback` + 宿主读/切回封装,识别 `restoreBlank` 回落(投影分歧或日志从 `acp-dispatcher` 切到默认 preset)并复用 `agentPresets.select` 一键切回,不自动切换
 - `src/client/panel-time.ts` / `panel-chrome.tsx`（D47/D55）：全侧栏共享纯时间/耗时格式化与共享视觉原语（左侧 3px 状态竖条四态、10px 卡片外壳、引用稳定 `useMarkdownLabels`、`cleanPreview` 与官方组件再导出）；`useInView` 不传 root 的离屏判断，配合 `MarkdownCompactStyle` 里的 `[data-detail-offscreen]` 暂停规则（列表面板自己注入，不依赖详情页在场）；`shortOwner` 给详情页与卡片悬停的 owner 短标识（去 `session-` 前缀后 8 位，D20 2026-12-02 修订）；D56 的 `[data-dot-still] * { animation: none }` 也在这段 CSS 里，**必须是 `animation: none`，不能改成 `animation-play-state: paused`**（官方 StateDot 挂载时设 `startTime`，在已暂停的祖先下会把动画切回运行且此后不再受 play-state 控制）。
 - `src/client/features-source.ts` / `PanelFeatureGate.tsx`（D35）：列表、详情正文和标题共享连接级能力查询，关闭时均不订阅业务数据源。工作流关闭时 `workflows-source.ts` 只在区块打开或手动刷新时读取历史。
@@ -61,11 +66,12 @@ src/
   engine.ts      --agent-engine 旗标:追加(用户已写则不追加)与指纹比较时剔除(D19)
   job-wait-gate.ts  D22:tools/pre-execute 监听逻辑,只拒绝运行中 acp-chat 任务的 job_output wait:true；allowChatJobWait 为 true 时不挂门
   tools.ts       六个模型工具:acp_chat_start / acp_chat_send / acp_chat_list / acp_chat_close / acp_chat_steer / acp_chat_stop(D59)
-                 (defineTool + ctx.tools.register,不走 ctx.subagents);roles: true(默认)时另注册 <prefix>team_list(D32/D57,默认 acp_team_list,多团队输出当前队头与其他队末行、单团队逐字不变)并给 send/close/steer 加 role(不加 team 参数,内部走 resolveActiveTeam 覆盖重启场景),workflow: true 时再注册 acp_workflow(D27;须 roles: true,D33);有 ctx.jobs 时 send 注册
+                 (defineTool + ctx.tools.register,不走 ctx.subagents);roles: true(默认)时另注册 <prefix>team_list(D32/D57,默认 acp_team_list,多团队输出当前队头与其他队末行、单团队逐字不变)并给 send/close/steer 加 role(不加 team 参数,内部走 resolveActiveTeam 覆盖重启场景),workflow: true 时再注册 acp_workflow(D27;须 roles: true,D33)与 acp_workflow_resume(支持 cardId 透传与 approve/reject/rerun 恢复);有 ctx.jobs 时 send 注册
                  acp-chat 后台任务并立即返回 jobId(D17),无 jobs 时同步等待、轮非 completed 抛工具错误
 locale/         en.json / zh.json:插件显示元数据(meta.title/description),经 exports 的 ./locale/*.json 暴露
 cordis.patch.yml bundle 层:插入 ACP 主插件和独立的 Dispatcher 声明行 `acp-dispatcher-settings`及全局文档发现行 acp-resume-skill-filesystem（D26/D37/D39）
 skills/acp-resume-docs/ D39:随包的中文使用文档，入口 + 七份任务参考 + 完整 profile 模板
+docs/architecture.svg AutoLoop → DSH → dsh-acp-resume 多智能体编排整体架构图（SVG 矢量）
 docs/RELEASE-POLICY.md 发版规则:门槛(能力/修复/性能,用户能说出变化)、一版一事、版本号、一天一版 24h 间隔、发前清单;发版是用户决定
 CHANGELOG.md   每版对使用者可见的变化(Keep a Changelog 风格,新→旧);0.7.10 起用户视角手写,更早版本机械倒推;随包分发
 icon.svg        插件图标,由 package.json 顶层 icon 字段声明;locale 与图标都须在 files 里
@@ -91,6 +97,7 @@ tests/
   workflow-log.spec.ts   D29:工作流运行日志、运行中跟踪、孤儿清理、Remote 与 runId 共用
   usage.spec.ts          D28:额度映射、缓存、Codex 活跃连接与临时 app-server 读取、工具与 Remote
   workflow.spec.ts       D27:工作流引擎(假池)与 acp_workflow / steer role(真池)
+  workflow-suspend.spec.ts 声明式 step.ask 人工确认门控、Checkpoint 挂起恢复、cardId 透传、事件总线与 Webhook 下发单测
   jobs.spec.ts           后台任务模式 send(真 jobs-local 注册表)与 send 变体随 ctx.jobs 切换
   steer.spec.ts          acp_chat_steer:插话快乐路 / 不支持降级 / 无在途轮拒绝
   stop.spec.ts           D59 acp_chat_stop:在途停止(本地 aborted、cancel、进程退出、注册表不动)/ 停后重连 / 无在途 stopped:false / role / 后台 job 为 killed / 重连窗口 / steer 说明指向
