@@ -24,7 +24,6 @@
     "locale/*.json",
     "docs",
     "skills",
-    "README.en.md",
     "lib/*.js",
     "lib/types/**/*.d.ts",
     "CHANGELOG.md"

@@ -1,7 +1,5 @@
 # dsh-acp-resume
 
-[English](README.en.md)
-
 **DeepSeek Harness（DSH）持久 ACP 会话池与多智能体编排插件**（当前版本 `1.0.1`）。
 
 本插件在完整保留官方一次性（one-shot）ACP 委派基线的同时，将外部 ACP 智能体接入能力升级为**可续聊持久会话池 + 声明式多角色工作流引擎 + 人工确认门控（Checkpoint 挂起/恢复）+ 生命周期事件总线（Webhook / Remote 流）**，作为 **AutoLoop → DSH → 多智能体编排** 体系中的核心执行与编排中枢。
