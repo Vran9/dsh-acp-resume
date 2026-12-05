@@ -38,6 +38,7 @@ import {
   type AcpConnection,
   type AcpFailureCategory,
   type AcpStartupStage,
+  type AcpSteerQueue,
   type AcpSteerResult,
   type AcpTurnResult,
   type OpenAcpMode,
@@ -949,7 +950,10 @@ export async function openCodexConnection(spec: CodexConnectionSpec, open: Codex
     // D28 read-only allowlist: exactly these two account methods, never a generic request.
     readAccount: () => request('account/read', {}),
     readRateLimits: () => request('account/rateLimits/read', { excludeResetCreditDetails: true }),
-    async steer(message: string): Promise<AcpSteerResult> {
+    async steer(message: string, queue: AcpSteerQueue = 'steering'): Promise<AcpSteerResult> {
+      if (queue === 'followUp') {
+        throw new AcpSteerUnsupportedError(undefined, 'acp-resume: this backend does not support in-turn follow-up queuing')
+      }
       const expectedTurnId = turn?.turnId
       if (expectedTurnId === undefined) throw new Error('acp-resume: no Codex turn is in flight to steer')
       let reply: unknown

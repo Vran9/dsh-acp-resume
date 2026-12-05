@@ -49,6 +49,9 @@ export type { PermissionPolicy }
 /** How `steer()` delivers a mid-turn instruction on an ACP connection (D51). */
 export type AcpSteerMode = 'ext' | 'prompt-handoff' | 'unsupported'
 
+/** Queue lane for in-turn steering: immediate `'steering'` or end-of-turn `'followUp'`. */
+export type AcpSteerQueue = 'steering' | 'followUp'
+
 /** Startup step that failed. */
 /**
  * {@link AcpRunSpec} plus the pool-only per-session settings applied after
@@ -100,18 +103,20 @@ export class AcpConnectionError extends Error {
  * configured as unsupported). Recognizable by class, not by message.
  */
 export class AcpSteerUnsupportedError extends Error {
-  constructor(options?: { cause?: unknown }) {
-    super('acp-resume: this backend does not support mid-turn steering', options)
+  constructor(options?: { cause?: unknown }, message = 'acp-resume: this backend does not support mid-turn steering') {
+    super(message, options)
     this.name = 'AcpSteerUnsupportedError'
   }
 }
 
-/** Reply to a queued steering message. */
+/** Reply to a queued steering or in-turn follow-up message. */
 export interface AcpSteerResult {
   /** The agent accepted the message into its queue. */
   readonly queued: boolean
   /** The agent's id for the queued message, when it returns one. */
   readonly messageId?: string
+  /** Queue lane requested (`steering` or `followUp`). */
+  readonly queue?: AcpSteerQueue
 }
 
 /** JSON-RPC "Method not found". */
@@ -196,12 +201,13 @@ export interface AcpConnection {
    */
   prompt(blocks: readonly AcpContentBlock[], signal: AbortSignal, onText?: TextSink, permissionResolver?: PermissionRequestResolver, onEvent?: TurnEventSink): Promise<AcpTurnResult>
   /**
-   * Queue a steering message into the running turn using the connection's
-   * steer mechanism (`_session/steer`, concurrent `session/prompt` handoff for
-   * agy >= 1.5.0, or Codex `turn/steer`). Does not start or settle a turn.
-   * @throws {AcpSteerUnsupportedError} the backend does not support steering.
+   * Queue a steering or in-turn follow-up message into the running turn using
+   * the connection's steer mechanism (`_session/steer` / `_session/steering`,
+   * concurrent `session/prompt` handoff for agy >= 1.5.0, or Codex `turn/steer`).
+   * Does not start or settle a turn.
+   * @throws {AcpSteerUnsupportedError} the backend does not support the requested queue mode.
    */
-  steer(message: string): Promise<AcpSteerResult>
+  steer(message: string, queue?: AcpSteerQueue): Promise<AcpSteerResult>
   /**
    * Codex connections only (D28): the read-only `account/read` reply, raw.
    * Absent on ACP connections.
@@ -1138,9 +1144,49 @@ export async function openAcpConnection(spec: AcpSessionSpec, open: AcpOpenMode,
     observeOutcome,
     notifyCancel: requestCancel,
     dispose,
-    async steer(message: string): Promise<AcpSteerResult> {
+    async steer(message: string, queue: AcpSteerQueue = 'steering'): Promise<AcpSteerResult> {
+      const parseSteerReply = (reply: unknown): AcpSteerResult => {
+        const messageId: unknown = typeof reply === 'object' && reply !== null ? Reflect.get(reply, 'messageId') : undefined
+        const queuedField: unknown = typeof reply === 'object' && reply !== null ? Reflect.get(reply, 'queued') : undefined
+        const outcome: unknown = typeof reply === 'object' && reply !== null ? Reflect.get(reply, 'outcome') : undefined
+        // OMP `_session/steering` reports `{ outcome: 'promptRequired' }` when the turn already settled;
+        // legacy `_session/steer` returns `{ queued: true/false }` or an empty object on acceptance.
+        const queued = outcome === 'promptRequired' ? false : queuedField !== false
+        return {
+          queued,
+          queue,
+          ...(typeof messageId === 'string' ? { messageId } : {}),
+        }
+      }
+
       if (spec.steerMode === 'unsupported') {
-        throw new AcpSteerUnsupportedError()
+        throw new AcpSteerUnsupportedError(
+          undefined,
+          queue === 'followUp'
+            ? 'acp-resume: this backend does not support in-turn follow-up queuing'
+            : 'acp-resume: this backend does not support mid-turn steering',
+        )
+      }
+      if (queue === 'followUp') {
+        if (spec.steerMode === 'prompt-handoff') {
+          throw new AcpSteerUnsupportedError(undefined, 'acp-resume: this backend does not support in-turn follow-up queuing')
+        }
+        let reply: unknown
+        try {
+          reply = await agent.request('_session/steering', {
+            sessionId,
+            prompt: [{ type: 'text', text: message }],
+            message,
+            queue: 'followUp',
+            _meta: { steering: { queue: 'followUp' } },
+          })
+        } catch (error: unknown) {
+          if (error instanceof RequestError && error.code === METHOD_NOT_FOUND) {
+            throw new AcpSteerUnsupportedError({ cause: error }, 'acp-resume: this backend does not support in-turn follow-up queuing')
+          }
+          throw error
+        }
+        return parseSteerReply(reply)
       }
       if (spec.steerMode === 'prompt-handoff') {
         const turn = activeTurn
@@ -1190,7 +1236,7 @@ export async function openAcpConnection(spec: AcpSessionSpec, open: AcpOpenMode,
             }
             turn.generation += 1
             turn.activeRequest = nextReq
-            return { queued: true }
+            return { queued: true, queue: 'steering' }
           } finally {
             clearTimeout(acceptTimer)
             turn.pendingSteers -= 1
@@ -1206,17 +1252,26 @@ export async function openAcpConnection(spec: AcpSessionSpec, open: AcpOpenMode,
         reply = await agent.request('_session/steer', { sessionId, message })
       } catch (error: unknown) {
         if (error instanceof RequestError && error.code === METHOD_NOT_FOUND) {
-          throw new AcpSteerUnsupportedError({ cause: error })
+          // Fallback to OMP / community `_session/steering` extension when legacy `_session/steer` is absent.
+          try {
+            reply = await agent.request('_session/steering', {
+              sessionId,
+              prompt: [{ type: 'text', text: message }],
+              message,
+              queue: 'steering',
+              _meta: { steering: { queue: 'steering' } },
+            })
+          } catch (fallbackError: unknown) {
+            if (fallbackError instanceof RequestError && fallbackError.code === METHOD_NOT_FOUND) {
+              throw new AcpSteerUnsupportedError({ cause: fallbackError })
+            }
+            throw fallbackError
+          }
+        } else {
+          throw error
         }
-        throw error
       }
-      const messageId: unknown = typeof reply === 'object' && reply !== null ? Reflect.get(reply, 'messageId') : undefined
-      const queued: unknown = typeof reply === 'object' && reply !== null ? Reflect.get(reply, 'queued') : undefined
-      return {
-        // A success reply without the field still means the request was accepted.
-        queued: queued !== false,
-        ...(typeof messageId === 'string' ? { messageId } : {}),
-      }
+      return parseSteerReply(reply)
     },
     async prompt(blocks: readonly AcpContentBlock[], promptSignal: AbortSignal, onText?: TextSink, permissionResolver?: PermissionRequestResolver, onEvent?: TurnEventSink): Promise<AcpTurnResult> {
       if (activeTurn !== undefined && !activeTurn.settled) {

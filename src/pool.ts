@@ -48,7 +48,7 @@ import type { BackendReport } from './backend-status.js'
 import { LiveBuffer, type LiveSubscription } from './live-buffer.js'
 import { TurnTimeline, type TurnEvent } from './turn-events.js'
 import type { ChatOptions, SessionChoices } from './chat-options.js'
-import type { AcpConnection, AcpSessionSpec, AcpSteerMode, AcpSteerResult, OpenAcpMode } from './connection.js'
+import type { AcpConnection, AcpSessionSpec, AcpSteerMode, AcpSteerQueue, AcpSteerResult, OpenAcpMode } from './connection.js'
 import { AcpConnectionError, isLoadSessionMissing, openAcpAdmin, openAcpConnection } from './connection.js'
 import { openCodexConnection } from './connection-codex.js'
 import { assertUsableCwd } from '@deepseek-ai/dsh-subagent'
@@ -1220,14 +1220,14 @@ export class AcpSessionPool {
    * @throws when the pool is disposed, the chat is unknown, or no turn is in
    *   flight; {@link AcpSteerUnsupportedError} when the backend does not support steering.
    */
-  async steer(chatId: string, message: string): Promise<AcpSteerResult> {
+  async steer(chatId: string, message: string, queue: AcpSteerQueue = 'steering'): Promise<AcpSteerResult> {
     this.assertLive()
     if (this.registry.get(chatId) === undefined) throw new Error(`acp-resume: unknown chat ${chatId}`)
     const chat = this.live.get(chatId)
     if (chat === undefined || !chat.busy || chat.closing !== undefined) {
       throw new Error(`acp-resume: chat ${chatId} has no turn in flight, so there is nothing to steer; use send instead`)
     }
-    return chat.conn.steer(message)
+    return chat.conn.steer(message, queue)
   }
 
   /**

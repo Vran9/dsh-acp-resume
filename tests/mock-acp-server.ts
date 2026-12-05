@@ -621,7 +621,28 @@ if (!NO_STEER) {
       return Promise.resolve({ queued: true, messageId: 'steer-test' })
     },
   )
-
+}
+if (process.env.MOCK_STEERING_EXT === '1') {
+  // OMP / community `_session/steering` extension supporting both steering and followUp queues.
+  agentApp.onRequest(
+    '_session/steering',
+    (params: unknown) => params as {
+      sessionId: string
+      prompt?: readonly { type: string; text?: string }[]
+      message?: string
+      queue?: string
+      _meta?: { steering?: { queue?: string } }
+    },
+    ({ params }) => {
+      const text = params.message ?? params.prompt?.map(b => b.text ?? '').join('\n') ?? ''
+      const queue = params._meta?.steering?.queue ?? params.queue ?? 'steering'
+      if (STEER_FILE !== undefined) appendFileSync(STEER_FILE, `steering:${queue} ${params.sessionId} ${text}\n`)
+      if (process.env.MOCK_STEERING_PROMPT_REQUIRED === '1') {
+        return Promise.resolve({ queued: false, outcome: 'promptRequired', queue })
+      }
+      return Promise.resolve({ queued: true, outcome: 'queued', queue, messageId: `${queue}-test` })
+    },
+  )
 }
 agentApp
   .onRequest(methods.agent.initialize, ({ params }) => implementation.initialize(params))

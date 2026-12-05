@@ -21,7 +21,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { JobHandle, JobOutcome, JobRegistry } from '@deepseek-ai/dsh-jobs'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { AcpSteerUnsupportedError } from './connection.js'
+import { AcpSteerUnsupportedError, type AcpSteerQueue } from './connection.js'
 import { QUOTA_TOOL_GUIDANCE, UPSTREAM_TOOL_GUIDANCE } from './failure-class.js'
 import { freshSessionNotice, type AcpSessionPool, type PoolSendHooks, type PoolSendResult, type PooledChatInfo, type RoleCallContext } from './pool.js'
 import type { PermissionRequestResolver } from './permission-request.js'
@@ -303,13 +303,18 @@ type SendParameters = {
 /** Steer parameters; with roles, `chatId` becomes optional and `role` is added (exactly one of them per call). */
 function steerParameters(toolPrefix: string, roles: RoleSupport | undefined): SteerParameters {
   const message = { type: 'string', required: true, description: 'The instruction to add to the running turn.' } as const
+  const mode = {
+    type: 'string',
+    description: 'Delivery lane within the running turn: "steer" (default, inject at next tool/message boundary) or "followup" (queue to run right after the current work finishes without interrupting it).',
+  } as const
   if (roles === undefined) {
-    return { chatId: { type: 'string', required: true, description: `The chatId of a chat with a turn in flight (from ${toolPrefix}start).` }, message } as unknown as SteerParameters
+    return { chatId: { type: 'string', required: true, description: `The chatId of a chat with a turn in flight (from ${toolPrefix}start).` }, message, mode } as unknown as SteerParameters
   }
   return {
     chatId: { type: 'string', description: `The chatId of a chat with a turn in flight (from ${toolPrefix}start); omit when passing role.` },
     role: { type: 'string', description: 'A workspace role of this session whose turn is in flight, instead of chatId.' + roleScope(toolPrefix) },
     message,
+    mode,
   }
 }
 
@@ -318,6 +323,7 @@ type SteerParameters = {
   readonly chatId: { readonly type: 'string'; readonly description: string }
   readonly role: { readonly type: 'string'; readonly description: string }
   readonly message: { readonly type: 'string'; readonly required: true; readonly description: string }
+  readonly mode: { readonly type: 'string'; readonly description: string }
 }
 
 /** Stop parameters (D59); with roles, `chatId` becomes optional and `role` is added (exactly one of them per call). */
@@ -653,7 +659,8 @@ export function chatStaticTools(pool: AcpSessionPool, toolPrefix: string, backen
   const steer = defineTool({
     name: `${toolPrefix}steer`,
     description: 'Queue an extra instruction into a chat\'s RUNNING turn without waiting for it. '
-      + 'The agent takes the queued message in at its next tool or message boundary; it does not interrupt the current step. '
+      + 'With mode "steer" (default), the agent takes the queued message in at its next tool or message boundary; it does not interrupt the current step. '
+      + 'With mode "followup", the message is queued to run right after the current work finishes within the same turn without interrupting active steps. '
       + `To stop the turn immediately use ${toolPrefix}stop instead. `
       + `Only works while a turn is in flight (after ${toolPrefix}send, before it finishes); otherwise use ${toolPrefix}send. `
       + 'Requires a backend that supports mid-turn steering (only some backends do); '
@@ -685,14 +692,22 @@ export function chatStaticTools(pool: AcpSessionPool, toolPrefix: string, backen
         : pool.resolveRole(target.role, target.context.ownerSessionId, activeTeamIdFor(pool, target.context))
       if (chatId === undefined) throw new Error(`role ${target.kind === 'role' ? target.role : ''} has no chat in this session, so it has no turn to steer; use ${toolPrefix}send`)
       if (!pool.knows(chatId)) throw unknownChat(chatId)
+      const rawMode = args.mode
+      if (rawMode !== undefined && rawMode !== 'steer' && rawMode !== 'followup') {
+        throw new Error(`invalid mode "${rawMode}"; expected "steer" or "followup"`)
+      }
+      const queue: AcpSteerQueue = rawMode === 'followup' ? 'followUp' : 'steering'
       let result
       try {
-        result = await pool.steer(chatId, args.message)
+        result = await pool.steer(chatId, args.message, queue)
       } catch (error: unknown) {
         if (error instanceof AcpSteerUnsupportedError) {
           throw new Error(
-            'this backend does not support mid-turn steering; '
-            + `let the turn finish (you will be notified), or stop it with ${toolPrefix}stop and send again`,
+            queue === 'followUp'
+              ? 'this backend does not support in-turn follow-up queuing; '
+                + `use mode "steer" if supported, or let the turn finish and call ${toolPrefix}send again`
+              : 'this backend does not support mid-turn steering; '
+                + `let the turn finish (you will be notified), or stop it with ${toolPrefix}stop and send again`,
             { cause: error },
           )
         }
@@ -700,8 +715,10 @@ export function chatStaticTools(pool: AcpSessionPool, toolPrefix: string, backen
       }
       const id = result.messageId === undefined ? '' : ` (messageId ${result.messageId})`
       const text = result.queued
-        ? `steering message queued for chat ${chatId}${id}; it takes effect at the next tool or message boundary of the running turn`
-        : `the agent did not queue the steering message for chat ${chatId}${id}`
+        ? (queue === 'followUp'
+          ? `follow-up message queued for chat ${chatId}${id}; it will run right after the current work finishes in the same turn`
+          : `steering message queued for chat ${chatId}${id}; it takes effect at the next tool or message boundary of the running turn`)
+        : `the agent did not queue the ${queue === 'followUp' ? 'follow-up' : 'steering'} message for chat ${chatId}${id} (the running turn may have already settled; use ${toolPrefix}send if needed)`
       return { text, queued: result.queued, ...(result.messageId === undefined ? {} : { messageId: result.messageId }) }
     },
   })

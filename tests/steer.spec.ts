@@ -207,4 +207,70 @@ describe('acp_chat_steer', () => {
     rmSync(hold, { force: true })
     expect(await sending).toEqual({ text: 'still fine' })
   })
+
+  it('queues in-turn follow-up via _session/steering and rejects followup on legacy _session/steer-only backends', async () => {
+    const { hold, steers, release } = heldTurn('acp-resume-steer-followup-')
+    const { call } = mountTools({
+      MOCK_TEXT: 'final with followup',
+      MOCK_PROMPT_HOLD: hold,
+      MOCK_STEER_FILE: steers,
+      MOCK_STEERING_EXT: '1',
+    })
+    const { chatId } = await call('start', { cwd: process.cwd() })
+    const sending = call('send', { chatId, message: 'main task' })
+
+    const fu = await call('steer', { chatId, message: 'then summarize risks', mode: 'followup' })
+    expect(fu).toMatchObject({ queued: true, messageId: 'followUp-test' })
+    expect(fu.text).toContain('follow-up message queued')
+    await expect(call('steer', { chatId, message: 'bad', mode: 'invalid' })).rejects.toThrow(/invalid mode/)
+    release()
+    expect(await sending).toEqual({ text: 'final with followup' })
+    expect(readFileSync(steers, 'utf8').trim()).toMatch(/^steering:followUp .+ then summarize risks$/)
+
+    // Legacy backend (only `_session/steer`, no `_session/steering`) rejects mode: 'followup' cleanly
+    const legacy = heldTurn('acp-resume-steer-legacy-fu-')
+    const legacyMounted = mountTools({ MOCK_TEXT: 'legacy ok', MOCK_PROMPT_HOLD: legacy.hold, MOCK_STEER_FILE: legacy.steers })
+    const { chatId: legacyChat } = await legacyMounted.call('start', { cwd: process.cwd() })
+    const legacySending = legacyMounted.call('send', { chatId: legacyChat, message: 'work' })
+    await expect(legacyMounted.call('steer', { chatId: legacyChat, message: 'after', mode: 'followup' }))
+      .rejects.toThrow(/^this backend does not support in-turn follow-up queuing; /)
+    legacy.release()
+    expect(await legacySending).toEqual({ text: 'legacy ok' })
+  })
+
+  it('falls back to _session/steering for default steer and maps outcome=promptRequired to queued=false', async () => {
+    const { hold, steers, release } = heldTurn('acp-resume-steer-omp-only-')
+    const { call } = mountTools({
+      MOCK_TEXT: 'omp answer',
+      MOCK_PROMPT_HOLD: hold,
+      MOCK_STEER_FILE: steers,
+      MOCK_NO_STEER: '1',
+      MOCK_STEERING_EXT: '1',
+    })
+    const { chatId } = await call('start', { cwd: process.cwd() })
+    const sending = call('send', { chatId, message: 'work' })
+
+    const res = await call('steer', { chatId, message: 'focus on auth' })
+    expect(res).toMatchObject({ queued: true, messageId: 'steering-test' })
+    release()
+    expect(await sending).toEqual({ text: 'omp answer' })
+    expect(readFileSync(steers, 'utf8').trim()).toMatch(/^steering:steering .+ focus on auth$/)
+
+    // When the agent reports `outcome: 'promptRequired'` (turn settled during admission), queued is false.
+    const pr = heldTurn('acp-resume-steer-pr-')
+    const prMounted = mountTools({
+      MOCK_TEXT: 'done',
+      MOCK_PROMPT_HOLD: pr.hold,
+      MOCK_NO_STEER: '1',
+      MOCK_STEERING_EXT: '1',
+      MOCK_STEERING_PROMPT_REQUIRED: '1',
+    })
+    const { chatId: prChat } = await prMounted.call('start', { cwd: process.cwd() })
+    const prSending = prMounted.call('send', { chatId: prChat, message: 'work' })
+    const prRes = await prMounted.call('steer', { chatId: prChat, message: 'too late', mode: 'followup' })
+    expect(prRes.queued).toBe(false)
+    expect(prRes.text).toContain('did not queue')
+    pr.release()
+    expect(await prSending).toEqual({ text: 'done' })
+  })
 })
