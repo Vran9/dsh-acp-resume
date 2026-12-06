@@ -39,6 +39,16 @@ templates:
       - id: first
         parallel: [worker]
         onError: fail_fast
+  - name: twice
+    steps:
+      - id: first
+        parallel: [worker]
+        ask: required
+      - id: second
+        parallel: [worker]
+        ask: required
+      - id: third
+        parallel: [worker]
 `
 
 const templates = parseTeamConfig(TEAM, '/ws').templates
@@ -95,6 +105,39 @@ describe('workflow ask boundaries', () => {
     expect(resumed.steps.map(step => step.id)).toEqual(['first', 'second'])
     expect(fake.prompts.get('worker')?.at(-1)).toContain('continue')
     expect(fake.prompts.get('worker')?.at(-1)).not.toContain('{first_answer}')
+  })
+
+  it('can suspend at more than one step in one template and resume each time', async () => {
+    const firstAsk = JSON.stringify({ ask: { title: 'First gate', text: 'Approve step one', options: ['ok'] } })
+    const fake = pool({ worker: [firstAsk, 'second done', 'third done'] })
+    let firstCheckpoint: WorkflowCheckpoint | undefined
+    let secondCheckpoint: WorkflowCheckpoint | undefined
+
+    const first = await runWorkflow(fake, template('twice'), {}, CONTEXT, new AbortController().signal, {}, undefined, {
+      runId: 'run-twice',
+      onCheckpoint: value => { firstCheckpoint = value },
+    })
+    expect(first.status).toBe('suspended')
+    expect(first.pendingAsk?.sourceStep).toBe('first')
+    expect(firstCheckpoint?.nextStepIndex).toBe(1)
+
+    const second = await runWorkflow(fake, template('twice'), {}, CONTEXT, new AbortController().signal, {}, undefined, {
+      runId: 'run-twice',
+      checkpoint: firstCheckpoint,
+      answers: { first: 'ok' },
+      onCheckpoint: value => { secondCheckpoint = value },
+    })
+    expect(second.status).toBe('suspended')
+    expect(second.pendingAsk?.sourceStep).toBe('second')
+    expect(secondCheckpoint?.nextStepIndex).toBe(2)
+
+    const third = await runWorkflow(fake, template('twice'), {}, CONTEXT, new AbortController().signal, {}, undefined, {
+      runId: 'run-twice',
+      checkpoint: secondCheckpoint,
+      answers: { second: 'ok' },
+    })
+    expect(third.status).toBe('completed')
+    expect(third.steps.map(step => step.id)).toEqual(['first', 'second', 'third'])
   })
 
   it('auto suspends only when the output contains an ask object', async () => {

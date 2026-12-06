@@ -26,7 +26,7 @@ import type { AcpSessionPool, PooledChatInfo, SessionWorkflows } from './pool.js
 import type { PanelFeatures } from './panel-features.js'
 import { readSessionPresetFallback, restoreSessionDispatcherPreset, type SessionPresetFallback } from './preset-fallback.js'
 import { entryTeam } from './roster.js'
-import { readWorkspaceTeams } from './team-config.js'
+import { DEFAULT_TEAM_ID, readWorkspaceTeams, type NamedTeamConfig, type Step, type Template } from './team-config.js'
 import { definedRoleNames } from './team-view.js'
 import type { LogEntry } from './turn-log.js'
 import type { BackendUsage, UsageService } from './usage.js'
@@ -126,6 +126,86 @@ export interface SessionTeamState {
   readonly definedRoles: readonly string[]
   /** Invalid team files in the same workspace root (id + error summary only). */
   readonly errors?: readonly { readonly id: string; readonly error: string }[]
+}
+
+/** Structured, read-only team configuration exposed to the orchestration plugin. */
+export interface TeamConfigView {
+  readonly team: string
+  readonly roles: readonly {
+    readonly name: string
+    readonly backend?: string
+    readonly summary?: string
+    readonly meta?: Readonly<Record<string, unknown>>
+  }[]
+  readonly templates: readonly TeamTemplateView[]
+}
+
+export interface TeamTemplateView {
+  readonly name: string
+  readonly description: string
+  readonly params: readonly string[]
+  readonly meta?: Readonly<Record<string, unknown>>
+  readonly steps: readonly TeamTemplateStepView[]
+}
+
+export interface TeamTemplateStepView {
+  readonly id: string
+  readonly title?: string
+  readonly meta?: Readonly<Record<string, unknown>>
+  readonly ask?: unknown
+  readonly onError?: string
+  readonly parallel?: readonly {
+    readonly role: string
+    readonly prompt?: string
+    readonly meta?: Readonly<Record<string, unknown>>
+  }[]
+  readonly merge?:
+    | { readonly mode: 'return_to_model' }
+    | { readonly mode: 'role'; readonly role: string; readonly prompt?: string }
+}
+
+function teamTemplateStep(step: Step): TeamTemplateStepView {
+  const common = {
+    id: step.id,
+    ...(step.title === undefined ? {} : { title: step.title }),
+    ...(step.meta === undefined ? {} : { meta: step.meta }),
+    ...(step.ask === undefined ? {} : { ask: step.ask }),
+    ...(step.onError === undefined ? {} : { onError: step.onError }),
+  }
+  if ('parallel' in step) {
+    return {
+      ...common,
+      parallel: step.parallel.map(member => ({
+        role: member.role,
+        ...(member.prompt === undefined ? {} : { prompt: member.prompt }),
+        ...(member.meta === undefined ? {} : { meta: member.meta }),
+      })),
+    }
+  }
+  return { ...common, merge: step.merge }
+}
+
+function teamTemplateView(template: Template): TeamTemplateView {
+  return {
+    name: template.name,
+    description: template.description,
+    params: template.params,
+    ...(template.meta === undefined ? {} : { meta: template.meta }),
+    steps: template.steps.map(teamTemplateStep),
+  }
+}
+
+function teamConfigView(active: NamedTeamConfig): TeamConfigView {
+  return {
+    team: active.id,
+    roles: active.roles.map(role => ({
+      name: role.name,
+      ...(role.backend === undefined ? {} : { backend: role.backend }),
+      ...(role.summary === undefined ? {} : { summary: role.summary }),
+      ...(role.meta === undefined ? {} : { meta: role.meta }),
+    })),
+    templates: active.templates.map(teamTemplateView),
+  }
 }
 
 /** One workflow run as the detail page sees it. */
@@ -486,6 +566,35 @@ export class AcpResumePanelService extends TypertRemoteService {
   @Remote
   async teamState(sessionId: string): Promise<SessionTeamState> {
     return this.buildTeamState(this.requireSessionId(sessionId))
+  }
+
+  /**
+   * Read the active team as structured roles and workflow templates. The
+   * orchestration plugin uses this instead of keeping its own role/step tables.
+   */
+  @Remote
+  async teamConfig(sessionId: string): Promise<TeamConfigView> {
+    const owner = this.requireSessionId(sessionId)
+    const dir = await this.workspaceDir(owner)
+    if (dir === undefined) {
+      throw new RemoteError('gateway/bad-request', 'acp-resume: workspace team config was not found', {})
+    }
+    const workspace = readWorkspaceTeams(dir)
+    const activeId =
+      this.pool.resolveActiveTeam(owner, workspace) ??
+      (workspace.teams.some(team => team.id === DEFAULT_TEAM_ID)
+        ? DEFAULT_TEAM_ID
+        : workspace.teams.length === 1
+          ? workspace.teams[0]!.id
+          : undefined)
+    if (activeId === undefined) {
+      throw new RemoteError('gateway/bad-request', 'acp-resume: no active team selected', {})
+    }
+    const active = workspace.teams.find(team => team.id === activeId)
+    if (active === undefined) {
+      throw new RemoteError('gateway/bad-request', `acp-resume: unknown team ${activeId}`, {})
+    }
+    return teamConfigView(active)
   }
 
   /**

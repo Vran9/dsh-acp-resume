@@ -26,6 +26,49 @@ import type { MemberOutcome } from './workflow-record.js'
 import type { PermissionRequestResolver } from './permission-request.js'
 import type { PendingAsk, WorkflowCheckpoint } from './workflow-checkpoint.js'
 
+/** One planned member node, emitted before the first step so the panel can show the whole pipeline. */
+export interface WorkflowPlanItem {
+  readonly id: string
+  readonly step_id: string
+  readonly step_key: string
+  readonly role: string
+  readonly title: string
+  readonly meta: Readonly<Record<string, unknown>>
+}
+
+/** Expand a template into one plan item per role, using the same meta merge as runStep. */
+export function workflowPlan(template: Template): readonly WorkflowPlanItem[] {
+  const plan: WorkflowPlanItem[] = []
+  for (const step of template.steps) {
+    if ('parallel' in step) {
+      for (const ref of step.parallel) {
+        const meta = { ...(step.meta ?? {}), ...(ref.meta ?? {}) }
+        const stepKey = typeof meta['step_key'] === 'string' && meta['step_key'].trim() !== '' ? meta['step_key'].trim() : step.id
+        plan.push({
+          id: `${step.id}:${ref.role}`,
+          step_id: step.id,
+          step_key: stepKey,
+          role: ref.role,
+          title: typeof meta['title'] === 'string' && meta['title'].trim() !== '' ? meta['title'].trim() : (step.title?.trim() || step.id),
+          meta,
+        })
+      }
+    } else if (step.merge.mode === 'role') {
+      const meta = { ...(step.meta ?? {}) }
+      const stepKey = typeof meta['step_key'] === 'string' && meta['step_key'].trim() !== '' ? meta['step_key'].trim() : step.id
+      plan.push({
+        id: `${step.id}:${step.merge.role}`,
+        step_id: step.id,
+        step_key: stepKey,
+        role: step.merge.role,
+        title: typeof meta['title'] === 'string' && meta['title'].trim() !== '' ? meta['title'].trim() : (step.title?.trim() || step.id),
+        meta,
+      })
+    }
+  }
+  return plan
+}
+
 /** Extra details a member settlement carries into events and the output store. */
 export interface WorkflowMemberDetail {
   readonly output?: string

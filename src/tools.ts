@@ -25,7 +25,7 @@ import { AcpSteerUnsupportedError, type AcpSteerQueue } from './connection.js'
 import { QUOTA_TOOL_GUIDANCE, UPSTREAM_TOOL_GUIDANCE } from './failure-class.js'
 import { freshSessionNotice, type AcpSessionPool, type PoolSendHooks, type PoolSendResult, type PooledChatInfo, type RoleCallContext } from './pool.js'
 import type { PermissionRequestResolver } from './permission-request.js'
-import { bindParams, runWorkflow, type WorkflowObserver, type WorkflowResult } from './workflow-engine.js'
+import { bindParams, runWorkflow, workflowPlan, type WorkflowObserver, type WorkflowPlanItem, type WorkflowResult } from './workflow-engine.js'
 import { WorkflowRecorder, type RunStopReason } from './workflow-record.js'
 import { DEFAULT_TEAM_ID, describeTeamConfig, readTeamConfig, readWorkspaceTeams } from './team-config.js'
 import type { UsageService } from './usage.js'
@@ -802,6 +802,7 @@ function workflowObserver(
   runMeta: Readonly<Record<string, unknown>> = {},
   requestedRunId?: string,
   resumed = false,
+  plan?: readonly WorkflowPlanItem[],
 ): { observer: WorkflowObserver; finish: (result: WorkflowResult) => void; runId: string } {
   const tracker = pool.trackWorkflow(ownerSessionId, name, job?.id, { ...(requestedRunId === undefined ? {} : { runId: requestedRunId }), resume: resumed })
   const runId = tracker.runId
@@ -818,7 +819,15 @@ function workflowObserver(
       /* an event sink cannot break the run */
     }
   }
-  if (!resumed) emit({ type: 'workflow.started', data: { ...(job === undefined ? {} : { jobId: job.id }) } })
+  if (!resumed) {
+    emit({
+      type: 'workflow.started',
+      data: {
+        ...(job === undefined ? {} : { jobId: job.id }),
+        ...(plan === undefined ? {} : { plan }),
+      },
+    })
+  }
   return {
     runId,
     observer: {
@@ -967,7 +976,7 @@ export function chatWorkflowTool(
       const permissionResolver = permissionResolverFor?.(exec.agent)
       const controller = new AbortController()
       if (jobs === undefined) {
-        const { observer, finish, runId } = workflowObserver(pool, template.name, exec, context.ownerSessionId, roles.onWarn, undefined, runtime, meta)
+        const { observer, finish, runId } = workflowObserver(pool, template.name, exec, context.ownerSessionId, roles.onWarn, undefined, runtime, meta, undefined, false, workflowPlan(template))
         runtime?.register(runId, controller)
         const result = await runWorkflow(pool, template, params, context, controller.signal, observer, permissionResolver, {
           runId,
@@ -986,7 +995,7 @@ export function chatWorkflowTool(
         toolCall: { callId: exec.callId, rootCallId: exec.rootCallId },
         ...(exec.agent === undefined ? {} : { owner: exec.agent.id }),
         run: (job) => {
-          const { observer, finish, runId } = workflowObserver(pool, template.name, exec, context.ownerSessionId, roles.onWarn, job, runtime, meta)
+          const { observer, finish, runId } = workflowObserver(pool, template.name, exec, context.ownerSessionId, roles.onWarn, job, runtime, meta, undefined, false, workflowPlan(template))
           runtime?.register(runId, controller)
           return {
             done: runWorkflow(pool, template, params, context, controller.signal, observer, permissionResolver, {
@@ -1097,6 +1106,7 @@ export function chatWorkflowResumeTool(
           runId: prepared.checkpoint.runId,
           template: prepared.checkpoint.template,
           stepId: prepared.checkpoint.pendingAsk.sourceStep,
+          meta: prepared.checkpoint.meta,
           data: {
             status: 'aborted',
             reason: 'rejected by the person',
@@ -1137,6 +1147,7 @@ export function chatWorkflowResumeTool(
           runId,
           template: prepared.template.name,
           stepId: prepared.checkpoint.pendingAsk.sourceStep,
+          meta: prepared.checkpoint.meta,
           data: { action: prepared.action, answer: prepared.answer },
         })
         return {
@@ -1223,6 +1234,7 @@ export async function resumeWorkflowFromCheckpoint(
       runId: checkpoint.runId,
       template: checkpoint.template,
       stepId,
+      meta: checkpoint.meta,
       data: {
         status: 'aborted',
         reason: 'rejected by the person',
@@ -1274,6 +1286,7 @@ export async function resumeWorkflowFromCheckpoint(
     runId,
     template: template.name,
     stepId: checkpoint.pendingAsk.sourceStep,
+    meta: checkpoint.meta,
     data: { action, answer },
   })
   const result = await runWorkflow(pool, template, checkpoint.params, context, controller.signal, observer, permissionResolver, {

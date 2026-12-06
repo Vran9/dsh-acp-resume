@@ -17,7 +17,7 @@ import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { AcpSessionPool, type PoolSendResult, type RoleCallContext } from '../src/pool.ts'
 import { parseTeamConfig, type Template } from '../src/team-config.ts'
 import { chatWorkflowTool, registerChatTools, type ToolsRegistryFace } from '../src/tools.ts'
-import { bindParams, fillPrompt, runWorkflow, type WorkflowPool } from '../src/workflow-engine.ts'
+import { bindParams, fillPrompt, runWorkflow, workflowPlan, type WorkflowPool } from '../src/workflow-engine.ts'
 import { WorkflowRecorder } from '../src/workflow-record.ts'
 import { nodeSpawn } from './helpers/node-spawn.ts'
 
@@ -87,6 +87,16 @@ function fakePool(failing: Record<string, 'throw' | 'error'> = {}): WorkflowPool
 }
 
 describe('workflow engine (D27)', () => {
+  it('expands a template into one plan item per member before the run starts', () => {
+    const plan = workflowPlan(template('dual_review'))
+    expect(plan.map(item => `${item.step_id}:${item.role}`)).toEqual([
+      'independent:reviewerA',
+      'independent:reviewerB',
+      'merge:merger',
+    ])
+    expect(plan.every(item => item.step_key !== '' && item.title !== '')).toBe(true)
+  })
+
   it('runs a parallel step and a role merge, filling params, with the documented result shape', async () => {
     const pool = fakePool()
     const params = bindParams(template('dual_review'), { target: 'src/pool.ts', dimensions: 'safety' })
