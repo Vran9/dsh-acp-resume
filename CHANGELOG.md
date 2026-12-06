@@ -2,6 +2,19 @@
 
 本文件记录每个版本对使用者可见的变化。格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/),版本号遵循语义化版本。
 
+## [1.0.2] - 2026-12-06
+
+通用返工与编排事件补全。
+
+### 加了
+- **通用返工**:`acp_workflow_resume(action="rework", targetStep=...)` 对模板任何步骤成立。从目标步截断已完成结果、`attempts[step]` 递增、把打回原因注入该步 prompt,只重跑该步及下游,更早步骤保留;发出 `workflow.rework` 事件(带 `target_step` / `attempt` / `reason` / `supplement`)。检查点新增 `rework` / `attempts` 字段,跨挂起存活。
+
+### 改了
+- `workflow.started` 事件携带全量 `plan`(每个 role 一项,含 step_id / step_key / title / meta),供面板显示尚未执行的步骤。
+- `workflow.suspended` / `workflow.resumed` / reject 等手工 emit 的事件补齐 `checkpoint.meta`。
+
+[1.0.2]: https://github.com/Tureen/dsh-acp-resume/compare/v1.0.1...v1.0.2
+
 ## [1.0.1] - 2026-12-04
 
 详情页去掉多层定高小框,改为单层滚动的自然文档流,并补齐官方组件对齐。
