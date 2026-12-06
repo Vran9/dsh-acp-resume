@@ -27,6 +27,14 @@ export interface PendingAsk {
   readonly meta?: Readonly<Record<string, unknown>>
 }
 
+/** An active rework: the run re-enters at `targetStep` with `reason` in its prompt. */
+export interface WorkflowRework {
+  readonly targetStep: string
+  readonly reason: string
+  readonly attempt: number
+  readonly supplement?: string
+}
+
 export interface WorkflowCheckpoint {
   readonly v: 1
   readonly runId: string
@@ -41,6 +49,10 @@ export interface WorkflowCheckpoint {
   readonly answers: Readonly<Record<string, string>>
   readonly startedAt: number
   readonly updatedAt: number
+  /** Present while a rework is active; cleared once the target step re-completes. */
+  readonly rework?: WorkflowRework
+  /** How many times each step has been reworked, keyed by step id. */
+  readonly attempts?: Readonly<Record<string, number>>
 }
 
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
@@ -159,6 +171,22 @@ function parse(raw: string): WorkflowCheckpoint | undefined {
       typeof record['answers'] !== 'object' ||
       record['answers'] === null
     ) return undefined
+    if (record['rework'] !== undefined) {
+      const rework = record['rework'] as Record<string, unknown>
+      if (
+        typeof rework !== 'object' || rework === null ||
+        typeof rework['targetStep'] !== 'string' ||
+        typeof rework['reason'] !== 'string' ||
+        typeof rework['attempt'] !== 'number'
+      ) return undefined
+    }
+    if (record['attempts'] !== undefined) {
+      const attempts = record['attempts']
+      if (typeof attempts !== 'object' || attempts === null || Array.isArray(attempts)) return undefined
+      for (const value of Object.values(attempts as Record<string, unknown>)) {
+        if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) return undefined
+      }
+    }
     return value as WorkflowCheckpoint
   } catch {
     return undefined

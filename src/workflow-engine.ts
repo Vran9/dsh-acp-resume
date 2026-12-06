@@ -143,6 +143,8 @@ export interface WorkflowRunOptions {
   readonly checkpoint?: WorkflowCheckpoint
   /** Called when the run suspends, so the caller can persist the checkpoint. */
   readonly onCheckpoint?: (checkpoint: WorkflowCheckpoint) => void
+  /** Per-step rework count, keyed by step id; increments survive checkpoints. */
+  readonly attempts?: Readonly<Record<string, number>>
   /** Injectable clock for tests. */
   readonly now?: () => number
 }
@@ -265,6 +267,8 @@ export async function runWorkflow(
   const reported: StepResult[] = [...done]
   const startIndex = checkpoint?.nextStepIndex ?? 0
   const answers: Record<string, string> = { ...(checkpoint?.answers ?? {}), ...(options.answers ?? {}) }
+  const attempts: Record<string, number> = { ...(options.attempts ?? {}) }
+  const rework = checkpoint?.rework
   const startedAt = checkpoint?.startedAt ?? now()
   const runMeta = { ...(template.meta ?? {}), ...(options.meta ?? {}) }
   const exposeRunId = options.runId !== undefined
@@ -282,7 +286,7 @@ export async function runWorkflow(
     contained(() => observer.stepStart?.(step.id, step.title))
     const notices = new Map<string, string>()
     const send = observedSend(pool, observer, context, signal, permissionResolver, notices)
-    const outcome = await runStep(send, step, params, done, answers)
+    const outcome = await runStep(send, step, params, done, answers, rework, step.id)
     const report = memberReport(step, outcome, notices)
     if (outcome.result !== undefined) {
       done.push(outcome.result)
@@ -296,6 +300,8 @@ export async function runWorkflow(
     }
     const ask = askForStep(step, outcome, params, done, answers, runMeta, runId, now)
     if (ask !== undefined) {
+      // The target step re-completed: the rework is over; its attempt count stays.
+      const reworkCleared = rework !== undefined && rework.targetStep === step.id
       const saved: WorkflowCheckpoint = {
         v: 1,
         runId,
@@ -310,6 +316,8 @@ export async function runWorkflow(
         answers,
         startedAt,
         updatedAt: now(),
+        ...(reworkCleared || rework === undefined ? {} : { rework }),
+        ...(Object.keys(attempts).length === 0 ? {} : { attempts }),
       }
       try {
         options.onCheckpoint?.(saved)
@@ -442,11 +450,18 @@ async function runStep(
   params: Readonly<Record<string, string>>,
   done: readonly StepResult[],
   answers: Readonly<Record<string, string>>,
+  rework?: Readonly<WorkflowCheckpoint['rework']>,
+  reworkTargetId?: string,
 ): Promise<{ readonly result?: StepResult; readonly fatal?: string; readonly failedMember?: boolean }> {
+  // A rework run re-enters at the target step; the reason/supplement ride into
+  // the prompt so the role knows what to fix instead of repeating itself.
+  const reworkPrefix = rework !== undefined && rework.targetStep === reworkTargetId
+    ? reworkPrompt(rework)
+    : ''
   if ('merge' in step) {
     if (step.merge.mode === 'return_to_model') return { result: { id: step.id, mode: 'return_to_model' } }
     const context_ = done.map(renderStep).filter(text => text !== '').join('\n\n')
-    const prompt = `${fillPrompt(step.merge.prompt ?? DEFAULT_MERGE_PROMPT, params, [], answers)}\n\n${context_}`
+    const prompt = `${reworkPrefix}${fillPrompt(step.merge.prompt ?? DEFAULT_MERGE_PROMPT, params, [], answers)}\n\n${context_}`
     try {
       const sent = await send(step.merge.role, step.id, prompt, step.meta)
       const error = turnError(sent)
@@ -458,7 +473,7 @@ async function runStep(
     }
   }
   const settled = await Promise.all(step.parallel.map(async (ref): Promise<[string, RoleResult]> => {
-    const prompt = fillPrompt(ref.prompt ?? step.prompt ?? '', params, done, answers)
+    const prompt = `${reworkPrefix}${fillPrompt(ref.prompt ?? step.prompt ?? '', params, done, answers)}`
     try {
       const sent = await send(ref.role, step.id, prompt, { ...(step.meta ?? {}), ...(ref.meta ?? {}) })
       const error = turnError(sent)
@@ -475,6 +490,13 @@ async function runStep(
     ...(allFailed ? { fatal: 'every role failed' } : {}),
     ...(failedMember ? { failedMember: true } : {}),
   }
+}
+
+/** Rejected results of a reworked step's roles, removed when the step re-runs. */
+function reworkPrompt(rework: NonNullable<WorkflowCheckpoint['rework']>): string {
+  const attempt = (rework.attempt ?? 1)
+  return `[rework:第${attempt}次] 上一次本步结果被打回，原因：${rework.reason}`
+    + `${rework.supplement === undefined ? '' : `\n补充要求：${rework.supplement}`}\n请针对原因修正后重新输出，不要复述旧结论。\n\n`
 }
 
 function askConfigOf(step: Step): AskConfig {

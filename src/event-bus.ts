@@ -18,6 +18,7 @@ export type AcpEventType =
   | 'workflow.step.finished'
   | 'workflow.suspended'
   | 'workflow.resumed'
+  | 'workflow.rework'
   | 'workflow.finished'
   | 'turn.started'
   | 'turn.heartbeat'

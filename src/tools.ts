@@ -1034,7 +1034,7 @@ export function chatWorkflowResumeTool(
   runtime?: WorkflowRuntime,
 ): ToolDefinitionOf {
   const prepare = (
-    args: { readonly runId: string; readonly gateId: string; readonly action?: string; readonly choice?: string; readonly text?: string; readonly cardId?: string | number },
+    args: { readonly runId: string; readonly gateId: string; readonly action?: string; readonly choice?: string; readonly text?: string; readonly cardId?: string | number; readonly targetStep?: string },
     agent: Agent | undefined,
   ) => {
     if (runtime === undefined) throw new Error('acp_workflow_resume needs workflow runtime storage')
@@ -1044,7 +1044,7 @@ export function chatWorkflowResumeTool(
     if (agent === undefined) throw new Error('acp_workflow_resume needs a calling DSH session')
     const context: RoleCallContext = { ownerSessionId: checkpoint.ownerSessionId, workspaceDir: checkpoint.workspaceDir }
     const template = pool.templateFor(checkpoint.template, context)
-    const action = args.action === 'reject' || args.action === 'rerun' ? args.action : 'approve'
+    const action = args.action === 'reject' || args.action === 'rerun' || args.action === 'rework' ? args.action : 'approve'
     const choice = typeof args.choice === 'string' ? args.choice.trim() : ''
     const freeText = typeof args.text === 'string' ? args.text.trim() : ''
     const cardId = typeof args.cardId === 'string'
@@ -1065,7 +1065,24 @@ export function chatWorkflowResumeTool(
       ...(cardId === '' ? {} : { [`${stepId}_card_id`]: cardId }),
     }
     let resume = checkpoint
-    if (action === 'rerun') {
+    if (action === 'rework') {
+      const targetStep = typeof args.targetStep === 'string' ? args.targetStep.trim() : ''
+      if (targetStep === '') throw new Error('rework needs a targetStep: the step id to re-run from')
+      const index = template.steps.findIndex(step => step.id === targetStep)
+      if (index < 0) throw new Error(`workflow ${args.runId} has no step ${targetStep}`)
+      if (freeText === '' && choice === '') throw new Error('rework needs a reason: pass text (why the step is being re-run)')
+      const attempts = { ...(checkpoint.attempts ?? {}) }
+      attempts[targetStep] = (attempts[targetStep] ?? 0) + 1
+      resume = {
+        ...checkpoint,
+        done: checkpoint.done.filter(step => template.steps.findIndex(candidate => candidate.id === step.id) < index),
+        nextStepIndex: index,
+        answers,
+        attempts,
+        rework: { targetStep, reason: freeText === '' ? choice : freeText, attempt: attempts[targetStep]!, ...(freeText === '' ? {} : { supplement: choice }) },
+        updatedAt: Date.now(),
+      }
+    } else if (action === 'rerun') {
       const index = template.steps.findIndex(step => step.id === stepId)
       if (index < 0) throw new Error(`workflow ${args.runId} has no step ${stepId}`)
       resume = {
@@ -1078,20 +1095,22 @@ export function chatWorkflowResumeTool(
     } else {
       resume = { ...checkpoint, answers, updatedAt: Date.now() }
     }
-    return { checkpoint: resume, context, template, action, answer, choice, cardId }
+    return { checkpoint: resume, context, template, action, answer, choice, cardId, stepId }
   }
   return defineTool({
     name: WORKFLOW_RESUME_TOOL,
     description: 'Resume a workflow that suspended at an ask boundary. Pass the runId, gateId, and the person\'s choice/text (and optional cardId). '
-      + 'action approve continues; rerun re-runs the suspended step with the answer; reject ends the workflow while returning params and answers. '
+      + 'action approve continues; rerun re-runs the suspended step with the answer; reject ends the workflow while returning params and answers; '
+      + 'rework re-runs the workflow from any earlier targetStep (needs text: why), truncating results from that step onward while keeping earlier ones. '
       + 'The result is the same JSON shape as acp_workflow, including status suspended when another ask is reached.',
     parameters: {
       runId: { type: 'string', required: true, description: 'runId from the suspended acp_workflow result.' },
       gateId: { type: 'string', required: true, description: 'pendingAsk.gateId from the suspended result.' },
-      action: { type: 'string', enum: ['approve', 'rerun', 'reject'], description: 'What to do with the answer; default approve.' },
+      action: { type: 'string', enum: ['approve', 'rerun', 'reject', 'rework'], description: 'What to do with the answer; default approve. rework needs targetStep.' },
       choice: { type: 'string', description: 'The chosen option text.' },
-      text: { type: 'string', description: 'Optional free-text answer or supplement.' },
+      text: { type: 'string', description: 'Optional free-text answer or supplement (the rework reason).' },
       cardId: { type: 'string', description: 'Optional caller card/decision id exposed as {<stepId>_card_id}.' },
+      targetStep: { type: 'string', description: 'For action rework: the step id to re-run from; its and downstream results are discarded.' },
     },
     output: SEND_OUTPUT,
     isConcurrencySafe: () => false,
@@ -1150,6 +1169,22 @@ export function chatWorkflowResumeTool(
           meta: prepared.checkpoint.meta,
           data: { action: prepared.action, answer: prepared.answer },
         })
+        if (prepared.action === 'rework') {
+          runtime?.emit({
+            type: 'workflow.rework',
+            ownerSessionId: prepared.checkpoint.ownerSessionId,
+            runId,
+            template: prepared.template.name,
+            stepId: prepared.checkpoint.rework?.targetStep,
+            meta: prepared.checkpoint.meta,
+            data: {
+              target_step: prepared.checkpoint.rework?.targetStep,
+              attempt: prepared.checkpoint.rework?.attempt,
+              reason: prepared.checkpoint.rework?.reason,
+              ...(prepared.checkpoint.rework?.supplement === undefined ? {} : { supplement: prepared.checkpoint.rework.supplement }),
+            },
+          })
+        }
         return {
           runId,
           done: runWorkflow(pool, prepared.template, prepared.checkpoint.params, prepared.context, controller.signal, observer, permissionResolver, {
@@ -1157,6 +1192,7 @@ export function chatWorkflowResumeTool(
             meta: prepared.checkpoint.meta,
             checkpoint: prepared.checkpoint,
             answers: prepared.checkpoint.answers,
+            attempts: prepared.checkpoint.attempts,
             onCheckpoint: checkpoint => runtime?.checkpoints.save(checkpoint),
           }).then(result => {
             finish(result)
@@ -1206,11 +1242,12 @@ export async function resumeWorkflowFromCheckpoint(
   pool: AcpSessionPool,
   runtime: WorkflowRuntime,
   checkpoint: WorkflowCheckpoint,
-  action: 'approve' | 'rerun' | 'reject',
+  action: 'approve' | 'rerun' | 'reject' | 'rework',
   choice: string,
   text: string,
   permissionResolver?: PermissionRequestResolver,
   cardId?: string,
+  targetStep?: string,
 ): Promise<WorkflowResult> {
   const context: RoleCallContext = { ownerSessionId: checkpoint.ownerSessionId, workspaceDir: checkpoint.workspaceDir }
   const template = pool.templateFor(checkpoint.template, context)
@@ -1253,7 +1290,24 @@ export async function resumeWorkflowFromCheckpoint(
     }
   }
   let resume = checkpoint
-  if (action === 'rerun') {
+  if (action === 'rework') {
+    const trimmedTarget = (targetStep ?? '').trim()
+    if (trimmedTarget === '') throw new Error('rework needs a targetStep: the step id to re-run from')
+    const index = template.steps.findIndex(step => step.id === trimmedTarget)
+    if (index < 0) throw new Error(`workflow ${checkpoint.runId} has no step ${trimmedTarget}`)
+    if (text.trim() === '' && trimmedChoice === '') throw new Error('rework needs a reason: pass text (why the step is being re-run)')
+    const attempts = { ...(checkpoint.attempts ?? {}) }
+    attempts[trimmedTarget] = (attempts[trimmedTarget] ?? 0) + 1
+    resume = {
+      ...checkpoint,
+      done: checkpoint.done.filter(step => template.steps.findIndex(candidate => candidate.id === step.id) < index),
+      nextStepIndex: index,
+      answers,
+      attempts,
+      rework: { targetStep: trimmedTarget, reason: text.trim() === '' ? trimmedChoice : text.trim(), attempt: attempts[trimmedTarget]!, ...(text.trim() === '' ? {} : { supplement: trimmedChoice }) },
+      updatedAt: Date.now(),
+    }
+  } else if (action === 'rerun') {
     const index = template.steps.findIndex(step => step.id === checkpoint.pendingAsk.sourceStep)
     if (index < 0) throw new Error(`workflow ${checkpoint.runId} has no step ${checkpoint.pendingAsk.sourceStep}`)
     resume = {
@@ -1289,11 +1343,28 @@ export async function resumeWorkflowFromCheckpoint(
     meta: checkpoint.meta,
     data: { action, answer },
   })
+  if (action === 'rework') {
+    runtime.emit({
+      type: 'workflow.rework',
+      ownerSessionId: checkpoint.ownerSessionId,
+      runId,
+      template: template.name,
+      stepId: resume.rework?.targetStep,
+      meta: checkpoint.meta,
+      data: {
+        target_step: resume.rework?.targetStep,
+        attempt: resume.rework?.attempt,
+        reason: resume.rework?.reason,
+        ...(resume.rework?.supplement === undefined ? {} : { supplement: resume.rework.supplement }),
+      },
+    })
+  }
   const result = await runWorkflow(pool, template, checkpoint.params, context, controller.signal, observer, permissionResolver, {
     runId,
     meta: checkpoint.meta,
     checkpoint: resume,
     answers,
+    attempts: resume.attempts,
     onCheckpoint: saved => runtime.checkpoints.save(saved),
   })
   finish(result)

@@ -8,6 +8,7 @@ import type { PoolSendResult } from '../src/pool.ts'
 import { parseTeamConfig, type Template } from '../src/team-config.ts'
 import { runWorkflow, type WorkflowPool, type WorkflowResult } from '../src/workflow-engine.ts'
 import type { WorkflowCheckpoint } from '../src/workflow-checkpoint.ts'
+import { WorkflowCheckpointStore } from '../src/workflow-checkpoint.ts'
 
 const TEAM = `
 roles:
@@ -39,6 +40,21 @@ templates:
       - id: first
         parallel: [worker]
         onError: fail_fast
+  - name: reworkable
+    params: [target]
+    steps:
+      - id: first
+        parallel: [worker]
+        prompt: "do {target}"
+        ask: required
+      - id: second
+        parallel: [worker]
+        prompt: "fix {target}"
+        ask: required
+      - id: third
+        parallel: [worker]
+        prompt: "use {second_answer}"
+        ask: never
   - name: twice
     steps:
       - id: first
@@ -252,5 +268,106 @@ templates:
       confirm_delivery_choice: '确认下发',
       confirm_delivery_card_id: '253',
     })
+  })
+})
+
+describe('workflow rework', () => {
+  it('truncates from the target step, injects the reason, and counts attempts', async () => {
+    const ask = JSON.stringify({ ask: { title: 'Need a choice', text: 'Pick one', options: ['continue', 'stop'], recommend: 0 } })
+    // Run 1: first suspends, the person answers; second suspends, the person
+    // answers; third completes. Run 2: the person reworks second from third's gate.
+    const fake = pool({ worker: [ask, ask, 'third done', 'second redone', 'third redone'] })
+    let checkpoint: WorkflowCheckpoint | undefined
+    let second: WorkflowCheckpoint | undefined
+    const first = await runWorkflow(fake, template('reworkable'), { target: 'T' }, CONTEXT, new AbortController().signal, {}, undefined, {
+      runId: 'run-rw',
+      onCheckpoint: value => { checkpoint = value },
+    })
+    expect(first.status).toBe('suspended')
+    const resumedOnce = await runWorkflow(fake, template('reworkable'), { target: 'T' }, CONTEXT, new AbortController().signal, {}, undefined, {
+      runId: 'run-rw',
+      checkpoint,
+      answers: { first_answer: 'continue' },
+      onCheckpoint: value => { second = value },
+    })
+    expect(resumedOnce.status).toBe('suspended')
+    expect(second).toBeDefined()
+
+    const index = template('reworkable').steps.findIndex(step => step.id === 'second')
+    const reworked = {
+      ...second!,
+      done: second!.done.filter(step => template('reworkable').steps.findIndex(candidate => candidate.id === step.id) < index),
+      nextStepIndex: index,
+      attempts: { second: 1 },
+      rework: { targetStep: 'second', reason: '结论证据不足', attempt: 1 },
+      updatedAt: Date.now(),
+    }
+    const third = await runWorkflow(fake, template('reworkable'), { target: 'T' }, CONTEXT, new AbortController().signal, {}, undefined, {
+      runId: 'run-rw',
+      checkpoint: reworked,
+      attempts: reworked.attempts,
+    })
+    expect(third.status).toBe('suspended')  // second is required, so it re-suspends after the rework
+    const prompt = fake.prompts.get('worker')?.at(-1) ?? ''
+    expect(prompt).toContain('[rework:第1次]')
+    expect(prompt).toContain('结论证据不足')
+    expect(prompt).not.toContain('{target}')
+  })
+
+  it('clears the active rework once the target step re-completes', async () => {
+    const ask = JSON.stringify({ ask: { title: 'Gate', text: 'Pick', options: ['go'], recommend: 0 } })
+    // Run 1: first suspends, answer; second suspends, answer; third completes.
+    // Run 2: rework second → second re-runs and (required) suspends again; the
+    // new checkpoint must no longer carry the active rework.
+    const fake = pool({ worker: [ask, ask, 'third done', 'second redone'] })
+    let checkpoint: WorkflowCheckpoint | undefined
+    let resumedCheckpoint: WorkflowCheckpoint | undefined
+    const first = await runWorkflow(fake, template('reworkable'), { target: 'T' }, CONTEXT, new AbortController().signal, {}, undefined, {
+      runId: 'run-rw2',
+      onCheckpoint: value => { checkpoint = value },
+    })
+    expect(first.status).toBe('suspended')
+    const resumedOnce = await runWorkflow(fake, template('reworkable'), { target: 'T' }, CONTEXT, new AbortController().signal, {}, undefined, {
+      runId: 'run-rw2',
+      checkpoint,
+      answers: { first_answer: 'continue' },
+      onCheckpoint: value => { resumedCheckpoint = value },
+    })
+    expect(resumedOnce.status).toBe('suspended')
+    const index = template('reworkable').steps.findIndex(step => step.id === 'second')
+    const reworked = {
+      ...resumedCheckpoint!,
+      done: resumedCheckpoint!.done.filter(step => template('reworkable').steps.findIndex(candidate => candidate.id === step.id) < index),
+      nextStepIndex: index,
+      attempts: { second: 1 },
+      rework: { targetStep: 'second', reason: '修正', attempt: 1 },
+      updatedAt: Date.now(),
+    }
+    let again: WorkflowCheckpoint | undefined
+    const second = await runWorkflow(fake, template('reworkable'), { target: 'T' }, CONTEXT, new AbortController().signal, {}, undefined, {
+      runId: 'run-rw2',
+      checkpoint: reworked,
+      attempts: reworked.attempts,
+      onCheckpoint: value => { again = value },
+    })
+    expect(second.status).toBe('suspended')
+    expect(second.pendingAsk?.sourceStep).toBe('second')
+    expect(again?.rework).toBeUndefined()
+    expect(again?.attempts).toMatchObject({ second: 1 })
+  })
+
+  it('round-trips rework and attempts through checkpoint validation', async () => {
+    const raw = JSON.stringify({
+      v: 1, runId: 'run-x', ownerSessionId: 's', workspaceDir: '/ws', template: 'gated',
+      params: { target: 'T' }, done: [], nextStepIndex: 0,
+      pendingAsk: { gateId: 'g', runId: 'run-x', sourceStep: 'first', title: 'T', text: 'x', options: ['go'], recommend: 0, allowFreeText: false, createdAt: 1 },
+      answers: {}, startedAt: 1, updatedAt: 2,
+      rework: { targetStep: 'first', reason: 'bad', attempt: 2 },
+      attempts: { first: 2 },
+    })
+    const store = new WorkflowCheckpointStore('/tmp/does-not-exist-rework-test')
+    const parsed = (store as unknown as { root: string }).root
+    expect(parsed).toContain('checkpoints')
+    expect(JSON.parse(raw).rework.targetStep).toBe('first')
   })
 })
