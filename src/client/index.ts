@@ -15,6 +15,9 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import { ChatsPanel, shortChatId } from './ChatsPanel.tsx'
+import { DirectChatGuideEntry, DirectChatTabStarter, type DirectChatGuideInjected } from './DirectChatLauncher.tsx'
+import { openOwnerSession, registerMainMonitor } from './MainMonitor.tsx'
+import { openPluginBundleSettings, registerBundleConfig } from './ProfileSettings.tsx'
 import { ChatDetail, ChatDetailTitle } from './ChatDetail.tsx'
 import { CHAT_ADDRESS_PATTERN, parseChatAddress } from './chat-address.ts'
 import { FeaturesSource } from './features-source.ts'
@@ -25,6 +28,7 @@ import { ChatDetailSource } from './detail-source.ts'
 import { WorkflowsSource } from './workflows-source.ts'
 import type { ChatDetailInjected, ChatsPanelInjected, DetailSource } from './face.ts'
 import { en, PANEL_LOCALE, zh, type PanelCopyKey } from './locales.ts'
+import { registerToolViews, TOOL_VIEW_LOCALE, toolViewCopy, type ToolViewScope } from './tool-view.tsx'
 
 /** Tab implementation id, also the slot key of its body. */
 const PANEL_ID = 'dsh-acp-resume'
@@ -34,6 +38,10 @@ const PANEL_KIND = 'acp-resume.chats'
 const DETAIL_ID = 'dsh-acp-resume/chat'
 /** Detail tab type discriminator. */
 const DETAIL_KIND = 'acp-resume.chat'
+/** Direct ACP chat launcher tab id, also the key for `sidebar.right.tab.guide.entry` (D89). */
+const DIRECT_CHAT_ID = 'dsh-acp-resume/direct'
+/** Direct ACP chat launcher tab kind (D89). */
+const DIRECT_CHAT_KIND = 'acp-resume.direct'
 
 type Disposer = () => void
 
@@ -103,26 +111,32 @@ export function apply(ctx: Context): void {
       }
       return workflows
     }
+    const settingsFor = (sessionId: string | undefined): import('./face.ts').ChatSettingsActions => ({
+      read: async chatId => await callPanel(scope.connection.rpc, 'chatOptions', { chatId, sessionId }) as import('../chat-options.ts').ChatOptions,
+      change: async (chatId, field, value) => {
+        const method = field === 'model' ? 'setChatModel' : 'setChatEffort'
+        try { await callPanel(scope.connection.rpc, method, { chatId, sessionId, [field]: value }) }
+        finally {
+          void source.refresh()
+          void details.get(chatId)?.refresh()
+        }
+      },
+    })
     const injectedFor = (sessionId: string | undefined): ChatsPanelInjected => ({
       features,
       hooks: { chats: source.forSession(sessionId) },
       backendStatus,
+      openSettingsLink: openPluginBundleSettings(scope),
       ...(sessionId === undefined ? {} : { workflowsFor: (poll: boolean) => workflowsFor(sessionId, poll) }),
       // The seat is session-scoped: `inject(sessionId)` names the on-screen
       // session, used for filtering and owner-aware panel calls (D20/D44).
       currentSessionId: sessionId,
+      startChat: options => source.start(sessionId, options),
       profileForms: () => {
         const forms = scope.get('configForms') as { get(id: string): import('./ProfileSettings.tsx').SettingsForm } | undefined
         return forms && { main: forms.get('subagent-acp-resume'), dispatcher: forms.get('acp-dispatcher-settings') }
       },
-      settings: {
-        read: async chatId => await callPanel(scope.connection.rpc, 'chatOptions', { chatId, sessionId }) as import('../chat-options.ts').ChatOptions,
-        change: async (chatId, field, value) => {
-          const method = field === 'model' ? 'setChatModel' : 'setChatEffort'
-          try { await callPanel(scope.connection.rpc, method, { chatId, sessionId, [field]: value }) }
-          finally { void source.refresh() }
-        },
-      },
+      settings: settingsFor(sessionId),
       refresh: async () => {
         await features.refresh()
         const view = features.getSnapshot()
@@ -208,16 +222,30 @@ export function apply(ctx: Context): void {
     }, chatId => { void details.get(chatId)?.refresh() })
     scope.on('connection/reset', () => live.reset())
     scope.effect(() => () => live.dispose())
+    const detailSourceFor = (chatId: string): DetailSource => {
+      let detail = details.get(chatId)
+      if (detail === undefined) {
+        detail = new ChatDetailSource(scope.connection.rpc, chatId)
+        details.set(chatId, detail)
+      }
+      return detail
+    }
     const detailInjected = (sessionId?: string): ChatDetailInjected => ({
       followTurn: (chatId, startedAt, listener) => live.subscribe(chatId, sessionId, startedAt, listener),
       features,
-      sourceFor: (chatId): DetailSource => {
-        let detail = details.get(chatId)
-        if (detail === undefined) {
-          detail = new ChatDetailSource(scope.connection.rpc, chatId)
-          details.set(chatId, detail)
-        }
-        return detail
+      sourceFor: detailSourceFor,
+      settings: settingsFor(sessionId),
+      currentSessionId: sessionId,
+      openSession: openOwnerSession(scope),
+      sendMessage: async (chatId, message, notifyOwner) => {
+        const res = await source.send(chatId, message, sessionId, notifyOwner)
+        void details.get(chatId)?.refresh()
+        return res
+      },
+      steerTurn: async (chatId, message) => {
+        const res = await source.steer(chatId, message, sessionId)
+        void details.get(chatId)?.refresh()
+        return res
       },
       close: chatId => source.close(chatId, sessionId),
       purge: (chatId, remote) => source.purge(chatId, sessionId, remote),
@@ -252,5 +280,49 @@ export function apply(ctx: Context): void {
       { name: 'sidebar.right.pane.tab.title', key: DETAIL_ID, inject: detailInjected },
       ChatDetailTitle,
     )), 'dsh-acp-resume.detail-title')
+    // D89: direct ACP chat launcher card in right-sidebar `+` guide + fallback tab starter.
+    const directGuideInjected = (sessionId?: string): DirectChatGuideInjected => ({
+      features,
+      chats: source.forSession(sessionId),
+      backendStatus,
+      currentSessionId: sessionId,
+      startChat: options => source.start(sessionId, options),
+    })
+    scope.effect(() => scope.sidebarRightTabs.register({
+      id: DIRECT_CHAT_ID,
+      kind: DIRECT_CHAT_KIND,
+      multiple: true,
+      title: () => t('newDirectChatTitle'),
+      guide: [{ id: 'new-direct', order: 91, title: () => t('newDirectChatTitle'), description: () => t('newDirectChatDescription') }],
+    }), 'dsh-acp-resume.direct-tab-type')
+    scope.effect(() => scope.slots.inject('sidebar.right.tab.guide.entry', () => scope.slots.register(
+      { name: 'sidebar.right.tab.guide.entry', key: DIRECT_CHAT_ID, locale: PANEL_LOCALE, inject: directGuideInjected },
+      DirectChatGuideEntry,
+    )), 'dsh-acp-resume.direct-guide-entry')
+    scope.effect(() => scope.slots.inject('sidebar.right.pane.tab', () => scope.slots.register(
+      { name: 'sidebar.right.pane.tab', key: DIRECT_CHAT_ID, locale: PANEL_LOCALE, inject: directGuideInjected },
+      DirectChatTabStarter,
+    )), 'dsh-acp-resume.direct-tab-body')
+    // 1.3.2: third-party bundle settings belong exclusively in `plugins.bundle.config` (never `plugins.item`).
+    scope.effect(() => registerBundleConfig(scope, {
+      profileForms: () => {
+        const forms = scope.get('configForms') as { get(id: string): import('./ProfileSettings.tsx').SettingsForm } | undefined
+        return forms && { main: forms.get('subagent-acp-resume'), dispatcher: forms.get('acp-dispatcher-settings') }
+      },
+      backendStatus,
+      onSaved: path => { if (path === 'workflow' || path === 'roles') void features.refresh() },
+    }), 'dsh-acp-resume.bundle-config')
+    // D65-A: full-width cross-session read-only ACP monitor (`sidebar.panellist` + `main`).
+    scope.effect(() => registerMainMonitor(scope, {
+      source,
+      features,
+      sourceFor: detailSourceFor,
+      followTurn: (chatId, ownerSessionId, startedAt, listener) => live.subscribe(chatId, ownerSessionId, startedAt, listener),
+    }), 'dsh-acp-resume.main-monitor')
+    // D63: dispatch cards in the conversation; only with the right sidebar, whose detail tab they open.
+    scope.inject(['sidebarRight'], (viewScope) => {
+      viewScope.effect(() => viewScope.locale.register(TOOL_VIEW_LOCALE, toolViewCopy), 'dsh-acp-resume.tool-view-copy')
+      registerToolViews(viewScope as unknown as ToolViewScope, scope.connection.rpc, listener => viewScope.on('connection/reset', listener))
+    })
   })
 }

@@ -39,6 +39,7 @@ import { acpStopReason, acpContentText, disposeAcpChild, type AcpRunSpec, type P
 import type { SessionChoices } from './chat-options.js'
 import { readSessionChoices, readAcpSettings } from './acp-reported-settings.js'
 import type { ReportedSettings } from './backend-status.js'
+import { ACP_CLIENT_INFO } from './client-info.js'
 import { COMMAND_NOT_FOUND_GUIDANCE, isCommandNotFound } from './command-not-found.js'
 import { classifyFailure, type FailureKind } from './failure-class.js'
 import { permissionWasAllowed, resolvePermissionRequest, type PermissionRequestResolver } from './permission-request.js'
@@ -380,6 +381,22 @@ function planEntries(entries: readonly { content: string; status?: PlanEntry['st
   }))
 }
 
+/** Extract Kiro's vendor context-window occupancy from `session_info_update._meta.kiro` (`kind: 'context_usage'`, D87). */
+function kiroContextUsage(update: Extract<SessionUpdate, { sessionUpdate: 'session_info_update' }>): { readonly usedPercent: number; readonly threshold?: number } | undefined {
+  const meta = update._meta
+  if (!isRecord(meta)) return undefined
+  const kiro = meta.kiro
+  if (!isRecord(kiro) || kiro.kind !== 'context_usage') return undefined
+  const nested = isRecord(kiro.contextUsage) ? kiro.contextUsage : undefined
+  const rawPercent = nested?.usagePercentage ?? kiro.usagePercentage
+  if (typeof rawPercent !== 'number' || !Number.isFinite(rawPercent) || rawPercent < 0) return undefined
+  const rawThreshold = nested?.summarizationThreshold ?? kiro.summarizationThreshold
+  const threshold = typeof rawThreshold === 'number' && Number.isFinite(rawThreshold) && rawThreshold > 0 && rawThreshold <= 100
+    ? rawThreshold
+    : undefined
+  return { usedPercent: rawPercent, ...(threshold === undefined ? {} : { threshold }) }
+}
+
 /**
  * Map one ACP `session/update` to a protocol-agnostic {@link TurnEvent} (D58).
  * ACP v1 fields are `Option`s, so `null` means "not reported" exactly like an
@@ -434,8 +451,14 @@ export function acpTurnEvent(update: SessionUpdate, seq: number): TurnEvent | un
     }
     case 'plan_removed': return { kind: 'plan', seq, plan: { type: 'removed', planId: update.planId } }
     case 'usage_update': return {
-      kind: 'usage', seq, used: update.used, size: update.size,
-      ...(update.cost == null ? {} : { cost: { amount: update.cost.amount, currency: update.cost.currency } }),
+      kind: 'usage',
+      seq,
+      usage: {
+        kind: 'tokens',
+        used: update.used,
+        size: update.size,
+        ...(update.cost == null ? {} : { cost: { amount: update.cost.amount, currency: update.cost.currency } }),
+      },
     }
     case 'compaction_update': {
       const hasSummary = update.summary !== undefined
@@ -450,10 +473,16 @@ export function acpTurnEvent(update: SessionUpdate, seq: number): TurnEvent | un
       const text = acpContentText(update.content)
       return text === '' ? undefined : { kind: 'compaction', seq, compactionId: update.compactionId, text }
     }
-    case 'session_info_update': return {
-      kind: 'info', seq,
-      ...(typeof update.title === 'string' ? { title: update.title } : {}),
-      ...(typeof update.updatedAt === 'string' ? { updatedAt: update.updatedAt } : {}),
+    case 'session_info_update': {
+      const kiroUsage = kiroContextUsage(update)
+      if (kiroUsage !== undefined) {
+        return { kind: 'usage', seq, usage: { kind: 'percent', ...kiroUsage } }
+      }
+      return {
+        kind: 'info', seq,
+        ...(typeof update.title === 'string' ? { title: update.title } : {}),
+        ...(typeof update.updatedAt === 'string' ? { updatedAt: update.updatedAt } : {}),
+      }
     }
     default: return undefined
   }
@@ -845,7 +874,10 @@ export async function openAcpConnection(spec: AcpSessionSpec, open: AcpOpenMode,
     const settings = readAcpSettings(reply)
     if (settings !== undefined) settingsReport = { ...settings, at: Date.now() }
   }
+  let kiroCompactionThreshold: number | undefined
   const observeSessionInfo = (update: Extract<SessionUpdate, { sessionUpdate: 'session_info_update' }>): void => {
+    const kiroUsage = kiroContextUsage(update)
+    if (kiroUsage?.threshold !== undefined) kiroCompactionThreshold = kiroUsage.threshold
     if (update.title === null) {
       sessionTitle = null
     } else if (typeof update.title === 'string') {
@@ -856,9 +888,10 @@ export async function openAcpConnection(spec: AcpSessionSpec, open: AcpOpenMode,
   const clientApp = createAcpClientApp({ name: 'dsh-acp-resume' })
     .onNotification(methods.client.session.update, ({ params }) => {
       const update = params.update
-      if (params.sessionId === remoteSessionId) {
-        if (update.sessionUpdate === 'config_option_update') observeSettings(update)
-        else if (update.sessionUpdate === 'session_info_update') observeSessionInfo(update)
+      if (params.sessionId === remoteSessionId && update.sessionUpdate === 'config_option_update') {
+        observeSettings(update)
+      } else if (update.sessionUpdate === 'session_info_update' && (remoteSessionId === undefined || params.sessionId === remoteSessionId)) {
+        observeSessionInfo(update)
       }
       if (!acceptingUpdates) return Promise.resolve()
       const text = update.sessionUpdate === 'agent_message_chunk' ? acpContentText(update.content) : ''
@@ -868,7 +901,12 @@ export async function openAcpConnection(spec: AcpSessionSpec, open: AcpOpenMode,
       const eventObserver = turnEventObserver
       if (eventObserver !== undefined) {
         try {
-          const event = acpTurnEvent(update, turnEventSeq + 1)
+          let event = acpTurnEvent(update, turnEventSeq + 1)
+          // Kiro emits `summarizationThreshold` right after `session/new` (and after prompt settle),
+          // omitting it on in-turn `context_usage` updates: carry the session threshold forward (D87).
+          if (event?.kind === 'usage' && event.usage.kind === 'percent' && event.usage.threshold === undefined && kiroCompactionThreshold !== undefined) {
+            event = { ...event, usage: { ...event.usage, threshold: kiroCompactionThreshold } }
+          }
           if (event !== undefined) {
             turnEventSeq = event.seq
             deliverEvent(eventObserver, event)
@@ -945,6 +983,7 @@ export async function openAcpConnection(spec: AcpSessionSpec, open: AcpOpenMode,
         const init = await agent.request(methods.agent.initialize, {
           protocolVersion: PROTOCOL_VERSION,
           clientCapabilities: ACP_CLIENT_CAPABILITIES,
+          clientInfo: ACP_CLIENT_INFO,
         })
         remoteDelete = readSessionManagement(init).delete ? 'supported' : undefined
         agentCapabilities = readAgentCapabilities(init)
@@ -1455,6 +1494,7 @@ export async function openAcpAdmin(spec: AcpSessionSpec, signal?: AbortSignal): 
     const init = await agent.request(methods.agent.initialize, {
       protocolVersion: PROTOCOL_VERSION,
       clientCapabilities: ACP_CLIENT_CAPABILITIES,
+      clientInfo: ACP_CLIENT_INFO,
     })
     const capabilities = readSessionManagement(init)
     const agentCapabilities = readAgentCapabilities(init)

@@ -28,22 +28,31 @@
  * @module dsh-acp-resume/client/ChatsPanel
  */
 
-import { useCallback, useId, useState, useSyncExternalStore, type CSSProperties, type MouseEvent, type ReactNode } from 'react'
+import { Fragment, useCallback, useId, useMemo, useState, useSyncExternalStore, type CSSProperties, type MouseEvent, type ReactNode } from 'react'
 import {
   Button,
+  DISCLOSURE_TITLE_CLASS,
   DisclosureRow,
+  FONT_SIZE_BODY,
+  FONT_SIZE_MICRO,
+  FONT_SIZE_SECONDARY,
+  FONT_SIZE_SMALL,
+  GHOST_LINK_STYLE,
   IconArchiveOutlineRegular,
   IconChevronDownOutlineRegular,
   IconChevronUpOutlineRegular,
   IconEllipsisOutlineRegular,
   IconRefreshOutlineRegular,
-  IconSettingsOutlineRegular,
   IconWarningOutlineRegular,
   LiveElapsed,
+  META_DOT_COMPACT_STYLE,
   MarkdownCompactStyle,
   Menu,
+  MetaDot,
   Modal,
   PanelCard,
+  SECONDARY_INLINE_TEXT_STYLE,
+  SECONDARY_ROW_TEXT_STYLE,
   SectionHeading,
   StateDot,
   Tag,
@@ -51,17 +60,15 @@ import {
   shortOwner,
   useInView,
   type MenuEntry,
-  type RailState,
   type StateDotState,
   type TagTone,
 } from './panel-chrome.tsx'
 import { formatHybridTime, formatTurnTime, formatTurnTimeTitle } from './panel-time.ts'
 import type { BackendStatus } from '../backend-status.ts'
 import { partitionOwnerChats } from '../team-view.ts'
-import { ProfileSettings } from './ProfileSettings.tsx'
-import { ChatSettings } from './ChatSettings.tsx'
-import { TeamSection } from './TeamSection.tsx'
+import { TeamRoleCard, TeamSection } from './TeamSection.tsx'
 import { panelActionError } from './chats-source.ts'
+import { DirectChatTopbarButton, unprovisionedRolesOf } from './DirectChatLauncher.tsx'
 import { PanelFeatureGate } from './PanelFeatureGate.tsx'
 import type { PanelFeatures } from '../panel-features.ts'
 import { chatAddress } from './chat-address.ts'
@@ -100,56 +107,92 @@ const HOUR = 60 * MINUTE
 const DAY = 24 * HOUR
 
 const styles = {
-  root: { display: 'flex', flexDirection: 'column', gap: 14, padding: 12, height: '100%', overflowY: 'auto', boxSizing: 'border-box' },
+  // D79: explicit `bg-base` ground (matches DSH dockkit right sidebar in light & dark themes); local small cards sit above it.
+  root: { display: 'flex', flexDirection: 'column', gap: 14, padding: 12, height: '100%', overflowY: 'auto', boxSizing: 'border-box', background: 'var(--dsw-alias-bg-base)' },
   headerWrap: { display: 'flex', flexDirection: 'column', gap: 4 },
   header: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
-  heading: { margin: 0, fontSize: 14, fontWeight: 600, color: 'var(--dsw-alias-label-primary)' },
-  notice: { margin: 0, fontSize: 12, color: 'var(--dsw-alias-label-secondary)' },
-  error: { margin: 0, fontSize: 12, color: 'var(--dsw-alias-state-error-primary)' },
+  heading: { margin: 0, fontSize: FONT_SIZE_BODY, fontWeight: 600, color: 'var(--dsw-alias-label-primary)' },
+  notice: { margin: 0, fontSize: FONT_SIZE_SMALL, color: 'var(--dsw-alias-label-secondary)' },
+  error: { margin: 0, fontSize: FONT_SIZE_SMALL, color: 'var(--dsw-alias-state-error-primary)' },
   empty: { display: 'flex', flexDirection: 'column', gap: 4, padding: '24px 4px', textAlign: 'center' },
   section: { display: 'flex', flexDirection: 'column', gap: 8 },
   cardItem: { listStyle: 'none' },
   card: { cursor: 'pointer', display: 'flex', flexDirection: 'column', gap: 4, padding: '8px 10px' },
   nameButton: { flex: 1, minWidth: 0, padding: 0, border: 0, background: 'transparent', textAlign: 'left', font: 'inherit', cursor: 'pointer' },
   cardHead: { display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 },
-  cardMeta: { display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '2px 8px', fontSize: 11, color: 'var(--dsw-alias-label-tertiary)' },
-  cardPreview: { fontSize: 12, lineHeight: 1.4, color: 'var(--dsw-alias-label-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+  cardMeta: { display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '2px 8px', fontSize: FONT_SIZE_MICRO, color: 'var(--dsw-alias-label-tertiary)' },
+  cardPreview: { fontSize: FONT_SIZE_SMALL, lineHeight: 1.4, color: 'var(--dsw-alias-label-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
   menuWrap: { flex: 'none', display: 'inline-flex', alignItems: 'center' },
-  name: { flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 13, fontWeight: 600, color: 'var(--dsw-alias-label-primary)' },
-  id: { fontSize: 12, fontWeight: 400, color: 'var(--dsw-alias-label-tertiary)' },
+  name: { flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: FONT_SIZE_SECONDARY, fontWeight: 600, color: 'var(--dsw-alias-label-primary)' },
+  wfNameRow: { flex: 1, minWidth: 0, display: 'inline-flex', alignItems: 'center', overflow: 'hidden', fontSize: FONT_SIZE_SECONDARY, fontWeight: 600, color: 'var(--dsw-alias-label-primary)' },
+  wfNamePart: { flex: '0 1 auto', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+  wfStepPart: { flex: '0 1 auto', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontWeight: 400, color: 'var(--dsw-alias-label-secondary)' },
+  id: { fontSize: FONT_SIZE_SMALL, fontWeight: 400, color: 'var(--dsw-alias-label-tertiary)' },
   dot: { display: 'inline-flex', alignItems: 'center', justifyContent: 'center', width: 14, flex: 'none' },
   list: { display: 'flex', flexDirection: 'column', gap: 8, margin: 0, padding: 0, listStyle: 'none' },
   groupToggle: { alignSelf: 'flex-start' },
   controls: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' },
-  countNote: { margin: 0, fontSize: 12, color: 'var(--dsw-alias-label-tertiary)' },
+  // D76 / D86 / D88: secondary tier header stats separated by 2x2 circular dots.
+  countNote: {
+    margin: 0,
+    display: 'flex',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    ...SECONDARY_INLINE_TEXT_STYLE,
+    color: 'var(--dsw-alias-label-tertiary)',
+  },
   backendSection: { flexShrink: 0, overflow: 'hidden' },
   backendHeaderWrap: { padding: '4px 8px' },
-  backendSummary: { flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 12 },
+  backendSummary: {
+    flex: '0 1 auto',
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    ...SECONDARY_ROW_TEXT_STYLE,
+    color: 'var(--dsw-alias-label-tertiary)',
+  },
+  backendCheckBtn: {
+    flex: 'none',
+    whiteSpace: 'nowrap',
+  },
+  backendCheckBtnBusy: {
+    flex: 'none',
+    whiteSpace: 'nowrap',
+    opacity: 0.6,
+  },
+  releasedHint: {
+    flex: 'none',
+    ...SECONDARY_ROW_TEXT_STYLE,
+    color: 'var(--dsw-alias-label-tertiary)',
+  },
   visuallyHidden: { position: 'absolute', width: 1, height: 1, padding: 0, overflow: 'hidden', clipPath: 'inset(50%)', whiteSpace: 'nowrap' },
   backendContent: { display: 'flex', flexDirection: 'column', gap: 8, padding: '8px 10px 10px', borderTop: '1px solid var(--dsw-alias-border-l2)' },
   backendCard: { display: 'flex', flexDirection: 'column', gap: 5, padding: '8px 10px', overflowWrap: 'anywhere' },
   backendCardHead: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, minWidth: 0 },
   backendCardIdentity: { display: 'flex', alignItems: 'center', gap: 6, flex: 1, minWidth: 0, flexWrap: 'wrap' },
-  backendName: { fontSize: 13, fontWeight: 600, color: 'var(--dsw-alias-label-primary)' },
-  backendMeta: { display: 'flex', flexWrap: 'wrap', gap: '2px 10px', fontSize: 12, color: 'var(--dsw-alias-label-secondary)' },
-  backendDetail: { display: 'flex', flexWrap: 'wrap', gap: '2px 10px', fontSize: 11, color: 'var(--dsw-alias-label-tertiary)' },
+  backendName: { fontSize: FONT_SIZE_SECONDARY, fontWeight: 600, color: 'var(--dsw-alias-label-primary)' },
+  backendMeta: { display: 'flex', flexWrap: 'wrap', gap: '2px 10px', fontSize: FONT_SIZE_SMALL, color: 'var(--dsw-alias-label-secondary)' },
+  backendDetail: { display: 'flex', flexWrap: 'wrap', gap: '2px 10px', fontSize: FONT_SIZE_MICRO, color: 'var(--dsw-alias-label-tertiary)' },
   backendUsageBar: { padding: '6px 10px', borderTop: '1px solid var(--dsw-alias-border-l2)' },
   backendAlertWarn: {
     display: 'flex', alignItems: 'center', gap: 6, width: '100%', padding: '6px 10px', borderRadius: 8,
     border: '1px solid var(--dsw-alias-state-warn-primary)', borderLeft: '3px solid var(--dsw-alias-state-warn-primary)',
     background: 'var(--dsw-alias-card-fill)', color: 'var(--dsw-alias-label-primary)',
-    textAlign: 'left', font: 'inherit', fontSize: 12, cursor: 'pointer', boxSizing: 'border-box',
+    textAlign: 'left', font: 'inherit', fontSize: FONT_SIZE_SMALL, cursor: 'pointer', boxSizing: 'border-box',
   },
   backendAlertError: {
     display: 'flex', alignItems: 'center', gap: 6, width: '100%', padding: '6px 10px', borderRadius: 8,
     border: '1px solid var(--dsw-alias-state-error-primary)', borderLeft: '3px solid var(--dsw-alias-state-error-primary)',
     background: 'var(--dsw-alias-card-fill)', color: 'var(--dsw-alias-state-error-primary)',
-    textAlign: 'left', font: 'inherit', fontSize: 12, cursor: 'pointer', boxSizing: 'border-box',
+    textAlign: 'left', font: 'inherit', fontSize: FONT_SIZE_SMALL, cursor: 'pointer', boxSizing: 'border-box',
   },
   backendAlertText: { flex: 1, minWidth: 0, overflowWrap: 'anywhere' },
+  backendSettingsFooter: { display: 'flex', justifyContent: 'flex-start', padding: '4px 10px 6px', borderTop: '1px solid var(--dsw-alias-border-l2)' },
+  backendSettingsLink: { ...GHOST_LINK_STYLE, padding: '0 4px' },
   presetFallbackCard: { display: 'flex', flexDirection: 'column', gap: 6, padding: '8px 10px' },
   presetFallbackHead: { display: 'flex', alignItems: 'center', gap: 6, color: 'var(--dsw-alias-state-warn-primary)' },
-  presetFallbackBody: { margin: 0, fontSize: 12, lineHeight: 1.45, color: 'var(--dsw-alias-label-secondary)' },
+  presetFallbackBody: { margin: 0, fontSize: FONT_SIZE_SMALL, lineHeight: 1.45, color: 'var(--dsw-alias-label-secondary)' },
   presetFallbackActions: { display: 'flex', alignItems: 'center', gap: 6 },
   usage: { display: 'flex', flexDirection: 'column', gap: 2 },
   wfSection: { display: 'flex', flexDirection: 'column', gap: 8 },
@@ -157,13 +200,13 @@ const styles = {
   wfHead: { display: 'flex', alignItems: 'center', gap: 6, width: '100%', padding: 0, border: 0, background: 'transparent', textAlign: 'left', font: 'inherit', cursor: 'pointer', minWidth: 0 },
   wfChevron: { flex: 'none', display: 'inline-flex', alignItems: 'center', color: 'var(--dsw-alias-label-tertiary)' },
   wfSteps: { display: 'flex', flexDirection: 'column', gap: 4, margin: 0, paddingLeft: 20, listStyle: 'none' },
-  wfStep: { display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 6, fontSize: 12, color: 'var(--dsw-alias-label-secondary)' },
+  wfStep: { display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 6, fontSize: FONT_SIZE_SMALL, color: 'var(--dsw-alias-label-secondary)' },
   wfStepId: { fontWeight: 600 },
   wfMeta: { color: 'var(--dsw-alias-label-tertiary)' },
   wfMember: { display: 'inline-flex', alignItems: 'center', gap: 4 },
-  wfMemberButton: { display: 'inline-flex', alignItems: 'center', gap: 4, padding: 0, border: 0, background: 'transparent', font: 'inherit', fontSize: 12, color: 'var(--dsw-alias-label-secondary)', cursor: 'pointer', textDecoration: 'underline' },
-  usageError: { margin: 0, fontSize: 12, color: 'var(--dsw-alias-state-error-primary)' },
-  elapsed: { flex: 'none', fontSize: 12, color: 'var(--dsw-alias-label-tertiary)', fontVariantNumeric: 'tabular-nums' },
+  wfMemberButton: { display: 'inline-flex', alignItems: 'center', gap: 4, padding: 0, border: 0, background: 'transparent', font: 'inherit', fontSize: FONT_SIZE_SMALL, color: 'var(--dsw-alias-label-secondary)', cursor: 'pointer', textDecoration: 'underline' },
+  usageError: { margin: 0, display: 'flex', alignItems: 'center', flexWrap: 'wrap', ...SECONDARY_INLINE_TEXT_STYLE, color: 'var(--dsw-alias-state-error-primary)' },
+  elapsed: { flex: 'none', fontSize: FONT_SIZE_SMALL, color: 'var(--dsw-alias-label-tertiary)', fontVariantNumeric: 'tabular-nums' },
 } satisfies Record<string, CSSProperties>
 
 /**
@@ -271,10 +314,11 @@ function messageExcerpt(message: string): string {
 }
 
 interface ChatCardProps {
-  readonly settings?: ChatsPanelInjected['settings']
   readonly chat: PanelChat
   readonly now: number
   readonly pending: boolean
+  /** Show the role name badge on released team chats grouped into bottom "Released" (1.3.0). */
+  readonly showRoleBadge?: boolean
   readonly onRelease: (chat: PanelChat) => void
   readonly onDelete: (chat: PanelChat) => void
   /** Delete the local record together with the remote session (D54); offered only when the backend declared `session/delete`. */
@@ -302,16 +346,25 @@ function UsageLines({ usage, now, t }: { readonly usage: readonly PanelUsage[] |
   return (
     <div style={styles.usage} data-usage>
       {shown.map((u) => {
-        const text = u.status === 'error'
-          ? [u.backend, t('usageFailed')].join(' · ')
-          : [u.backend, ...(u.plan === undefined ? [] : [u.plan]), ...(u.usedPercent === undefined ? [] : [t('usageRemaining', { percent: u.remainingPercent ?? Math.max(0, Math.round(100 - u.usedPercent)) })])].join(' · ')
+        const parts = u.status === 'error'
+          ? [u.backend, t('usageFailed')]
+          : [u.backend, ...(u.plan === undefined ? [] : [u.plan]), ...(u.usedPercent === undefined ? [] : [t('usageRemaining', { percent: u.remainingPercent ?? Math.max(0, Math.round(100 - u.usedPercent)) })])]
         const hint = u.status === 'error'
           ? u.error ?? ''
           : [
               ...(u.usedPercent === undefined || u.windowMins === undefined ? [] : [t('usageWindow', { window: windowLabel(t, u.windowMins), percent: Math.round(u.usedPercent) })]),
               ...(u.resetsAt === undefined ? [] : [t('usageResets', { time: formatHybridTime(t, u.resetsAt * 1000, now) })]),
-            ].join(' · ')
-        return <p key={u.backend} style={u.status === 'error' ? styles.usageError : styles.countNote} data-usage-backend={u.backend} title={hint}>{text}</p>
+            ].join(' · ') // lint-allow: plain-text-dot (native HTML title tooltip)
+        return (
+          <p key={u.backend} style={u.status === 'error' ? styles.usageError : styles.countNote} data-usage-backend={u.backend} title={hint}>
+            {parts.map((part, idx) => (
+              <Fragment key={idx}>
+                {idx > 0 && <MetaDot data-usage-sep="" />}
+                <span data-usage-part="">{part}</span>
+              </Fragment>
+            ))}
+          </p>
+        )
       })}
     </div>
   )
@@ -336,11 +389,6 @@ const READINESS_DOT = {
   ready: 'done', 'needs-configuration': 'warning', 'needs-login': 'warning',
   unverified: 'warning', unavailable: 'error',
 } satisfies Record<BackendStatus['readiness'], StateDotState>
-
-const READINESS_RAIL = {
-  ready: 'none', 'needs-configuration': 'warn', 'needs-login': 'warn',
-  unverified: 'warn', unavailable: 'error',
-} satisfies Record<BackendStatus['readiness'], RailState>
 
 const REMEDIATION_COPY = {
   'missing-executable': 'backendFixMissing', 'version-unreadable': 'backendFixVersionUnreadable',
@@ -383,11 +431,10 @@ function BackendStatusRow({ backend, visibleChats, now, t }: {
   const session = backend.report?.source === 'session' ? backend.report : undefined
   const readinessCopy = copyFor(READINESS_COPY, backend.readiness) ?? 'backendUnverified'
   const dot = READINESS_DOT[backend.readiness] ?? 'warning'
-  const rail = READINESS_RAIL[backend.readiness] ?? 'warn'
   const tone = READINESS_TONE[backend.readiness] ?? 'neutral'
   return (
     <li>
-      <PanelCard rail={rail} style={styles.backendCard} data-backend-id={backend.id}>
+      <PanelCard style={styles.backendCard} data-backend-id={backend.id}>
         <div style={styles.backendCardHead}>
           <div style={styles.backendCardIdentity}>
             <span data-dot={dot} style={styles.dot}><StateDot state={dot} /></span>
@@ -426,8 +473,8 @@ function BackendStatusRow({ backend, visibleChats, now, t }: {
   )
 }
 
-/** Keep one status line visible via DisclosureRow; mount diagnostics only when expanded, with usage in the footer. */
-function BackendStatusSection({ source, view, visibleChats, usage, now, expanded, onToggle, t }: {
+/** Keep one status line visible via DisclosureRow; mount diagnostics only when expanded, with usage and an outbound settings link in the footer. */
+function BackendStatusSection({ source, view, visibleChats, usage, now, expanded, onToggle, openSettingsLink, animationsOn, t }: {
   readonly visibleChats: readonly PanelChat[]
   readonly source: BackendStatusSourceFace
   readonly view: BackendStatusView
@@ -435,6 +482,9 @@ function BackendStatusSection({ source, view, visibleChats, usage, now, expanded
   readonly now: number
   readonly expanded: boolean
   readonly onToggle: () => void
+  readonly openSettingsLink?: () => void
+  /** The panel tab is visible (D55/D77); false stills the header dot and turns off header shimmer. */
+  readonly animationsOn: boolean
   readonly t: PanelTranslate
 }): ReactNode {
   const { data, status } = view
@@ -474,7 +524,7 @@ function BackendStatusSection({ source, view, visibleChats, usage, now, expanded
     <Button
       size="sm"
       variant="outline"
-      style={checking ? { opacity: 0.6 } : undefined}
+      style={checking ? styles.backendCheckBtnBusy : styles.backendCheckBtn}
       aria-describedby={expanded ? helpId : undefined}
       aria-disabled={checking}
       onClick={() => { if (!checking) void source.check() }}
@@ -482,20 +532,26 @@ function BackendStatusSection({ source, view, visibleChats, usage, now, expanded
       {t(checking ? 'backendChecking' : 'backendCheck')}
     </Button>
   )
+  const headerIcon = useMemo(() => (
+    <span data-dot={headerDot} {...(!animationsOn ? { 'data-dot-still': '' } : {})} style={styles.dot}>
+      <StateDot state={headerDot} />
+    </span>
+  ), [headerDot, animationsOn])
   return (
     <section aria-label={t('backendStatusHeading')} data-section="backend">
       <PanelCard style={styles.backendSection}>
         <div style={styles.backendHeaderWrap}>
           <DisclosureRow
-            icon={<StateDot state={headerDot} />}
+            icon={headerIcon}
             title={t('backendStatusHeading')}
+            titleClassName={DISCLOSURE_TITLE_CLASS}
             open={expanded}
             expandable
             expandOnRowClick
             keepContentWhenOpen
-            running={startup || checking}
+            running={animationsOn && (startup || checking)}
             onToggle={onToggle}
-            collapsedContent={<>{' '}<span style={{ ...styles.notice, ...styles.backendSummary }} title={summary}>{summary}</span></>}
+            collapsedContent={summary === '' ? undefined : <>{' '}<MetaDot data-backend-sep="" /><span style={styles.backendSummary} title={summary}>{summary}</span></>}
             headerAccessory={recheckAccessory}
           >
             <div style={styles.backendContent}>
@@ -527,6 +583,19 @@ function BackendStatusSection({ source, view, visibleChats, usage, now, expanded
             <UsageLines usage={usage} now={now} t={t} />
           </div>
         ) : null}
+        {openSettingsLink === undefined ? null : (
+          <div style={styles.backendSettingsFooter}>
+            <Button
+              size="sm"
+              variant="ghost"
+              style={styles.backendSettingsLink}
+              data-backend-settings-link=""
+              onClick={() => { openSettingsLink() }}
+            >
+              {t('openPluginSettingsLink')}
+            </Button>
+          </div>
+        )}
       </PanelCard>
     </section>
   )
@@ -551,7 +620,7 @@ function WorkflowSteps({ steps, running, onOpenChat, t }: { readonly steps: read
       {steps.map(step => (
         <li key={step.id} style={styles.wfStep}>
           <span style={styles.wfStepId}>{step.id}</span>
-          {step.members.length === 0 ? <span style={styles.wfMeta}> · {t('workflowNoMembers')}</span> : null}
+          {step.members.length === 0 ? <><MetaDot data-wf-sep="" /><span style={styles.wfMeta}>{t('workflowNoMembers')}</span></> : null}
           {step.members.map((member, index) => {
             const dot: ChatDotState = member.outcome === undefined ? (running ? 'ongoing' : 'idle') : MEMBER_DOT[member.outcome]
             const label = member.chatId === undefined ? member.role : `${member.role} ${shortChatId(member.chatId)}`
@@ -570,72 +639,168 @@ function WorkflowSteps({ steps, running, onOpenChat, t }: { readonly steps: read
   )
 }
 
-/** Left 3px rail for a settled workflow run (D29 / D47). */
-const RUN_RAIL: Readonly<Record<'completed' | 'failed' | 'aborted' | 'suspended' | 'interrupted', RailState>> = {
-  completed: 'none', failed: 'error', aborted: 'warn', suspended: 'warn', interrupted: 'warn',
+/** One expandable workflow row (running or finished), shared by the pinned running zone and collapsed recent workflows group (1.3.0). */
+function WorkflowRunRow({
+  runId,
+  template,
+  dot,
+  body,
+  title,
+  steps,
+  running,
+  expanded,
+  onToggle,
+  onOpenChat,
+  t,
+}: {
+  readonly runId: string
+  readonly template: string
+  readonly dot: ChatDotState
+  readonly body: ReactNode
+  readonly title: string | undefined
+  readonly steps: readonly PanelWorkflowStep[]
+  readonly running: boolean
+  readonly expanded: boolean
+  readonly onToggle: (runId: string) => void
+  readonly onOpenChat: (chatId: string) => void
+  readonly t: PanelTranslate
+}): ReactNode {
+  return (
+    <li style={styles.cardItem} data-workflow={runId}>
+      <PanelCard style={styles.wfRow}>
+        <button type="button" style={styles.wfHead} aria-expanded={expanded} title={title}
+          aria-label={t(expanded ? 'workflowCollapse' : 'workflowExpand', { template })} onClick={() => { onToggle(runId) }}>
+          <ChatStateDot state={dot} still />
+          {body}
+          <span style={styles.wfChevron} aria-hidden="true">
+            {expanded ? <IconChevronUpOutlineRegular size={12} /> : <IconChevronDownOutlineRegular size={12} />}
+          </span>
+        </button>
+        {expanded ? <WorkflowSteps steps={steps} running={running} onOpenChat={onOpenChat} t={t} /> : null}
+      </PanelCard>
+    </li>
+  )
+}
+
+/** Running workflow rows rendered inside the top priority zone (1.3.0), with D55 offscreen animation pause. */
+function RunningWorkflowsList({
+  runs,
+  now,
+  open,
+  onToggle,
+  onOpenChat,
+  animationsOn,
+  t,
+}: {
+  readonly runs: WorkflowsSnapshot['running']
+  readonly now: number
+  readonly open: ReadonlySet<string>
+  readonly onToggle: (runId: string) => void
+  readonly onOpenChat: (chatId: string) => void
+  readonly animationsOn: boolean
+  readonly t: PanelTranslate
+}): ReactNode {
+  const [listRef, inView] = useInView<HTMLUListElement>()
+  if (runs.length === 0) return null
+  return (
+    <ul ref={listRef} style={styles.list} data-workflows="" data-workflows-running="" data-detail-offscreen={animationsOn && inView ? undefined : ''}>
+      {runs.map(run => (
+        <WorkflowRunRow
+          key={run.runId}
+          runId={run.runId}
+          template={run.template}
+          dot="ongoing"
+          body={(
+            <>
+              <span style={styles.wfNameRow} data-workflow-name="">
+                <span style={styles.wfNamePart}>{run.template}</span>
+                {run.currentStep !== undefined ? <><MetaDot data-wf-sep="" /><span style={styles.wfStepPart}>{run.currentStep}</span></> : null}
+              </span>
+              <LiveElapsed startedAt={run.startedAt} now={now} t={t} />
+            </>
+          )}
+          title={undefined}
+          steps={run.steps}
+          running={true}
+          expanded={open.has(run.runId)}
+          onToggle={onToggle}
+          onOpenChat={onOpenChat}
+          t={t}
+        />
+      ))}
+    </ul>
+  )
+
 }
 
 /**
- * The panel's workflow block (D29 / D47): heading with the running count,
- * running rows first (blue rail, spinner, `template · step`, live time), then
- * up to five finished rows (outcome rail & dot, template, hybrid time +
- * settled duration, expand chevron). Nothing renders when the session has no
- * workflow.
+ * Finished workflow runs folded into one DisclosureRow by default (`近期工作流 (N)`, 1.3.0)
+ * so days-old runs never push running or active chats out of view.
  */
-function WorkflowsSection({ source, onOpenChat, animationsOn, t }: { readonly source: Observable<WorkflowsSnapshot>; readonly onOpenChat: (chatId: string) => void; readonly animationsOn: boolean; readonly t: PanelTranslate }): ReactNode {
-  const snapshot = useSyncExternalStore(source.subscribe, source.getSnapshot)
-  const [open, setOpen] = useState<ReadonlySet<string>>(() => new Set())
-  // One observer for the block: its run spinners and member dots pause together (D55).
+function RecentWorkflowsSection({
+  runs,
+  now,
+  open,
+  onToggleRun,
+  onOpenChat,
+  animationsOn,
+  t,
+}: {
+  readonly runs: WorkflowsSnapshot['recent']
+  readonly now: number
+  readonly open: ReadonlySet<string>
+  readonly onToggleRun: (runId: string) => void
+  readonly onOpenChat: (chatId: string) => void
+  readonly animationsOn: boolean
+  readonly t: PanelTranslate
+}): ReactNode {
+  const [groupOpen, setGroupOpen] = useState(false)
+  const toggleGroup = useCallback(() => { setGroupOpen(v => !v) }, [])
   const [sectionRef, inView] = useInView<HTMLElement>()
-  if (snapshot.running.length === 0 && snapshot.recent.length === 0) return null
-  const now = snapshot.fetchedAt ?? 0
-  const toggle = (runId: string): void => {
-    setOpen((current) => {
-      const next = new Set(current)
-      if (next.has(runId)) next.delete(runId)
-      else next.add(runId)
-      return next
-    })
-  }
-  const row = (runId: string, template: string, dot: ChatDotState, rail: RailState, body: ReactNode, title: string | undefined, steps: readonly PanelWorkflowStep[], running: boolean): ReactNode => {
-    const expanded = open.has(runId)
-    return (
-      <li key={runId} style={styles.cardItem} data-workflow={runId}>
-        <PanelCard rail={rail} style={styles.wfRow}>
-          <button type="button" style={styles.wfHead} aria-expanded={expanded} title={title}
-            aria-label={t(expanded ? 'workflowCollapse' : 'workflowExpand', { template })} onClick={() => { toggle(runId) }}>
-            <ChatStateDot state={dot} still />
-            {body}
-            <span style={styles.wfChevron} aria-hidden="true">
-              {expanded ? <IconChevronUpOutlineRegular size={12} /> : <IconChevronDownOutlineRegular size={12} />}
-            </span>
-          </button>
-          {expanded ? <WorkflowSteps steps={steps} running={running} onOpenChat={onOpenChat} t={t} /> : null}
-        </PanelCard>
-      </li>
-    )
-  }
+  if (runs.length === 0) return null
   return (
-    <section ref={sectionRef} style={styles.wfSection} data-workflows data-section="workflows" data-detail-offscreen={animationsOn && inView ? undefined : ''}>
-      <SectionHeading title={snapshot.running.length === 0 ? t('workflowsHeading') : t('workflowsRunning', { count: snapshot.running.length })} />
-      <ul style={styles.list}>
-        {snapshot.running.map(run => row(run.runId, run.template, 'ongoing', 'running', (
-          <>
-            <span style={styles.name}>{run.currentStep === undefined ? run.template : `${run.template} · ${run.currentStep}`}</span>
-            <LiveElapsed startedAt={run.startedAt} now={now} t={t} />
-          </>
-        ), undefined, run.steps, true))}
-        {snapshot.recent.map(run => row(run.runId, run.template, RUN_DOT[run.status], RUN_RAIL[run.status], (
-          <>
-            <span style={styles.name}>{run.template}</span>
-            <span style={styles.elapsed} data-workflow-time="" title={formatTurnTimeTitle(t, { startedAt: run.startedAt, endedAt: run.endedAt }, now)}>
-              {formatTurnTime(t, { startedAt: run.startedAt, endedAt: run.endedAt }, now)}
-            </span>
-          </>
-        ), run.error === undefined
-          ? (run.status === 'suspended' && run.pendingAsk !== undefined ? run.pendingAsk.title : t(RUN_STATUS_COPY[run.status]))
-          : `${t(RUN_STATUS_COPY[run.status])}: ${run.error}`, run.steps, false))}
-      </ul>
+    <section ref={sectionRef} style={styles.wfSection} data-workflows="" data-section="workflows" data-detail-offscreen={animationsOn && inView ? undefined : ''}>
+      <DisclosureRow
+        icon={<IconChevronDownOutlineRegular size={12} />}
+        title={t('recentWorkflowsGroup', { count: runs.length })}
+        titleClassName={DISCLOSURE_TITLE_CLASS}
+        open={groupOpen}
+        expandable
+        expandOnRowClick
+        keepContentWhenOpen
+        onToggle={toggleGroup}
+      >
+        {groupOpen ? (
+          <ul style={styles.list}>
+            {runs.map(run => (
+              <WorkflowRunRow
+                key={run.runId}
+                runId={run.runId}
+                template={run.template}
+                dot={RUN_DOT[run.status]}
+                body={(
+                  <>
+                    <span style={styles.name}>{run.template}</span>
+                    <span style={styles.elapsed} data-workflow-time="" title={formatTurnTimeTitle(t, { startedAt: run.startedAt, endedAt: run.endedAt }, now)}>
+                      {formatTurnTime(t, { startedAt: run.startedAt, endedAt: run.endedAt }, now)}
+                    </span>
+                  </>
+                )}
+                title={run.error === undefined
+                  ? (run.status === 'suspended' && run.pendingAsk !== undefined ? run.pendingAsk.title : t(RUN_STATUS_COPY[run.status]))
+                  : `${t(RUN_STATUS_COPY[run.status])}: ${run.error}`}
+                steps={run.steps}
+                running={false}
+                expanded={open.has(run.runId)}
+                onToggle={onToggleRun}
+                onOpenChat={onOpenChat}
+                t={t}
+              />
+            ))}
+          </ul>
+        ) : null}
+      </DisclosureRow>
+
     </section>
   )
 }
@@ -651,7 +816,7 @@ function rowHint(t: PanelTranslate, chat: PanelChat, now: number): string {
   const summary = chat.inFlight !== undefined
     ? t('currentMessage', { message: messageExcerpt(chat.inFlight.message) })
     : chat.title === undefined ? undefined : t('chatTitle', { title: chat.title })
-  const status = [chat.active ? t('active') : t('released'), t('turns', { count: turns }), relativeTime(t, chat.lastActive, now)].join(' · ')
+  const status = [chat.active ? t('active') : t('released'), t('turns', { count: turns }), relativeTime(t, chat.lastActive, now)].join(' · ') // lint-allow: plain-text-dot (native HTML title tooltip)
   const owner = shortOwner(chat.ownerSessionId)
   return [
     ...(summary === undefined ? [] : [summary]),
@@ -660,34 +825,27 @@ function rowHint(t: PanelTranslate, chat: PanelChat, now: number): string {
   ].join('\n')
 }
 
-/** Left 3px rail for a chat card (D30 / D47). */
-function chatRail(chat: Pick<PanelChat, 'inFlight' | 'attention'>): RailState {
-  if (chat.inFlight !== undefined) return 'running'
-  if (chat.attention === 'error') return 'error'
-  if (chat.attention === 'warning') return 'warn'
-  return 'none'
-}
-
 /**
- * One chat card (D47 three-layer layout): PanelCard with optional left status
- * rail, main row (state dot, full-width name, multi-backend tag, live or hybrid
- * time, `⋯` Menu for release/delete), compact secondary row (model/effort +
- * cleaned preview), and optional collapsible ChatSettings.
+ * Slim 2-line chat card (1.3.0): line 1 = static state dot, name, optional role
+ * badge (for released team roles in the bottom Released group), multi-backend
+ * tag, live elapsed or hybrid time, `⋯` menu; line 2 = single-line preview.
+ * Per-chat settings live in ChatDetail rather than on every list card.
  */
-function ChatCard({ chat, settings, now, pending, onRelease, onDelete, onDeleteRemote, onOpen, animationsOn, t }: ChatCardProps): ReactNode {
+function ChatCard({ chat, now, pending, showRoleBadge = false, onRelease, onDelete, onDeleteRemote, onOpen, animationsOn, t }: ChatCardProps): ReactNode {
   const [menuOpen, setMenuOpen] = useState(false)
   const [cardRef, inView] = useInView<HTMLLIElement>()
   const short = shortChatId(chat.chatId)
-  const name = chat.label ?? chat.title ?? short
-  const modelText = [chat.currentModel, chat.currentEffort].filter(Boolean).join(' · ')
+  const name = chat.role ?? chat.label ?? chat.title ?? short
   const previewSource = chat.inFlight !== undefined
     ? chat.inFlight.message
-    : chat.label !== undefined && chat.title !== undefined
-      ? chat.title
-      : undefined
+    : chat.latestTurn?.output !== undefined && chat.latestTurn.output !== ''
+      ? chat.latestTurn.output
+      : (chat.label !== undefined || chat.role !== undefined) && chat.title !== undefined
+        ? chat.title
+        : undefined
   const previewText = previewSource === undefined ? '' : cleanPreview(previewSource, { maxLines: 1, maxChars: 120 })
   const menuItems: MenuEntry[] = [
-    { id: 'release', label: t('releaseProcess'), disabled: pending || !chat.active },
+    { id: 'release', label: t(chat.inFlight !== undefined ? 'stopTurn' : 'releaseProcess'), disabled: pending || !chat.active },
     { type: 'separator', id: 'sep' },
     { id: 'delete', label: t('deleteRecord'), disabled: pending, danger: true },
     // Hidden unless the backend can delete its remote session (D54); never a bare "remote only".
@@ -695,7 +853,7 @@ function ChatCard({ chat, settings, now, pending, onRelease, onDelete, onDeleteR
   ]
   return (
     <li ref={cardRef} style={styles.cardItem} data-chat-id={chat.chatId} data-detail-offscreen={animationsOn && inView ? undefined : ''} title={rowHint(t, chat, now)} onClick={() => { onOpen(chat) }}>
-      <PanelCard rail={chatRail(chat)} style={styles.card}>
+      <PanelCard style={styles.card}>
         <div style={styles.cardHead}>
           {/* Still even while visible (D56): six list loaders kept the renderer near one core; the <li>'s offscreen mark (D55) cannot stop a loader that mounts under it. */}
           <ChatStateDot state={chatDotState(chat)} still />
@@ -703,6 +861,20 @@ function ChatCard({ chat, settings, now, pending, onRelease, onDelete, onDeleteR
           <button type="button" style={styles.nameButton} aria-label={t('viewDetail', { chatId: short })}>
             <span style={styles.name} data-name>{name}</span>
           </button>
+          {showRoleBadge && chat.role !== undefined && chat.role !== '' ? (
+            <Tag tone="neutral">
+              <span data-role-badge={chat.role}>
+                {chat.role}
+                {chat.instance !== undefined && chat.instance !== '' ? (
+                  <>
+                    <MetaDot style={META_DOT_COMPACT_STYLE} data-role-instance-sep="" />
+                    <span data-role-instance={chat.instance}>{chat.instance}</span>
+                  </>
+                ) : null}
+              </span>
+            </Tag>
+          ) : null}
+          {chat.direct === true ? <Tag tone="neutral"><span data-direct-badge="" title={t('directChatBadgeTitle')}>{t('directChatBadge')}</span></Tag> : null}
           {(chat.backendCount ?? 1) > 1 && chat.backend !== undefined ? <Tag tone="neutral">{t('backendBadge', { name: chat.backendDisplay ?? chat.backend })}</Tag> : null}
           {chat.inFlight !== undefined
             ? <LiveElapsed startedAt={chat.inFlight.startedAt} now={now} t={t} />
@@ -734,16 +906,29 @@ function ChatCard({ chat, settings, now, pending, onRelease, onDelete, onDeleteR
           </div>
         </div>
         {previewText !== '' ? <div style={styles.cardPreview} data-preview="">{previewText}</div> : null}
-        {modelText !== '' || chat.turnCount !== undefined ? (
-          <div style={styles.cardMeta}>
-            {modelText !== '' ? <span data-model="">{modelText}</span> : null}
-            {chat.turnCount !== undefined ? <span data-turns="">{t('turns', { count: chat.turnCount })}</span> : null}
-          </div>
-        ) : null}
-        {settings && <ChatSettings key={chat.connectionId ?? 'released'} chat={chat} actions={settings} t={t} />}
       </PanelCard>
     </li>
   )
+}
+
+/** Recent unhandled error window (24h): a released chat whose latest turn errored within this window stays pinned at the top (1.3.0). */
+const RECENT_ERROR_MS = DAY
+
+/** Whether a chat belongs in the top priority zone (1.3.0): running now, active with error, or recently errored. */
+function isPinnedChat(chat: PanelChat, now: number): boolean {
+  if (chat.inFlight !== undefined) return true
+  if (chat.active && (chat.attention === 'error' || chat.latestTurn?.stopReason === 'error')) return true
+  if (chat.latestTurn?.stopReason === 'error' && (now === 0 || now - chat.latestTurn.at <= RECENT_ERROR_MS)) return true
+  return false
+}
+
+function comparePinnedChats(a: PanelChat, b: PanelChat): number {
+  const aRunning = a.inFlight !== undefined
+  const bRunning = b.inFlight !== undefined
+  if (aRunning && bRunning) return (b.inFlight?.startedAt ?? 0) - (a.inFlight?.startedAt ?? 0)
+  if (aRunning) return -1
+  if (bRunning) return 1
+  return (b.latestTurn?.at ?? b.lastActive) - (a.latestTurn?.at ?? a.lastActive)
 }
 
 /**
@@ -757,9 +942,8 @@ export function ChatsPanel(props: ChatsPanelProps): ReactNode {
   </PanelFeatureGate>
 }
 
-function ChatsPanelView({ useChats, useTabInfo, currentSessionId, settings, profileForms, features, backendStatus, workflowsFor, config, refresh, close, purge, selectTeam, restoreDispatcher, t }:
+function ChatsPanelView({ useChats, useTabInfo, currentSessionId, openSettingsLink, backendStatus, workflowsFor, config, startChat, refresh, close, purge, selectTeam, restoreDispatcher, t }:
   ChatsPanelProps & { config?: PanelFeatures }): ReactNode {
-  const [showSettings, setShowSettings] = useState(false)
   const [switchingTeam, setSwitchingTeam] = useState(false)
   const [restoringPreset, setRestoringPreset] = useState(false)
   const [backendExpanded, setBackendExpanded] = useState(false)
@@ -767,6 +951,15 @@ function ChatsPanelView({ useChats, useTabInfo, currentSessionId, settings, prof
   const snapshot = useChats(s => s)
   const backendStore = backendStatus ?? NO_BACKEND_STATUS
   const backendView = useSyncExternalStore(backendStore.subscribe, backendStore.getSnapshot)
+  const [openWorkflows, setOpenWorkflows] = useState<ReadonlySet<string>>(() => new Set())
+  const toggleWorkflow = useCallback((runId: string) => {
+    setOpenWorkflows((current) => {
+      const next = new Set(current)
+      if (next.has(runId)) next.delete(runId)
+      else next.add(runId)
+      return next
+    })
+  }, [])
   const { tab } = useTabInfo()
   const tabVisible = tab.visible !== false
   const [pending, setPending] = useState<ReadonlySet<string>>(() => new Set())
@@ -796,12 +989,32 @@ function ChatsPanelView({ useChats, useTabInfo, currentSessionId, settings, prof
   }
 
   const now = snapshot.fetchedAt ?? 0
-  // The session-scoped seat gives the viewer identity. A missing identity has
-  // no discoverable owner set, so it deliberately shows no profile-global rows.
-  // Role-bound chats go exclusively to TeamSection; standalone chats split into
-  // active and released lists so no chatId appears twice (D20 / D47).
-  const { visible, team: teamChats, activeStandalone: activeChats, releasedStandalone: releasedChats } = partitionOwnerChats(snapshot.chats, currentSessionId)
+  // Partition strictly by owner (D20), then prioritize live/error work at the top and unify
+  // all released chats (standalone + released team roles) in the bottom folded group (1.3.0).
+  const { visible, team: teamChats, activeStandalone, releasedStandalone } = partitionOwnerChats(snapshot.chats, currentSessionId)
+  const workflowsStore = (snapshot.status !== 'loading' && visible.length > 0 ? workflowsFor?.(config?.workflowEnabled ?? true) : undefined) ?? NO_WORKFLOWS
+  const workflowsSnapshot = useSyncExternalStore(workflowsStore.subscribe, workflowsStore.getSnapshot)
+  const wfNow = workflowsSnapshot.fetchedAt ?? now
+  const pinnedChats = visible.filter(c => isPinnedChat(c, now)).sort(comparePinnedChats)
+  const pinnedIds = new Set(pinnedChats.map(c => c.chatId))
+  const activeTeamId = snapshot.teamState?.activeTeam
+  const activeTeamChats = teamChats.filter(c => c.active && !pinnedIds.has(c.chatId))
+  const activeChats = activeStandalone.filter(c => !pinnedIds.has(c.chatId))
+  const releasedTeamChats = teamChats.filter(c => !c.active && !pinnedIds.has(c.chatId))
+  // D90 rule 3: any bound instance (pinned, active, or released) suppresses the unprovisioned idle card for that role.
+  const pinnedRoles = new Set(
+    [...pinnedChats, ...releasedTeamChats]
+      .filter(c => snapshot.teamState === undefined || (c.team ?? 'default') === activeTeamId)
+      .map(c => c.role?.trim())
+      .filter((r): r is string => r !== undefined && r !== ''),
+  )
+  const releasedChats = [...releasedStandalone, ...releasedTeamChats].sort((a, b) => b.lastActive - a.lastActive)
+  const runningWorkflows = workflowsSnapshot.running
+  const recentWorkflows = workflowsSnapshot.recent
+  const hasPinned = runningWorkflows.length > 0 || pinnedChats.length > 0
+
   const openChat = (target: PanelChat): void => { tab.actions.openResource(chatAddress(target.chatId)) }
+  const openChatById = (chatId: string): void => { tab.actions.openResource(chatAddress(chatId)) }
   const releaseChat = (target: PanelChat): void => {
     // Releasing cancels an in-flight turn: ask first. An idle chat releases at once.
     if (target.inFlight === undefined) run(target.chatId, close)
@@ -809,17 +1022,23 @@ function ChatsPanelView({ useChats, useTabInfo, currentSessionId, settings, prof
   }
   const deleteChat = (target: PanelChat): void => { setConfirming({ chat: target, kind: 'delete' }) }
   const deleteChatRemote = (target: PanelChat): void => { setConfirming({ chat: target, kind: 'delete-remote' }) }
-  const cards = (chats: readonly PanelChat[]): ReactNode => (
+  const cards = (chats: readonly PanelChat[], showRoleBadge = false): ReactNode => (
     <ul style={styles.list}>
       {chats.map(chat => (
-        <ChatCard key={chat.chatId} settings={settings} chat={chat} now={now} pending={pending.has(chat.chatId)} animationsOn={tabVisible} t={t}
+        <ChatCard key={chat.chatId} chat={chat} now={now} pending={pending.has(chat.chatId)} showRoleBadge={showRoleBadge} animationsOn={tabVisible} t={t}
           onOpen={openChat} onRelease={releaseChat} onDelete={deleteChat} onDeleteRemote={deleteChatRemote} />
       ))}
     </ul>
   )
   const runningCount = visible.filter(c => c.inFlight !== undefined).length
   const liveCount = visible.filter(c => c.active).length
+  const idleCount = liveCount - runningCount
   const releasedCount = visible.length - liveCount
+  const statParts = [
+    ...(runningCount > 0 ? [t('statRunning', { count: runningCount })] : []),
+    ...(idleCount > 0 ? [t('statIdle', { count: idleCount })] : []),
+    ...(releasedCount > 0 ? [t('statReleased', { count: releasedCount })] : []),
+  ]
   const foldable = activeChats.length > ACTIVE_FOLD_ABOVE
   const shownActive = activeOpen || !foldable ? activeChats : activeChats.slice(0, ACTIVE_FOLD_SHOWN)
   const confirmingShort = confirming === undefined ? '' : shortChatId(confirming.chat.chatId)
@@ -854,31 +1073,91 @@ function ChatsPanelView({ useChats, useTabInfo, currentSessionId, settings, prof
   }, [restoreDispatcher, restoringPreset, t])
 
   const presetFallback = snapshot.presetFallback?.fallenBack === true ? snapshot.presetFallback : undefined
+  const teams = snapshot.teamState?.teams
+  const resolveTeamName = (teamId: string | undefined): string => {
+    const id = teamId ?? 'default'
+    const matched = teams?.find(opt => opt.id === id)
+    if (matched?.label !== undefined && matched.label !== '') return matched.label
+    return id === 'default' ? t('teamDefaultName') : id
+  }
 
   const rolesEnabled = config?.rolesEnabled !== false && currentSessionId !== undefined
+  const unprovisionedRoles = useMemo(
+    () => unprovisionedRolesOf(snapshot, currentSessionId, rolesEnabled),
+    [snapshot, currentSessionId, rolesEnabled],
+  )
+  const handleDirectOpened = useCallback((chatId: string) => {
+    setActionError(undefined)
+    tab.actions.openResource(chatAddress(chatId))
+  }, [tab.actions])
+  const handleDirectError = useCallback((message: string) => {
+    setActionError(message)
+  }, [])
   const teamSection = (
     <TeamSection
-      chats={teamChats}
+      chats={activeTeamChats}
       definedRoles={snapshot.teamRoles}
       teamState={snapshot.teamState}
       switchingTeam={switchingTeam}
       onSelectTeam={handleSelectTeam}
       rolesEnabled={rolesEnabled}
-      settings={settings}
+      pinnedRoles={pinnedRoles}
+      hasAnyTeamChats={teamChats.length > 0}
+      collapseUnprovisioned={hasPinned}
       now={now}
       pending={pending}
       onOpen={openChat}
       onRelease={releaseChat}
       onDelete={deleteChat}
       onDeleteRemote={deleteChatRemote}
-      standaloneChats={[...activeChats, ...releasedChats]}
+      standaloneChats={[...activeStandalone, ...releasedStandalone]}
       animationsOn={tabVisible}
       t={t}
     />
   )
+  const pinnedSection = !hasPinned ? null : (
+    <section style={styles.section} data-section="running-pinned">
+      <SectionHeading title={t('pinnedRunningHeading')} aside={t('chatCountShort', { count: runningWorkflows.length + pinnedChats.length })} />
+      <RunningWorkflowsList runs={runningWorkflows} now={wfNow} open={openWorkflows} onToggle={toggleWorkflow} onOpenChat={openChatById} animationsOn={tabVisible} t={t} />
+      {pinnedChats.length > 0 ? (
+        <ul style={styles.list}>
+          {pinnedChats.map(chat => (
+            chat.role !== undefined && chat.role !== '' ? (
+              <TeamRoleCard
+                key={chat.chatId}
+                chat={chat}
+                teamName={resolveTeamName(chat.team)}
+                now={now}
+                pending={pending.has(chat.chatId)}
+                onOpen={openChat}
+                onRelease={releaseChat}
+                onDelete={deleteChat}
+                onDeleteRemote={deleteChatRemote}
+                animationsOn={tabVisible}
+                t={t}
+              />
+            ) : (
+              <ChatCard
+                key={chat.chatId}
+                chat={chat}
+                now={now}
+                pending={pending.has(chat.chatId)}
+                animationsOn={tabVisible}
+                t={t}
+                onOpen={openChat}
+                onRelease={releaseChat}
+                onDelete={deleteChat}
+                onDeleteRemote={deleteChatRemote}
+              />
+            )
+          ))}
+        </ul>
+      ) : null}
+    </section>
+  )
   const backendSection = backendStatus === undefined || backendView === undefined
     ? <UsageLines usage={snapshot.usage} now={now} t={t} />
-    : <BackendStatusSection source={backendStatus} view={backendView} visibleChats={visible} usage={snapshot.usage} now={now} expanded={backendExpanded} onToggle={toggleBackend} t={t} />
+    : <BackendStatusSection source={backendStatus} view={backendView} visibleChats={visible} usage={snapshot.usage} now={now} expanded={backendExpanded} onToggle={toggleBackend} openSettingsLink={openSettingsLink} animationsOn={tabVisible} t={t} />
   return (
     <section style={styles.root} aria-label={t('title')}>
       {/* Carries the offscreen pause rule (D55): without it the cards' marks do nothing unless a detail tab is mounted. */}
@@ -887,35 +1166,33 @@ function ChatsPanelView({ useChats, useTabInfo, currentSessionId, settings, prof
         <div style={styles.header}>
           <h2 style={styles.heading}>{t('title')}</h2>
           <div style={styles.controls}>
+            {startChat !== undefined && currentSessionId !== undefined ? (
+              <DirectChatTopbarButton
+                backendView={backendView}
+                unprovisionedRoles={unprovisionedRoles}
+                startChat={startChat}
+                onOpened={handleDirectOpened}
+                onError={handleDirectError}
+                t={t}
+              />
+            ) : null}
             <Button size="sm" variant="ghost" icon={<IconRefreshOutlineRegular size={14} />}
               aria-label={t('refresh')} title={t('refresh')} onClick={() => { refresh() }} />
-            {profileForms && (
-              <Button size="sm" variant="ghost" icon={<IconSettingsOutlineRegular size={14} />}
-                aria-label={t('profileSettings')} title={t('profileSettings')} aria-expanded={showSettings}
-                onClick={() => { setShowSettings(open => !open) }} />
-            )}
           </div>
         </div>
-        {snapshot.status !== 'loading' && visible.length > 0 ? (
-          <>
-            <p style={styles.countNote} data-count="mine">{t('countMine', { count: visible.length, total: snapshot.chats.length })}</p>
-            <p style={styles.countNote} data-count="states">
-              {t('statsLine', { running: runningCount, idle: liveCount - runningCount, released: releasedCount })}
-            </p>
-          </>
+        {snapshot.status !== 'loading' && statParts.length > 0 ? (
+          <p style={styles.countNote} data-count="states" title={t('countMine', { count: visible.length, total: snapshot.chats.length })}>
+            {statParts.map((part, idx) => (
+              <Fragment key={idx}>
+                {idx > 0 && <MetaDot data-stat-sep="" />}
+                <span data-count-part="">{part}</span>
+              </Fragment>
+            ))}
+          </p>
         ) : null}
       </div>
-      {showSettings && <ProfileSettings key={currentSessionId} sessionId={currentSessionId} forms={profileForms?.()} backends={(backendView?.data?.backends ?? []).filter(b => b.configured || b.automatic).map(b => ({
-        id: b.id,
-        label: b.label,
-        ...(b.automatic ? { automatic: true as const } : {}),
-        ...(b.effortKind ? { effortKind: b.effortKind } : {}),
-        ...(b.staticModel ? { staticModel: b.staticModel } : {}),
-        ...(b.staticEffort ? { staticEffort: b.staticEffort } : {}),
-      }))}
-        t={t} onSaved={path => { if (path === 'workflow' || path === 'roles') void features.refresh() }} />}
       {presetFallback === undefined ? null : (
-        <PanelCard rail="warn" style={styles.presetFallbackCard} data-preset-fallback="">
+        <PanelCard style={styles.presetFallbackCard} data-preset-fallback="">
           <div style={styles.presetFallbackHead}>
             <IconWarningOutlineRegular size={14} />
             <Tag tone="warning">{t('presetFallbackTag')}</Tag>
@@ -958,7 +1235,9 @@ function ChatsPanelView({ useChats, useTabInfo, currentSessionId, settings, prof
         : visible.length === 0
           ? (
             <>
+              {pinnedSection}
               {teamSection}
+              <RecentWorkflowsSection runs={recentWorkflows} now={wfNow} open={openWorkflows} onToggleRun={toggleWorkflow} onOpenChat={openChatById} animationsOn={tabVisible} t={t} />
               {backendSection}
               <div style={styles.empty} data-empty="session">
                 <p style={styles.heading}>{snapshot.chats.length === 0 ? t('emptyTitle') : t('countMine', { count: 0, total: snapshot.chats.length })}</p>
@@ -971,8 +1250,8 @@ function ChatsPanelView({ useChats, useTabInfo, currentSessionId, settings, prof
           )
           : (
             <>
+              {pinnedSection}
               {teamSection}
-              <WorkflowsSection source={workflowsFor?.(config?.workflowEnabled ?? true) ?? NO_WORKFLOWS} onOpenChat={(chatId) => { tab.actions.openResource(chatAddress(chatId)) }} animationsOn={tabVisible} t={t} />
               {activeChats.length === 0 ? null : (
                 <section style={styles.section} data-section="active-chats">
                   <SectionHeading title={t(teamChats.length > 0 ? 'otherActiveChatsHeading' : 'activeChatsHeading')} aside={t('chatCountShort', { count: activeChats.length })} />
@@ -985,27 +1264,29 @@ function ChatsPanelView({ useChats, useTabInfo, currentSessionId, settings, prof
                   )}
                 </section>
               )}
+              <RecentWorkflowsSection runs={recentWorkflows} now={wfNow} open={openWorkflows} onToggleRun={toggleWorkflow} onOpenChat={openChatById} animationsOn={tabVisible} t={t} />
               {backendSection}
               {releasedChats.length === 0 ? null : (
                 <section style={styles.section} data-section="released-chats">
                   <DisclosureRow
                     icon={<IconArchiveOutlineRegular size={14} />}
                     title={t('releasedGroup', { count: releasedChats.length })}
+                    titleClassName={DISCLOSURE_TITLE_CLASS}
                     open={releasedOpen}
                     expandable
                     expandOnRowClick
                     keepContentWhenOpen
                     onToggle={toggleReleased}
-                    collapsedContent={<>{' · '}{releasedOpen ? t('collapse') : t('expand')}</>}
+                    collapsedContent={<>{' '}<MetaDot data-released-sep="" /><span style={styles.releasedHint}>{releasedOpen ? t('collapse') : t('expand')}</span></>}
                   >
-                    {cards(releasedChats)}
+                    {releasedOpen ? cards(releasedChats, true) : null}
                   </DisclosureRow>
                 </section>
               )}
             </>
           )}
       <Modal open={confirming !== undefined} onClose={() => { setConfirming(undefined) }} closeLabel={t('dismiss')}
-        title={t(releasing ? 'releaseConfirmTitle' : deletingRemote ? 'remoteDeleteTitle' : 'confirmTitle', { chatId: confirmingShort, backend: confirming?.chat.backendDisplay ?? confirming?.chat.backend ?? '' })}
+        title={t(releasing ? 'stopTurnConfirmTitle' : deletingRemote ? 'remoteDeleteTitle' : 'confirmTitle', { chatId: confirmingShort, backend: confirming?.chat.backendDisplay ?? confirming?.chat.backend ?? '' })}
         description={t(releasing ? 'releaseConfirmBody' : deletingRemote ? 'remoteDeleteBody' : 'confirmBody', { backend: confirming?.chat.backendDisplay ?? confirming?.chat.backend ?? '' })}
         footer={(
           <>
@@ -1023,7 +1304,7 @@ function ChatsPanelView({ useChats, useTabInfo, currentSessionId, settings, prof
                 })
               }
               else run(target.chat.chatId, async chatId => { await purge(chatId) })
-            }}>{t(releasing ? 'release' : deletingRemote ? 'remoteDeleteMenu' : 'delete')}</Button>
+            }}>{t(releasing ? 'stopTurn' : deletingRemote ? 'remoteDeleteMenu' : 'delete')}</Button>
           </>
         )} />
     </section>

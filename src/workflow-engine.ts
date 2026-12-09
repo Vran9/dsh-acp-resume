@@ -16,11 +16,16 @@
  * a minimal fallback otherwise. The engine is otherwise stateless: the caller
  * persists the returned checkpoint and calls `runWorkflow` again with it.
  *
+ * A run may carry one working directory (D65-B): every role send of the run
+ * gets it as the D64 `cwd`, so a role set up by the run is created there and
+ * a role already bound to another directory fails as that member, like any
+ * other failed send.
+ *
  * @module dsh-acp-resume/workflow-engine
  */
 
 import { randomUUID } from 'node:crypto'
-import type { PoolSendHooks, PoolSendResult, RoleCallContext } from './pool.js'
+import type { PoolSendHooks, PoolSendResult, RoleCallContext, RoleSendOptions } from './pool.js'
 import type { AskCondition, AskConfig, AskExpectation, Step, Template } from './team-config.js'
 import type { MemberOutcome } from './workflow-record.js'
 import type { PermissionRequestResolver } from './permission-request.js'
@@ -99,9 +104,9 @@ export interface WorkflowObserver {
 
 /** What the engine needs from the pool. */
 export interface WorkflowPool {
-  sendByRole(role: string, message: string, context: RoleCallContext, signal?: AbortSignal, hooks?: PoolSendHooks): Promise<PoolSendResult>
+  sendByRole(role: string, message: string, context: RoleCallContext, signal?: AbortSignal, hooks?: PoolSendHooks, options?: RoleSendOptions): Promise<PoolSendResult>
   /** Resolve/provision a role's chat without sending, so a member's `chatId` is available at start. */
-  startForRole?(role: string, context: RoleCallContext, signal?: AbortSignal, permissionResolver?: PermissionRequestResolver): Promise<{ readonly chatId: string; readonly fallbackNotice?: string }>
+  startForRole?(role: string, context: RoleCallContext, signal?: AbortSignal, permissionResolver?: PermissionRequestResolver, cwd?: string): Promise<{ readonly chatId: string; readonly fallbackNotice?: string }>
   /** Send to an already-resolved chat (used with {@link startForRole}). */
   send?(chatId: string, message: string, signal?: AbortSignal, hooks?: PoolSendHooks): Promise<PoolSendResult>
 }
@@ -131,10 +136,12 @@ export interface WorkflowResult {
   readonly answers?: Readonly<Record<string, string>>
 }
 
-/** Extra run-level inputs for resume, metadata, and checkpoint persistence. */
+/** Extra run-level inputs for resume, metadata, checkpoint persistence, and the run's cwd. */
 export interface WorkflowRunOptions {
   /** Stable run id; the tool and panel use it across resume. */
   readonly runId?: string
+  /** Absolute working directory for every role send of the run (D65-B, the D64 role `cwd`); absent keeps each role's own. */
+  readonly cwd?: string
   /** Caller metadata merged over the template's `meta` for events and asks. */
   readonly meta?: Readonly<Record<string, unknown>>
   /** Answers collected from earlier asks, keyed by step id or `<stepId>_answer`. */
@@ -254,6 +261,14 @@ function message(error: unknown): string {
  * Run `template` to its end, its first fatal step, its first `fail_fast`
  * member failure, or an `ask` boundary. Never rejects: a cancelled run ends
  * `aborted`, a fatal step `failed`, and an ask boundary `suspended`.
+ * @param pool - role sends (auto-provisioning included).
+ * @param template - a validated workspace template.
+ * @param params - bound params from {@link bindParams}.
+ * @param context - the calling session and its working directory.
+ * @param signal - cancels every in-flight send.
+ * @param observer - optional progress observer.
+ * @param permissionResolver - the caller's confirmation bridge under `permission: ask`, given to every role send (seeding included); absent fails closed.
+ * @param options - resume/metadata inputs and the run's working directory (D65-B).
  */
 export async function runWorkflow(
   pool: WorkflowPool,
@@ -290,7 +305,7 @@ export async function runWorkflow(
     if (signal.aborted) return stop('aborted', 'the workflow was cancelled')
     contained(() => observer.stepStart?.(step.id, step.title))
     const notices = new Map<string, string>()
-    const send = observedSend(pool, observer, context, signal, permissionResolver, notices)
+    const send = observedSend(pool, observer, context, signal, permissionResolver, notices, options.cwd)
     const outcome = await runStep(send, step, params, done, answers, rework, step.id)
     const report = memberReport(step, outcome, notices)
     if (outcome.result !== undefined) {
@@ -416,6 +431,7 @@ function observedSend(
   signal: AbortSignal,
   permissionResolver: PermissionRequestResolver | undefined,
   notices: Map<string, string>,
+  cwd?: string,
 ): StepSend {
   return async (role, stepId, prompt, meta) => {
     const startedAt = Date.now()
@@ -423,7 +439,7 @@ function observedSend(
     try {
       resolved = pool.startForRole === undefined
         ? undefined
-        : await pool.startForRole(role, context, signal, permissionResolver)
+        : await pool.startForRole(role, context, signal, permissionResolver, cwd)
     } catch (error: unknown) {
       const seq = contained(() => observer.memberStart?.(role, stepId, undefined, meta))
       if (seq !== undefined) {
@@ -441,7 +457,7 @@ function observedSend(
     try {
       result = resolved !== undefined && pool.send !== undefined
         ? await pool.send(resolved.chatId, prompt, signal, hooks)
-        : await pool.sendByRole(role, prompt, context, signal, hooks)
+        : await pool.sendByRole(role, prompt, context, signal, hooks, cwd === undefined ? {} : { cwd })
       return result
     } finally {
       if (seq !== undefined) {

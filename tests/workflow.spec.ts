@@ -2,14 +2,15 @@
  * D27 second round: the workflow engine (params, parallel steps with partial
  * failure, sequential injection, both merge modes, cancellation) against a
  * recording fake pool, plus the `acp_workflow` tool and `acp_chat_steer`'s
- * `role` over a real pool and mock-acp-server subprocesses. Keyless; no model.
+ * `role` over a real pool and mock-acp-server subprocesses, including the
+ * run-wide `cwd` (D65-B). Keyless; no model.
  *
  * @module dsh-acp-resume/tests/workflow.spec
  */
 
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
@@ -131,6 +132,22 @@ describe('workflow engine (D27)', () => {
     expect(base.prompts.get('merger')).not.toContain(notice)
   })
 
+  it('passes the run\'s cwd to every role send, merge included, and nothing without it (D65-B)', async () => {
+    const seen: [string, unknown][] = []
+    const recording: WorkflowPool = {
+      async sendByRole(role, message, _context, _signal, _hooks, options) {
+        seen.push([role, options])
+        return { chatId: `chat-${role}`, remoteSessionId: 'r', output: `${role}: ${message.split('\n')[0]}`, stopReason: 'completed', freshSession: false, freshSessionReason: undefined, diagnostic: undefined }
+      },
+    }
+    const params = bindParams(template('dual_review'), { target: 'T', dimensions: 'D' })
+    await runWorkflow(recording, template('dual_review'), params, CONTEXT, new AbortController().signal, {}, undefined, { cwd: '/tasks/x' })
+    expect(seen.sort(([a], [b]) => a.localeCompare(b))).toEqual([['merger', { cwd: '/tasks/x' }], ['reviewerA', { cwd: '/tasks/x' }], ['reviewerB', { cwd: '/tasks/x' }]])
+    seen.length = 0
+    await runWorkflow(recording, template('dual_review'), params, CONTEXT, new AbortController().signal)
+    expect(seen.map(([, options]) => options)).toEqual([{}, {}, {}])
+  })
+
   it('injects an earlier step through {stepId}, appends the previous step when none is named, and ends on return_to_model', async () => {
     const pool = fakePool()
     const result = await runWorkflow(pool, template('chain'), { target: 'X' }, CONTEXT, new AbortController().signal)
@@ -241,10 +258,22 @@ describe('acp_workflow and steer by role (D27)', () => {
       await vi.waitFor(() => expect(existsSync(gate + '.ready')).toBe(true), { timeout: 3000 })
       const sub = pool.subscribeLive(pool.listChats()[0]!.chatId)
       const it = sub.frames[Symbol.asyncIterator]()
+      // Frames are throttled (150 ms) and the first may be the empty seq-0 snapshot, so skip
+      // frames until the expected text shows up or the deadline passes; asserting on exactly
+      // the next frame is a race under load.
+      const nextWith = async (text: string): Promise<void> => {
+        const deadline = Date.now() + 5000
+        for (;;) {
+          const left = deadline - Date.now()
+          if (left <= 0) throw new Error(`no live frame containing ${JSON.stringify(text)} within 5s`)
+          const frame = (await Promise.race([it.next(), new Promise<undefined>(r => setTimeout(() => r(undefined), left))]))?.value
+          if (frame !== undefined && frame.kind === 'snapshot' && frame.text === text) return
+        }
+      }
       try {
-        expect((await it.next()).value).toMatchObject({ kind: 'snapshot', text: 'echo:work' })
+        await nextWith('echo:work')
         writeFileSync(gate, '')
-        expect((await it.next()).value).toMatchObject({ kind: 'snapshot', text: 'echo:work + next' })
+        await nextWith('echo:work + next')
       } finally { sub.close() }
     } finally { writeFileSync(gate, ''); writeFileSync(gate + '.finish', ''); await result }
     expect((await result).status).toBe('completed')
@@ -290,6 +319,73 @@ describe('acp_workflow and steer by role (D27)', () => {
     expect(asked).toEqual(['mock side effect', 'mock side effect'])
   })
 
+  /** The mock under MOCK_ECHO_CWD answers `<process cwd>\n<session cwd>`; the second line is the directory the chat was given. */
+  const sessionCwd = (answer: string): string => answer.split('\n')[1] ?? ''
+
+  it('runs every role of the run in the passed cwd: each chat is created there and the card data carries it (D65-B)', async () => {
+    const { call, pool, tools } = mount({ MOCK_ECHO_CWD: '1' })
+    const task = tempDir('acp-resume-wf-task-')
+    const args = { template: 'dual_review', params: { target: 'T', dimensions: 'D' }, cwd: `${task}/` }
+    const { text } = await call('acp_workflow', args)
+    const result = JSON.parse(text) as { status: string; steps: [{ results: Record<string, string> }, { result: string }] }
+    expect(result.status).toBe('completed')
+    expect(sessionCwd(result.steps[0].results.reviewerA!)).toBe(resolve(task))
+    expect(sessionCwd(result.steps[0].results.reviewerB!)).toBe(resolve(task))
+    // The merging role is a role send of the run too.
+    expect(sessionCwd(result.steps[1].result)).toBe(resolve(task))
+    for (const role of ['reviewerA', 'reviewerB', 'merger']) {
+      expect(pool.chatInfo(pool.resolveRole(role, 'session-a')!)?.cwd, role).toBe(resolve(task))
+    }
+    const output = tools.get('acp_workflow')!.output as { presentationMeta: (a: unknown, v: unknown) => unknown }
+    expect(output.presentationMeta(args, { text })).toEqual({ template: 'dual_review', cwd: `${task}/` })
+  })
+
+  it('fails the member whose role is bound to another directory, in order, and never moves it; a step of only that role fails the run (D65-B)', async () => {
+    const { call, pool, root } = mount({ MOCK_ECHO_CWD: '1' })
+    const taskA = tempDir('acp-resume-wf-task-a-')
+    const taskB = tempDir('acp-resume-wf-task-b-')
+    await call('acp_chat_send', { role: 'reviewerA', message: 'warm up', cwd: taskA })
+    const bound = pool.resolveRole('reviewerA', 'session-a')!
+    const turns = pool.turnEntries(bound).length
+    const mismatch = `role reviewerA is already bound to a chat at ${resolve(taskA)}; to work in ${resolve(taskB)} release it first or use another role name (or pass instance to open a separate instance)`
+
+    // Engine level: one step with only that role; observer events stay paired and ordered.
+    const events: string[] = []
+    const single = await runWorkflow(pool, { name: 'one', params: [], steps: [{ id: 'step', parallel: [{ role: 'reviewerA', prompt: 'work' }] }] } as unknown as Template,
+      {}, { ...CONTEXT, workspaceDir: root }, new AbortController().signal, {
+        stepStart(id) { events.push(`stepStart:${id}`) },
+        memberStart(role) { events.push(`memberStart:${role}`); return 1 },
+        memberEnd(_seq, outcome) { events.push(`memberEnd:${outcome}`) },
+      }, undefined, { cwd: taskB })
+    expect(single.status).toBe('failed')
+    expect(single.error).toBe('step step: every role failed')
+    expect(single.steps).toEqual([{ id: 'step', results: { reviewerA: { error: `acp-resume: ${mismatch}` } } }])
+    expect(events).toEqual(['stepStart:step', 'memberStart:reviewerA', 'memberEnd:failed'])
+
+    // Tool level: the other roles of the step carry on in the new directory; the bound chat is untouched.
+    const { text } = await call('acp_workflow', { template: 'dual_review', params: { target: 'T', dimensions: 'D' }, cwd: taskB })
+    const result = JSON.parse(text) as { status: string; steps: [{ results: Record<string, string | { error: string }> }, { result: string }] }
+    expect(result.status).toBe('completed')
+    expect(result.steps[0].results.reviewerA).toEqual({ error: `acp-resume: ${mismatch}` })
+    expect(sessionCwd(result.steps[0].results.reviewerB as string)).toBe(resolve(taskB))
+    expect(pool.resolveRole('reviewerA', 'session-a')).toBe(bound)
+    expect(pool.chatInfo(bound)?.cwd).toBe(resolve(taskA))
+    expect(pool.turnEntries(bound)).toHaveLength(turns)
+  })
+
+  it('keeps each role\'s own directory without cwd, and refuses a relative cwd before running anything (D65-B)', async () => {
+    const { call, pool, root } = mount({ MOCK_ECHO_CWD: '1' })
+    await expect(call('acp_workflow', { template: 'dual_review', params: { target: 'T', dimensions: 'D' }, cwd: 'tasks/x' }))
+      .rejects.toThrow('acp_workflow cwd must be an absolute path: tasks/x')
+    await expect(call('acp_workflow', { template: 'dual_review', params: { target: 'T', dimensions: 'D' }, cwd: join(root, 'missing') }))
+      .rejects.toThrow(/acp_workflow cwd is not an accessible directory/)
+    expect(pool.listChats()).toEqual([])
+    const { text } = await call('acp_workflow', { template: 'dual_review', params: { target: 'T', dimensions: 'D' } })
+    const result = JSON.parse(text) as { steps: [{ results: Record<string, string> }] }
+    expect(sessionCwd(result.steps[0].results.reviewerA!)).toBe(root)
+    expect(pool.chatInfo(pool.resolveRole('reviewerA', 'session-a')!)?.cwd).toBe(root)
+  })
+
   it('is not registered with the workflow feature off', () => {
     expect(mount({}, false).tools.has('acp_workflow')).toBe(false)
     expect(mount().tools.has('acp_workflow')).toBe(true)
@@ -316,7 +412,8 @@ describe('acp_workflow and steer by role (D27)', () => {
     expect(steered).toMatchObject({ queued: true })
     expect(steered.text).toContain(`chat ${chatId}`)
     rmSync(hold)
-    await expect(sending).resolves.toEqual({ text: 'echo:long task' })
+    // D63: a role send also names the chat it reached.
+    await expect(sending).resolves.toEqual({ text: 'echo:long task', chatId, role: 'reviewerA' })
     expect(existsSync(steers)).toBe(true)
   }, 60_000)
 })

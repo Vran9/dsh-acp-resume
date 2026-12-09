@@ -14,9 +14,13 @@
  * is stamped `startedAt` at its first chunk and `endedAt` when the next block
  * arrives or {@link TurnTimeline.settle} runs (D59; epoch ms, the fold's
  * clock). Memory is bounded per block kind, including
- * {@link TOOL_CONTENT_MAX} characters of each tool call's content; whatever
- * the bounds drop is reported as `truncated`. Binary content (image/audio data, resource blobs) stays in
- * memory for live viewers; the turn log strips it before writing.
+ * {@link TOOL_CONTENT_MAX} characters of each tool call's content, and per
+ * turn (D75): the tool and content bodies share {@link BODY_BUDGET_CHARS}
+ * (the least recently changed are elided to their header first) and at most
+ * {@link HEAVY_BLOCK_MAX} such blocks stay; whatever the bounds drop is
+ * reported as `truncated`, with the counts in `omitted`. Binary content
+ * (image/audio data, resource blobs) stays in memory for live viewers,
+ * counted against the budget; the turn log strips it before writing.
  *
  * @module dsh-acp-resume/turn-events
  */
@@ -86,14 +90,25 @@ export type TurnPlan =
   | { readonly type: 'file'; readonly planId: string; readonly uri: string }
   | { readonly type: 'removed'; readonly planId: string }
 
-/** Context-window usage as last reported (raw protocol numbers, never converted). */
-export interface TurnUsage {
-  readonly used: number
-  readonly size: number
-  readonly included?: number
-  readonly remaining?: number
-  readonly cost?: { readonly amount: number; readonly currency: string }
-}
+/** Context-window usage as last reported (raw protocol numbers, never converted, D58/D87). */
+export type TurnUsage =
+  | {
+      /** Present on all records written from D87 onward; omitted on pre-D87 token-based records. */
+      readonly kind?: 'tokens'
+      readonly used: number
+      readonly size: number
+      readonly included?: number
+      readonly remaining?: number
+      readonly cost?: { readonly amount: number; readonly currency: string }
+    }
+  | {
+      readonly kind: 'percent'
+      /** Context occupancy percentage reported directly by the backend (`0–100`, not a 0–1 ratio). */
+      readonly usedPercent: number
+      /** Optional auto-compaction threshold percentage (`0–100`, e.g. kiro's `summarizationThreshold: 80`). */
+      readonly threshold?: number
+      readonly cost?: { readonly amount: number; readonly currency: string }
+    }
 
 /** Fields of a newly announced tool call. */
 export interface ToolCallFields {
@@ -121,7 +136,7 @@ export type TurnEvent =
   | ({ readonly kind: 'tool_call'; readonly seq: number } & ToolCallFields)
   | { readonly kind: 'tool_update'; readonly seq: number; readonly toolCallId: string; readonly patch: ToolPatch }
   | { readonly kind: 'plan'; readonly seq: number; readonly plan: TurnPlan }
-  | ({ readonly kind: 'usage'; readonly seq: number } & TurnUsage)
+  | { readonly kind: 'usage'; readonly seq: number; readonly usage: TurnUsage }
   | { readonly kind: 'compaction'; readonly seq: number; readonly compactionId: string; readonly summary?: string; readonly text?: string; readonly status?: string; readonly error?: string }
   | { readonly kind: 'info'; readonly seq: number; readonly title?: string; readonly summary?: string; readonly updatedAt?: string }
 
@@ -147,6 +162,13 @@ export interface ToolBlock<C = TurnContentBlock> {
   readonly endedAt?: number
   /** The current `content` was cut to {@link TOOL_CONTENT_MAX} characters, keeping each string's tail. */
   readonly truncated?: true
+  /**
+   * The call's outputs (`content`, `rawOutput`) were dropped and its `rawInput`
+   * shortened ({@link elidedTool}) to keep the turn within its memory budget
+   * ({@link BODY_BUDGET_CHARS}) or the logged line within its size (D75); the
+   * header (title, kind, status, times, locations) stays.
+   */
+  readonly elided?: true
   readonly title?: string
   readonly toolKind?: ToolKindName
   readonly name?: string
@@ -186,12 +208,31 @@ export type TurnBlock<C = TurnContentBlock> =
   | { readonly kind: 'content'; readonly source: 'agent' | 'thought'; readonly block: C }
   | ToolBlock<C>
   | { readonly kind: 'compaction'; readonly compactionId: string; readonly summary: string; readonly status?: string; readonly error?: string }
+  | {
+    /** A mid-turn steering instruction accepted while this turn was in flight (D85 / D18 2026-12-08 revision). */
+    readonly kind: 'steer'
+    readonly text: string
+    readonly at: number
+    readonly truncated?: TextTruncation
+  }
+
+/**
+ * What a turn's memory or log bounds left out of its blocks (D75), for the
+ * turn-level notice: `dropped` blocks are gone entirely (the oldest tool and
+ * content blocks), `elided` tool calls are still listed but without outputs.
+ */
+export interface BlocksOmitted {
+  readonly dropped: number
+  readonly elided: number
+}
 
 /** The turn's structured state at one moment: what a live frame and a turn record carry. */
 export interface TurnSnapshot {
   readonly blocks: readonly TurnBlock[]
   /** Some block content was dropped by the memory bounds (oldest tool/content blocks, text heads). */
   readonly truncated: boolean
+  /** Counts behind `truncated` when whole blocks were dropped or tool outputs elided; absent when neither happened. */
+  readonly omitted?: BlocksOmitted
   readonly plan?: TurnPlan
   readonly usage?: TurnUsage
 }
@@ -200,8 +241,32 @@ export interface TurnSnapshot {
 export const TEXT_BLOCK_MAX = 64 * 1024
 /** Characters a thought block keeps. */
 export const THOUGHT_BLOCK_MAX = 32 * 1024
-/** Tool and content blocks kept per turn; past it the oldest such block is dropped (text and thought are kept). */
-export const HEAVY_BLOCK_MAX = 64
+/**
+ * Tool and content blocks kept per turn (D75; 64 before): past it the oldest
+ * such block is dropped entirely (text and thought are kept). Most of them
+ * are elided headers by then, so this bounds header memory: a header averages
+ * about 0.4K characters in real logs, plus at most {@link ELIDED_INPUT_MAX_BYTES}
+ * of shortened input — about 0.7M characters for 512.
+ */
+export const HEAVY_BLOCK_MAX = 512
+/**
+ * Characters of serialized JSON that the tool and content blocks' bodies
+ * (tool `content`, `rawInput`, `rawOutput`; a content block's item, binary
+ * base64 included) may hold together in one turn (D75). Past it the bodies
+ * touched least recently are elided (tool calls keep their header,
+ * {@link elidedTool}) or dropped (content blocks) until it fits again; the
+ * block changed last is always kept whole. One tool body is at most about 48K
+ * characters (16K content + two 16 KiB raw values), so this keeps at least
+ * the last ~40 bodies and about 300 at the measured mean (6.2K). With the
+ * headers it bounds a turn at about 2.7M characters, under the 64-block cap's
+ * old worst case (~3.1M) and not counting the images that cap left unbounded;
+ * the same bound applies to every live frame, which carries the whole turn.
+ */
+export const BODY_BUDGET_CHARS = 2 * 1024 * 1024
+/** Characters kept for each string of an elided call's `rawInput` (D75). */
+export const ELIDED_INPUT_STRING_MAX = 256
+/** Serialized UTF-8 bytes kept for an elided call's whole `rawInput` (D75). */
+export const ELIDED_INPUT_MAX_BYTES = 1024
 /**
  * Characters (UTF-16 units) of text one tool call's `content` (and each
  * top-level `content` block) keeps, summed over its text fields: content and
@@ -216,11 +281,14 @@ export const RAW_STRING_MAX = 4 * 1024
 export const RAW_VALUE_MAX_BYTES = 16 * 1024
 /** Characters (UTF-16 units) kept for an execution-time error note (e.g. compaction error, MCP error message). */
 export const ERROR_NOTE_MAX = 1024
+/** Characters (UTF-16 units) kept for one mid-turn steering block (D85). */
+export const STEER_TEXT_MAX = 8 * 1024
 
 type Mutable<T> = { -readonly [K in keyof T]: T[K] }
 type TextBlock = Mutable<Extract<TurnBlock, { kind: 'text' | 'thought' }>>
 type CompactionBlock = Mutable<Extract<TurnBlock, { kind: 'compaction' }>>
-type InternalBlock = TextBlock | Extract<TurnBlock, { kind: 'content' }> | Mutable<ToolBlock> | CompactionBlock
+type SteerBlock = Extract<TurnBlock, { kind: 'steer' }>
+type InternalBlock = TextBlock | Extract<TurnBlock, { kind: 'content' }> | Mutable<ToolBlock> | CompactionBlock | SteerBlock
 
 const PATCHABLE = ['title', 'toolKind', 'name', 'rawInput', 'rawOutput', 'content', 'locations'] as const
 
@@ -418,6 +486,39 @@ export function capToolContent(items: readonly ToolContent[], max = TOOL_CONTENT
 
 const isTerminal = (status: ToolStatus): boolean => status === 'completed' || status === 'failed'
 
+/** Serialized JSON length of a value; 0 when absent. */
+function jsonChars(value: unknown): number {
+  if (value === undefined) return 0
+  try { return JSON.stringify(value)?.length ?? 0 } catch { return 0 }
+}
+
+/** A tool call's body size against {@link BODY_BUDGET_CHARS}. */
+function toolBodyChars(block: { readonly content?: unknown; readonly rawInput?: unknown; readonly rawOutput?: unknown }): number {
+  return jsonChars(block.content) + jsonChars(block.rawInput) + jsonChars(block.rawOutput)
+}
+
+/** Whether eliding the call frees anything: it has outputs, or an input longer than an elided one keeps (D75). */
+export function hasElidableBody(block: ToolBlock<unknown>): boolean {
+  if (block.elided === true) return false
+  if (block.content !== undefined || block.rawOutput !== undefined) return true
+  return block.rawInput !== undefined && capRawValue(block.rawInput, ELIDED_INPUT_STRING_MAX, ELIDED_INPUT_MAX_BYTES).cut
+}
+
+/**
+ * A tool call with its outputs left out (D75): `content` and `rawOutput`
+ * removed, `rawInput` cut to {@link ELIDED_INPUT_STRING_MAX} per string and
+ * {@link ELIDED_INPUT_MAX_BYTES} in all, `truncated` cleared (it described
+ * the removed content), `elided` set. The header fields stay. Pure; shared by
+ * the in-memory timeline and the turn log. A call with nothing to elide
+ * ({@link hasElidableBody}) comes back unchanged, so it is never marked.
+ */
+export function elidedTool<T extends ToolBlock<unknown>>(block: T): T {
+  if (!hasElidableBody(block)) return block
+  const { content: _content, rawOutput: _rawOutput, rawInput, truncated: _truncated, ...header } = block
+  const input = rawInput === undefined ? undefined : capRawValue(rawInput, ELIDED_INPUT_STRING_MAX, ELIDED_INPUT_MAX_BYTES).value
+  return { ...header, ...(input === undefined ? {} : { rawInput: input }), elided: true } as unknown as T
+}
+
 /** Same own keys holding identical values (`===`): one level only, since nested values are replaced, never edited. */
 function sameFields(a: object, b: object): boolean {
   const keys = Object.keys(a)
@@ -435,6 +536,14 @@ export class TurnTimeline {
   private readonly droppedTools = new Set<string>()
   private heavy = 0
   private lossy = false
+  /** Heavy blocks removed entirely (count bound or memory budget), for the turn-level notice (D75). */
+  private dropped = 0
+  /** Body size of each heavy block that still has one, and their sum (D75). */
+  private readonly bodies = new Map<InternalBlock, number>()
+  private bodyTotal = 0
+  /** When each heavy block's body last changed; the oldest are elided first (D75). */
+  private readonly touched = new Map<InternalBlock, number>()
+  private touchSeq = 0
   private plan?: TurnPlan
   private usage?: TurnUsage
   /** Each internal block's copy in the last snapshot (D62): an unchanged block is handed out again by reference. */
@@ -455,20 +564,32 @@ export class TurnTimeline {
         const { content, cut } = capToolContent([{ type: 'content', block: event.block }])
         const capped = (content[0] as Extract<ToolContent, { type: 'content' }>).block
         if (cut) this.lossy = true
-        this.pushHeavy({ kind: 'content', source: event.source, block: capped })
+        const block: InternalBlock = { kind: 'content', source: event.source, block: capped }
+        this.pushHeavy(block)
+        this.rebudget(block)
         return true
       }
       case 'tool_call': return this.announceTool(event)
       case 'tool_update': return this.patchTool(event.toolCallId, event.patch)
       case 'plan': return this.applyPlan(event.plan)
       case 'usage': {
-        const { used, size, included, remaining, cost } = event
-        this.usage = {
-          used,
-          size,
-          ...(included === undefined ? {} : { included }),
-          ...(remaining === undefined ? {} : { remaining }),
-          ...(cost === undefined ? {} : { cost: { ...cost } }),
+        const u = event.usage
+        if (u.kind === 'percent') {
+          this.usage = {
+            kind: 'percent',
+            usedPercent: u.usedPercent,
+            ...(u.threshold === undefined ? {} : { threshold: u.threshold }),
+            ...(u.cost === undefined ? {} : { cost: { ...u.cost } }),
+          }
+        } else {
+          this.usage = {
+            kind: 'tokens',
+            used: u.used,
+            size: u.size,
+            ...(u.included === undefined ? {} : { included: u.included }),
+            ...(u.remaining === undefined ? {} : { remaining: u.remaining }),
+            ...(u.cost === undefined ? {} : { cost: { ...u.cost } }),
+          }
         }
         return true
       }
@@ -476,6 +597,13 @@ export class TurnTimeline {
       // Session-level metadata (title); not part of the turn's blocks.
       case 'info': return false
     }
+  }
+
+  /** What the bounds left out so far (D75): dropped blocks, and tool calls now listed without outputs. */
+  private omittedCounts(): BlocksOmitted | undefined {
+    let elided = 0
+    for (const block of this.blocks) if (block.kind === 'tool' && block.elided === true) elided += 1
+    return this.dropped + elided === 0 ? undefined : { dropped: this.dropped, elided }
   }
 
   /**
@@ -512,12 +640,29 @@ export class TurnTimeline {
       this.copies.set(block, copy)
       return copy
     })
+    const omitted = this.omittedCounts()
     return {
       blocks,
       truncated,
+      ...(omitted === undefined ? {} : { omitted }),
       ...(this.plan === undefined ? {} : { plan: this.plan }),
       ...(this.usage === undefined ? {} : { usage: this.usage }),
     }
+  }
+
+  /**
+   * Record an accepted mid-turn steering instruction as a narrative block (D85 / D18 2026-12-08).
+   * Ends any open thought block and bounds text to {@link STEER_TEXT_MAX}.
+   */
+  recordSteer(text: string, at: number = this.clock()): boolean {
+    const trimmed = text.trim()
+    if (trimmed === '') return false
+    const cut = trimmed.length > STEER_TEXT_MAX
+    const kept = cut ? head(trimmed, STEER_TEXT_MAX) : trimmed
+    if (cut) this.lossy = true
+    this.endThought(at)
+    this.blocks.push({ kind: 'steer', text: kept, at, ...(cut ? { truncated: 'head' as const } : {}) })
+    return true
   }
 
   /**
@@ -563,17 +708,66 @@ export class TurnTimeline {
   private pushHeavy(block: InternalBlock): void {
     if (this.heavy >= HEAVY_BLOCK_MAX) {
       const index = this.blocks.findIndex(candidate => candidate.kind === 'tool' || candidate.kind === 'content')
-      const [dropped] = this.blocks.splice(index, 1)
-      if (dropped?.kind === 'tool') {
-        this.tools.delete(dropped.toolCallId)
-        this.toolCuts.delete(dropped.toolCallId)
-        this.droppedTools.add(dropped.toolCallId)
-      }
-      this.heavy -= 1
-      this.lossy = true
+      this.dropHeavy(index)
     }
     this.push(block)
     this.heavy += 1
+  }
+
+  /** Remove the heavy block at `index` entirely; a dropped tool's later updates are ignored. */
+  private dropHeavy(index: number): void {
+    const [dropped] = this.blocks.splice(index, 1)
+    if (dropped === undefined) return
+    if (dropped.kind === 'tool') {
+      this.tools.delete(dropped.toolCallId)
+      this.toolCuts.delete(dropped.toolCallId)
+      this.droppedTools.add(dropped.toolCallId)
+    }
+    this.bodyTotal -= this.bodies.get(dropped) ?? 0
+    this.bodies.delete(dropped)
+    this.touched.delete(dropped)
+    this.heavy -= 1
+    this.dropped += 1
+    this.lossy = true
+  }
+
+  /**
+   * D75: `block`'s body just changed (it is in `blocks`). Re-measure it, mark
+   * it the most recently touched, then elide or drop the least recently
+   * touched bodies until the turn is back within {@link BODY_BUDGET_CHARS}.
+   * `block` itself is never evicted, so one oversized body still shows.
+   */
+  private rebudget(block: InternalBlock): void {
+    const size = block.kind === 'tool' ? toolBodyChars(block) : block.kind === 'content' ? jsonChars(block.block) : 0
+    this.bodyTotal += size - (this.bodies.get(block) ?? 0)
+    this.bodies.set(block, size)
+    this.touched.set(block, ++this.touchSeq)
+    while (this.bodyTotal > BODY_BUDGET_CHARS) {
+      let victim: InternalBlock | undefined
+      let oldest = Infinity
+      for (const [candidate, at] of this.touched) {
+        // A body of 0 frees nothing: such a call (or an elided one) is never a candidate.
+        if (candidate === block || (this.bodies.get(candidate) ?? 0) === 0 || at >= oldest) continue
+        if (candidate.kind === 'tool' && !hasElidableBody(candidate)) continue
+        oldest = at
+        victim = candidate
+      }
+      if (victim === undefined) return
+      if (victim.kind === 'tool') this.elide(victim)
+      else this.dropHeavy(this.blocks.indexOf(victim))
+    }
+  }
+
+  /** Keep a tool call's header and drop its outputs ({@link elidedTool}); its later output re-admits it. */
+  private elide(block: Mutable<ToolBlock>): void {
+    const next = elidedTool(block)
+    for (const key of ['content', 'rawInput', 'rawOutput', 'truncated'] as const) Reflect.deleteProperty(block, key)
+    if (next.rawInput !== undefined) block.rawInput = next.rawInput
+    block.elided = true
+    this.toolCuts.delete(block.toolCallId)
+    this.bodyTotal -= this.bodies.get(block) ?? 0
+    this.bodies.delete(block)
+    this.lossy = true
   }
 
   /** Set the status; entering `completed` / `failed` stamps `endedAt` once, leaving them clears it. */
@@ -635,13 +829,16 @@ export class TurnTimeline {
       for (const key of PATCHABLE) Reflect.deleteProperty(existing, key)
       this.toolCuts.delete(toolCallId)
       Reflect.deleteProperty(existing, 'truncated')
+      Reflect.deleteProperty(existing, 'elided')
     }
     for (const key of PATCHABLE) this.setField(block, key, fields[key])
     this.setStatus(block, fields.status)
-    if (existing !== undefined) return true
-    this.droppedTools.delete(toolCallId)
-    this.tools.set(toolCallId, block)
-    this.pushHeavy(block)
+    if (existing === undefined) {
+      this.droppedTools.delete(toolCallId)
+      this.tools.set(toolCallId, block)
+      this.pushHeavy(block)
+    }
+    this.rebudget(block)
     return true
   }
 
@@ -655,9 +852,13 @@ export class TurnTimeline {
       this.pushHeavy(block)
     }
     if (patch.status !== undefined) this.setStatus(block, patch.status)
+    // D75: new output for an elided call brings it back whole (it is the most recent work again).
+    const bodyKeys = (['content', 'rawInput', 'rawOutput'] as const).filter(key => Object.hasOwn(patch, key) && patch[key] !== undefined)
+    if (block.elided === true && bodyKeys.some(key => patch[key] !== null)) Reflect.deleteProperty(block, 'elided')
     for (const key of PATCHABLE) {
       if (Object.hasOwn(patch, key)) this.setField(block, key, patch[key])
     }
+    if (bodyKeys.length > 0) this.rebudget(block)
     return true
   }
 

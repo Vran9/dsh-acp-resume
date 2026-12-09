@@ -6,13 +6,14 @@
 |---|---|---|
 | acp_backend_status | 无 | 各后端版本、兼容范围、就绪情况、新建默认项与行动建议。读缓存不会启动 CLI。模型与强度的报告及配置对比见面板「后端状态」，不在该工具回执中。 |
 | acp_chat_start | cwd 必填绝对工作目录；可选 label（最多 80 个字符）。有 backend 参数的变体才传后端名。 | chatId 与 remoteSessionId；多后端变体还给实际 backend、cwd，发生改派时给 fallbackNotice。 |
-| acp_chat_send | chatId 或 role，另加 message | 有 jobs 时立即返回 jobId 和回执，回答流入 job；同步时返回最终回答，非 completed 转工具错误并附可用的部分输出。 |
+| acp_chat_send | chatId 或 role，另加 message；按 role 时可选 cwd（绝对路径，只在角色首次建会话时生效，已绑定到别的目录则报错） | 有 jobs 时立即返回 jobId 和回执，回答流入 job；同步时返回最终回答，非 completed 转工具错误并附可用的部分输出。按 role 发送时回执值另带实际的 chatId。用户在主对话里看到的是派工卡（派给谁、任务首行、「查看 ↗」打开会话详情），不是回执原文。 |
 | acp_chat_list | 无 | 当前主会话的活跃和已释放 chat、后端、状态、steer 能力（supported / unsupported / unknown）和角色；团队文件的问题也可能在末行报告。无调用会话时才退回全局列表。 |
-| acp_chat_steer | chatId 或 role，另加 message | 将补充指令加入正在执行的轮次，返回 queued 与可选 messageId；不打断当前步，在下一个工具或消息边界生效。是否支持先看列表工具的 steer 字段，未入队或后端不支持时会明确说明。 |
+| acp_chat_steer | chatId 或 role，另加 message；可选 queue（steering 默认 / followUp） | 将补充指令加入正在执行的轮次，返回 queued、实际 queue 与可选 messageId；steering 在下一个工具或消息边界生效，followUp 在本轮结束后继续。是否支持先看列表工具的 steer 字段，未入队或后端不支持时会明确说明。 |
 | acp_chat_stop | chatId 或 role | 立即停止正在执行的一轮：本地结算 aborted、尽力发 session/cancel、释放进程，记录保留，下次 send 自动重连。返回 stopped 与 stopReason；没有在途轮时返回 stopped: false，不报错；按 role 停止而该角色在本会话还没有 chat（含首次派工仍在建会话）时报错，同 steer。后台 job 中的轮被停后，job 结束为 killed。 |
 | acp_chat_close | chatId 或 role，可选 purge（默认 false） | 释放进程并报告保留或删除记录。在途轮先取消；按 role 关闭还会解除本主会话的绑定。purge 只删本地记录,不删后端里的远端会话(那是用户在侧栏做的操作)。 |
 | acp_team_list | 无；要求 roles 开启 | 工作区角色、summary、未建/空闲/运行中状态，以及已供给角色的 steer 能力（supported / unsupported / unknown）。没有调用会话时状态为 unknown，并提示角色需要调用会话。 |
-| acp_workflow | template 与按模板声明填写的 params；要求 workflow 和 roles 均开启 | 同步返回运行 JSON 或带部分 JSON 的失败；有 jobs 时返回 jobId，完成后从 job_output 读 JSON。 |
+| acp_workflow | template 与按模板声明填写的 params，可选 cwd（整次运行的工作区，规则同 send 的 cwd）与 meta（透传至事件与检查点）；要求 workflow 和 roles 均开启 | 同步返回运行 JSON 或带部分 JSON 的失败；有 jobs 时返回 jobId，完成后从 job_output 读 JSON。命中 step.ask 门控时返回 status=suspended 与 pendingAsk（runId / gateId）。 |
+| acp_workflow_resume | runId、gateId、action（approve / reject / rerun / rework）；approve 可选 choice / text，rework 须带 targetStep 与原因 | 恢复挂起的工作流或打回重跑目标步骤；有 jobs 时返回 jobId。 |
 | acp_backend_usage | 可选 backend、refresh（默认 false）；须有显式配置的 Codex 后端才注册 | 额度结构的 JSON 文本，含套餐、最紧窗口的已用比例和重置时间；ACP 后端为 unsupported。成功缓存 5 分钟，失败缓存 1 分钟。 |
 
 ## 一次派工

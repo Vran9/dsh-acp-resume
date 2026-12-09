@@ -1,13 +1,16 @@
 /**
- * D22 pre-execute gate for blocking `job_output` reads of running `acp-chat` jobs.
- * A completion notice wakes the calling agent to collect the result without
- * waiting. All other calls pass through to the host.
+ * D22 pre-execute gate for blocking `job_output` reads of running `acp-chat`
+ * and `acp-user-chat` (D94) jobs. A completion notice wakes the calling agent
+ * to collect the result without waiting. All other calls pass through to the host.
  *
  * @module dsh-acp-resume/job-wait-gate
  */
 
 import type { JobId, JobRegistry } from '@deepseek-ai/dsh-jobs'
 import type { PreToolDecision, ToolExecution } from '@deepseek-ai/dsh-tools'
+
+/** Job kinds governed by the D22 non-blocking wait gate (`acp-chat` dispatches and D94 `acp-user-chat` sync jobs). */
+const GATED_JOB_KINDS: ReadonlySet<string> = new Set(['acp-chat', 'acp-user-chat'])
 
 /** The registry face the gate needs: `ctx.jobs` in a host. */
 export type JobLookupFace = Pick<JobRegistry, 'get'>
@@ -28,7 +31,7 @@ export function waitDeniedReason(jobId: string): string {
 /**
  * Deny a `job_output` call
  * from an agent with `wait: true` and a non-empty `job_id` whose job is of kind
- * `acp-chat` and still `running`. A `stopping` job (the model already
+ * `acp-chat` or `acp-user-chat` (D94) and still `running`. A `stopping` job (the model already
  * killed it) is allowed: a model-requested kill sends no completion notice,
  * and the pool settles a cancelled turn locally at once, so the wait is short.
  * Settled jobs return at once and are allowed; an unknown or foreign job (the lookup throws) is allowed so
@@ -51,7 +54,7 @@ export function decideJobWait(jobs: JobLookupFace, exec: JobWaitExecution): PreT
     // unknown or foreign job: job_output reports its own error
     return undefined
   }
-  if (view.kind !== 'acp-chat') return undefined
+  if (!GATED_JOB_KINDS.has(view.kind)) return undefined
   if (view.status !== 'running') return undefined
   return { kind: 'deny', reason: waitDeniedReason(jobId) }
 }

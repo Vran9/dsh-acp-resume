@@ -82,7 +82,7 @@ interface Settler {
 }
 
 /** Register a job of `kind` the test settles by hand. */
-function startJob(ctx: Context, kind: 'acp-chat' | 'bash', owner: Agent | undefined, options: { deferCancel?: boolean } = {}): Settler {
+function startJob(ctx: Context, kind: 'acp-chat' | 'acp-user-chat' | 'bash', owner: Agent | undefined, options: { deferCancel?: boolean } = {}): Settler {
   let settle!: () => void
   const done = new Promise<{ status: 'completed' }>((resolve) => { settle = () => { resolve({ status: 'completed' }) } })
   const id = ctx.jobs.start({
@@ -106,6 +106,19 @@ describe('decideJobWait', () => {
     expect((decision as { reason: string }).reason).toContain(job.id)
     expect(job.id).toMatch(/^acp-chat-/)
     job.settle()
+  })
+
+  it('also denies wait on a running D94 acp-user-chat sync job, allowing read without wait or once settled', async () => {
+    const ctx = await jobsHost()
+    const agent = await liveAgent(ctx, 'session-a')
+    const job = startJob(ctx, 'acp-user-chat', agent)
+    const decision = decideJobWait(ctx.jobs, outputCall(agent, { job_id: job.id, wait: true }))
+    expect(decision).toEqual({ kind: 'deny', reason: waitDeniedReason(job.id) })
+    expect(job.id).toMatch(/^acp-user-chat-/)
+    expect(decideJobWait(ctx.jobs, outputCall(agent, { job_id: job.id }))).toBeUndefined()
+    job.settle()
+    await ctx.jobs.wait(job.id, 5000, agent.id)
+    expect(decideJobWait(ctx.jobs, outputCall(agent, { job_id: job.id, wait: true }))).toBeUndefined()
   })
 
   it('allows a read without wait, and wait:false', async () => {

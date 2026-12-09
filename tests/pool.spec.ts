@@ -2095,7 +2095,7 @@ describe('D47 team-view memory projection', () => {
 
     // Single-flight on send() stays strictly enforced during prompt-handoff steer.
     await expect(pool.send(started.chatId, 'concurrent-send')).rejects.toThrow(/already has a prompt in flight/)
-    expect(await pool.steer(started.chatId, 'mid-instruction')).toEqual({ queued: true })
+    expect(await pool.steer(started.chatId, 'mid-instruction')).toEqual({ queued: true, queue: 'steering' })
     await expect(pool.send(started.chatId, 'still-in-flight')).rejects.toThrow(/already has a prompt in flight/)
 
     // Wait for the liveBuffer 150ms batch to publish the steered text mid-turn before releasing hold.

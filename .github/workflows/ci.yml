@@ -25,5 +25,7 @@ jobs:
 
       - run: pnpm build
 
+      - run: pnpm check:client-style
+
       # CI 不提供官方源码 checkout；D8 的 24 个真实子进程用例会自动跳过。
       - run: pnpm test

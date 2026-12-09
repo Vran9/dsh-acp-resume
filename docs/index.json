@@ -21,8 +21,8 @@
         "zh": "可续聊 ACP 子代理"
       },
       "description": {
-        "en": "Keep a persistent chat with an external ACP agent and reconnect via session/load after the process exits. Tested with three engines: kiro-cli, agy, and Codex; set command to use another ACP agent.",
-        "zh": "与外部 ACP agent 保持持久会话,进程退出后经 session/load 重连续聊。已在 kiro-cli、agy、Codex 三引擎上实测;设置 command 可指向其他 ACP agent。"
+        "en": "Keep persistent resumable chats with external ACP agents, with Dispatcher mode, multi-team workflows, a sidebar timeline viewer, and a full-width monitor. Tested with kiro-cli, agy, and Codex; supports custom ACP CLIs.",
+        "zh": "让 DSH 与外部 ACP agent 保持可续聊的持久会话，内置 Dispatcher 派工模式、多团队工作流、侧栏编辑器级查看器与全宽监控台。已在 kiro-cli、agy、Codex 实测，支持配置其他 ACP CLI。"
       },
       "icon": "data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iMzYiIGhlaWdodD0iMzYiIHZpZXdCb3g9IjAgMCAzNiAzNiIgZmlsbD0ibm9uZSIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj48cmVjdCB4PSI2IiB5PSI4IiB3aWR0aD0iMTYiIGhlaWdodD0iMTIiIHJ4PSIzIiBmaWxsPSIjNEY3Q0ZGIiBmaWxsLW9wYWNpdHk9IjAuODUiLz48cmVjdCB4PSIxNCIgeT0iMTYiIHdpZHRoPSIxNiIgaGVpZ2h0PSIxMiIgcng9IjMiIGZpbGw9IiM3QTVDRkYiIGZpbGwtb3BhY2l0eT0iMC44NSIvPjxwYXRoIGQ9Ik0xOCAyNGg4bS0zLTMgMyAzLTMgMyIgc3Ryb2tlPSIjZmZmIiBzdHJva2Utd2lkdGg9IjEuNiIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2UtbGluZWpvaW49InJvdW5kIi8+PC9zdmc+Cg==",
       "author": "Tureen",
@@ -39,10 +39,240 @@
           "kiro"
         ],
         "sortKeys": {
-          "npm_weekly_downloads": 4508
+          "npm_weekly_downloads": 4230
         }
       },
       "versions": [
+        {
+          "version": "1.8.0",
+          "publishTimestamp": 1796789743,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": ">=0.2.2-rc.3"
+          }
+        },
+        {
+          "version": "1.7.1",
+          "publishTimestamp": 1796785421,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": ">=0.2.2-rc.3"
+          }
+        },
+        {
+          "version": "1.7.0",
+          "publishTimestamp": 1796781900,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": ">=0.2.2-rc.3"
+          }
+        },
+        {
+          "version": "1.6.1",
+          "publishTimestamp": 1796781024,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": ">=0.2.2-rc.3"
+          }
+        },
+        {
+          "version": "1.6.0",
+          "publishTimestamp": 1796734001,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": ">=0.2.2-rc.3"
+          }
+        },
+        {
+          "version": "1.5.2",
+          "publishTimestamp": 1796732835,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": ">=0.2.2-rc.3"
+          }
+        },
+        {
+          "version": "1.5.1",
+          "publishTimestamp": 1796730419,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": ">=0.2.2-rc.3"
+          }
+        },
+        {
+          "version": "1.5.0",
+          "publishTimestamp": 1796718609,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": ">=0.2.2-rc.3"
+          }
+        },
+        {
+          "version": "1.4.4",
+          "publishTimestamp": 1796717492,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": ">=0.2.2-rc.3"
+          }
+        },
+        {
+          "version": "1.4.3",
+          "publishTimestamp": 1796701197,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": ">=0.2.2-rc.3"
+          }
+        },
+        {
+          "version": "1.4.2",
+          "publishTimestamp": 1796700034,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": ">=0.2.2-rc.3"
+          }
+        },
+        {
+          "version": "1.4.1",
+          "publishTimestamp": 1796698872,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": ">=0.2.2-rc.3"
+          }
+        },
+        {
+          "version": "1.4.0",
+          "publishTimestamp": 1796639911,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": ">=0.2.2-rc.3"
+          }
+        },
+        {
+          "version": "1.3.4",
+          "publishTimestamp": 1796638755,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": ">=0.2.2-rc.3"
+          }
+        },
+        {
+          "version": "1.3.3",
+          "publishTimestamp": 1796633377,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": ">=0.2.2-rc.3"
+          }
+        },
+        {
+          "version": "1.3.2",
+          "publishTimestamp": 1796631053,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": ">=0.2.2-rc.3"
+          }
+        },
+        {
+          "version": "1.3.1",
+          "publishTimestamp": 1796629406,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": ">=0.2.2-rc.3"
+          }
+        },
+        {
+          "version": "1.3.0",
+          "publishTimestamp": 1796626863,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": ">=0.2.2-rc.3"
+          }
+        },
+        {
+          "version": "1.2.2",
+          "publishTimestamp": 1796623892,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": ">=0.2.2-rc.3"
+          }
+        },
+        {
+          "version": "1.2.1",
+          "publishTimestamp": 1796614918,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": ">=0.2.2-rc.3"
+          }
+        },
+        {
+          "version": "1.2.0",
+          "publishTimestamp": 1796536263,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": ">=0.2.2-rc.3"
+          }
+        },
+        {
+          "version": "1.1.1",
+          "publishTimestamp": 1796525636,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": ">=0.2.2-rc.3"
+          }
+        },
+        {
+          "version": "1.1.0",
+          "publishTimestamp": 1796524620,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": ">=0.2.2-rc.3"
+          }
+        },
         {
           "version": "1.0.1",
           "publishTimestamp": 1796376081,

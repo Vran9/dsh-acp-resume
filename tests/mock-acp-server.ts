@@ -52,6 +52,13 @@
  *                        The mock keeps an in-memory session table: `new` registers
  *                        {cwd, prompts[]}, `load` reactivates a registered id,
  *                        and `prompt` appends the prompt text per session.
+ * - `MOCK_CLIENT_INFO_FILE` — if set, the path `initialize` writes the received
+ *                        `clientInfo` to (JSON, `null` when absent), so a test can
+ *                        assert what client identity the handshake announced.
+ * - `MOCK_REQUIRE_CLIENT_INFO` — if `1`, `initialize` refuses the handshake with
+ *                        `-32602` unless `clientInfo.name` is a non-blank string
+ *                        AND `clientInfo.version` is a string, reproducing the
+ *                        strictness of `@bytedance/doubao-cli` 2.39.2.
  * - `MOCK_NO_LOAD_CAPABILITY` — if `1`, `initialize` omits
  *                        `agentCapabilities.loadSession` (default advertises
  *                        `true`), so the client's load gate must refuse.
@@ -87,6 +94,12 @@
  * - `MOCK_ECHO_PROMPT` — if `1`, the answer is `echo:<this prompt's text>` (needs the session table, as MOCK_REMEMBER).
  * - `MOCK_ECHO_ARGV`   — if `1`, the answer is the JSON of `process.argv.slice(2)`
  *                        (the args the agent process was spawned with).
+ * - `MOCK_STORE_HOLD` — while this file exists, every MOCK_SESSION_STORE write is
+ *                        held after its file is opened and before it is written
+ *                        (touching `<hold>.held` once held), as a writer descheduled
+ *                        mid-write under load. With the atomic write below the hold
+ *                        sits on the private temp file, so the store itself is never
+ *                        seen truncated (D68).
  * - `MOCK_LOAD_READY` / `MOCK_LOAD_GO` — `session/load` touches READY, then
  *                        blocks until GO exists (a deterministic reconnect window).
  * - `MOCK_LOAD_REPLAY` — if `1`, `session/load` first streams the session's
@@ -123,7 +136,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { appendFileSync, existsSync, readFileSync, watch, writeFileSync } from 'node:fs'
+import { appendFileSync, closeSync, existsSync, openSync, readFileSync, renameSync, watch, writeFileSync, writeSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { Readable, Writable } from 'node:stream'
 import {
@@ -210,6 +223,33 @@ const NEWSESSION_GATE = process.env.MOCK_NEWSESSION_READY !== undefined && proce
   ? { ready: process.env.MOCK_NEWSESSION_READY, go: process.env.MOCK_NEWSESSION_GO }
   : undefined
 
+/**
+ * Write the session store atomically (D68): the data goes to a private temp
+ * file, then one rename replaces the store. Several mock processes of one pool
+ * share a store, and a process reads it once at startup (`loadTable`); a plain
+ * `writeFileSync` truncates the store before writing it, so a sibling starting
+ * at that moment read an empty file, failed `JSON.parse`, and exited before
+ * `initialize` — under parallel load, a role of a workflow failed at random.
+ * Concurrent writers can still overwrite each other's sessions (last rename
+ * wins; LESSONS §4.3); a reader never sees a torn file.
+ */
+function writeStore(path: string, data: string): void {
+  const tmp = `${path}.${process.pid}.tmp`
+  const fd = openSync(tmp, 'w')
+  try {
+    const hold = process.env.MOCK_STORE_HOLD
+    if (hold !== undefined && existsSync(hold)) {
+      writeFileSync(`${hold}.held`, 'held')
+      const pause = new Int32Array(new SharedArrayBuffer(4))
+      while (existsSync(hold)) Atomics.wait(pause, 0, 0, 20)
+    }
+    writeSync(fd, data)
+  } finally {
+    closeSync(fd)
+  }
+  renameSync(tmp, path)
+}
+
 function makeAgent() {
   // Pending cancel resolver for the HANG path: a `session/cancel` resolves the
   // prompt with `cancelled`.
@@ -234,7 +274,7 @@ function makeAgent() {
     return new Map(Object.entries(JSON.parse(readFileSync(STORE, 'utf8')) as Record<string, { cwd: string; prompts: string[] }>))
   }
   const saveTable = (table: Map<string, { cwd: string; prompts: string[] }>): void => {
-    if (STORE !== undefined) writeFileSync(STORE, JSON.stringify(Object.fromEntries(table)))
+    if (STORE !== undefined) writeStore(STORE, JSON.stringify(Object.fromEntries(table)))
   }
   const sessions = loadTable()
   const REMEMBER = process.env.MOCK_REMEMBER === '1'
@@ -245,6 +285,22 @@ function makeAgent() {
       if (CRASH_ON_INITIALIZE || switchOn('MOCK_CRASH_ON_INITIALIZE_FILE')) process.exit(11)
       if (process.env.MOCK_CLIENT_CAPABILITIES_FILE !== undefined) {
         writeFileSync(process.env.MOCK_CLIENT_CAPABILITIES_FILE, JSON.stringify(params.clientCapabilities ?? null))
+      }
+      if (process.env.MOCK_CLIENT_INFO_FILE !== undefined) {
+        writeFileSync(process.env.MOCK_CLIENT_INFO_FILE, JSON.stringify(params.clientInfo ?? null))
+      }
+      // Doubao-like strictness: an agent that validates the ACP `Implementation`
+      // shape. Probed against `@bytedance/doubao-cli` 2.39.2 (2026-12-07): the
+      // name must be a non-blank string, the version must be present as a string
+      // (an empty version is accepted, a missing/null/non-string one is not).
+      if (process.env.MOCK_REQUIRE_CLIENT_INFO === '1') {
+        const info = params.clientInfo as Record<string, unknown> | null | undefined
+        const usable = typeof info === 'object' && info !== null
+          && typeof info['name'] === 'string' && info['name'].trim() !== ''
+          && typeof info['version'] === 'string'
+        if (!usable) {
+          throw RequestError.invalidParams({}, 'Invalid params: Product name is required. Provide a non-empty clientInfo.name in initialize.')
+        }
       }
       const extraCaps = process.env.MOCK_AGENT_CAPABILITIES === undefined
         ? {}
@@ -295,6 +351,13 @@ function makeAgent() {
       const id = process.env.MOCK_SESSION_ID ?? randomUUID()
       sessions.set(id, { cwd: params.cwd, prompts: [] })
       saveTable(sessions)
+      if (process.env.MOCK_NEW_SESSION_RAW_UPDATE !== undefined) {
+        const parsed: unknown = JSON.parse(process.env.MOCK_NEW_SESSION_RAW_UPDATE)
+        const items: unknown[] = Array.isArray(parsed) ? parsed : [parsed]
+        for (const item of items) {
+          process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: id, update: item } })}\n`)
+        }
+      }
       return { sessionId: id, ...(process.env.MOCK_CONFIG_OPTIONS && { configOptions: JSON.parse(process.env.MOCK_CONFIG_OPTIONS) }) }
     },
     async loadSession(params: LoadSessionRequest, conn: AgentContext): Promise<LoadSessionResponse> {

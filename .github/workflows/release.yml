@@ -52,16 +52,18 @@ jobs:
 
       - run: npm install -g pnpm@11
 
-      # npm staged publishing:发布后版本元数据需数分钟传播;过早生成索引会拿不到新版本。
-      - name: 等待 npm 注册表传播
+      # npm staged publishing 是两段传播:版本元数据先到(能 `npm view`),tarball 晚 1–2 分钟才上 CDN。
+      # 索引生成器要下 tarball,只探元数据会在中间窗口拿到 404(v1.3.3 实测)。所以探 tarball 本身。
+      - name: 等待 npm 注册表传播(tarball 可下载)
         run: |
           ver="${GITHUB_REF_NAME#v}"
+          url="https://registry.npmjs.org/dsh-acp-resume/-/dsh-acp-resume-${ver}.tgz"
           for i in $(seq 1 40); do
-            if npm view "dsh-acp-resume@${ver}" version >/dev/null 2>&1; then
-              echo "registry 已可见 ${ver}"
+            if [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 "$url")" = "200" ]; then
+              echo "tarball 可下载 ${ver}"
               exit 0
             fi
-            echo "[$i] 尚未见 ${ver},30s 后重试"
+            echo "[$i] tarball 尚未就绪,30s 后重试"
             sleep 30
           done
           echo "等待超时:注册表仍未见 ${ver}"

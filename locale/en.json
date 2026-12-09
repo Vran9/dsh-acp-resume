@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Resumable ACP subagent",
-    "description": "Keep a persistent chat with an external ACP agent and reconnect via session/load after the process exits. Tested with three engines: kiro-cli, agy, and Codex; set command to use another ACP agent.",
+    "description": "Keep persistent resumable chats with external ACP agents, with Dispatcher mode, multi-team workflows, a sidebar timeline viewer, and a full-width monitor. Tested with kiro-cli, agy, and Codex; supports custom ACP CLIs.",
     "detail": "docs/detail.en.md"
   }
 }

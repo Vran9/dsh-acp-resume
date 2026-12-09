@@ -133,7 +133,7 @@ export function formatTurnTime(t: PanelTranslate, input: TimeSpanInput, now: num
   const end = input.endedAt ?? input.at
   if (end !== undefined && input.startedAt !== undefined) {
     if (!Number.isFinite(end) || !Number.isFinite(input.startedAt) || !Number.isFinite(now)) return t('noValue')
-    return `${formatHybridTime(t, end, now)} · ${formatSettledDuration(t, end - input.startedAt)}`
+    return `${formatHybridTime(t, end, now)} · ${formatSettledDuration(t, end - input.startedAt)}` // lint-allow: plain-text-dot (pure string time-span formatter)
   }
   if (end !== undefined) return formatHybridTime(t, end, now)
   if (input.startedAt !== undefined) return formatHybridTime(t, input.startedAt, now)

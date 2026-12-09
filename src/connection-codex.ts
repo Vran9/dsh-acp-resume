@@ -13,7 +13,8 @@
  * `item/<kind>/requestApproval` server requests are answered by the spec's
  * policy (`allow` → `accept`, `reject` → `decline`, `ask` → the host user via the
  * turn's permission resolver, see codex-approval.ts; no bridge and approvals
- * arriving outside a turn → `cancel`).
+ * arriving outside a turn → `cancel`), each in its method's reply shape
+ * (`{ decision }`, `{ permissions, scope }` for permissions grants, D92).
  * The streamed text observer sees every `agentMessage` delta of the in-flight
  * turn; the settled output is the `final_answer` item text when present, else
  * the concatenated deltas. Startup failures reject with the shared
@@ -31,6 +32,7 @@ import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { SubagentStopReason } from '@deepseek-ai/dsh-subagent'
 import type { SubprocessHandle, SubprocessOutcome } from '@deepseek-ai/dsh-subprocess'
+import { ACP_CLIENT_INFO } from './client-info.js'
 import {
   AcpConnectionError,
   AcpSteerUnsupportedError,
@@ -62,7 +64,7 @@ import {
 import { COMMAND_NOT_FOUND_GUIDANCE, isCommandNotFound } from './command-not-found.js'
 import { classifyFailure, type FailureKind } from './failure-class.js'
 import { acpStopReason, disposeAcpChild, type AcpRunSpec } from './run.js'
-import { isCodexApprovalMethod, resolveCodexApproval } from './codex-approval.js'
+import { isCodexApprovalMethod, resolveCodexApprovalResponse } from './codex-approval.js'
 import type { PermissionRequestResolver } from './permission-request.js'
 
 interface CodexConnectionSpec extends AcpRunSpec {
@@ -541,7 +543,7 @@ export function codexTurnEvent(notification: CodexNotification, seq: number, acc
       const used = finiteNum(last?.['totalTokens']) ?? finiteNum(total?.['totalTokens'])
       const size = finiteNum(usage['modelContextWindow'])
       if (used === undefined || size === undefined || size <= 0) return undefined
-      return { kind: 'usage', seq, used, size }
+      return { kind: 'usage', seq, usage: { kind: 'tokens', used, size } }
     }
     case 'thread/compacted': {
       const compactionId = acc?.compactionId ?? str(params['turnId']) ?? str(params['threadId']) ?? 'compaction'
@@ -778,8 +780,8 @@ export async function openCodexConnection(spec: CodexConnectionSpec, open: Codex
 
   const handleServerRequest = (requestId: unknown, method: string, params: Record<string, unknown>): void => {
     if (isCodexApprovalMethod(method)) {
-      void resolveCodexApproval(spec.permission, method, params, turn === undefined ? undefined : approvalSignal, approvalResolver)
-        .then(decision => { writeLine({ jsonrpc: '2.0', id: requestId, result: { decision } }) })
+      void resolveCodexApprovalResponse(spec.permission, method, params, turn === undefined ? undefined : approvalSignal, approvalResolver)
+        .then(result => { writeLine({ jsonrpc: '2.0', id: requestId, result }) })
         .catch(() => { /* child gone: nothing left to answer */ })
     } else {
       // Unknown server request: answer so the server never waits on us.
@@ -873,7 +875,7 @@ export async function openCodexConnection(spec: CodexConnectionSpec, open: Codex
   try {
     await Promise.race([
       (async (): Promise<void> => {
-        await request('initialize', { clientInfo: { name: 'dsh-acp-resume', version: '0.1.0' } })
+        await request('initialize', { clientInfo: ACP_CLIENT_INFO })
         notify('initialized')
         if (open.mode === 'usage' || open.mode === 'probe') {
           remoteThreadId = ''

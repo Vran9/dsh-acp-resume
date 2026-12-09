@@ -12,7 +12,7 @@ import type { BackendStatusSnapshot } from '../backend-status.ts'
 import type { FailureKind } from '../failure-class.ts'
 import type { LatestTurnSummary } from '../team-view.ts'
 import type { LoggedBlock } from '../turn-log.ts'
-import type { TurnPlan, TurnUsage } from '../turn-events.ts'
+import type { BlocksOmitted, TurnPlan, TurnUsage } from '../turn-events.ts'
 
 /**
  * One chat as `acpResume/list` returns it. Mirrors the host `PooledChatInfo`
@@ -52,10 +52,16 @@ export interface PanelChat {
   readonly role?: string
   /** Bound team id in this chat's ownerSessionId roster (D57); absent for standalone chats or older hosts. */
   readonly team?: string
+  /** Bound instance id for parallel instances of the same role (D90); absent for the default instance or older hosts. */
+  readonly instance?: string
   /** Latest settled turn summary projected from the cached turn log (D47); absent when no turn settled or with older hosts. */
   readonly latestTurn?: LatestTurnSummary
   /** The backend declared `session/delete` at its latest handshake (D54); absent means the remote-delete menu item stays hidden. */
   readonly remoteDelete?: 'supported'
+  /** Mid-turn steering capability of the chat's backend (D51/D85); absent with older hosts. */
+  readonly steer?: 'supported' | 'unsupported' | 'unknown'
+  /** Opened directly by the user from the right sidebar without main-model dispatch (D89); memory-only projection. */
+  readonly direct?: true
 }
 
 /** One backend's quota as the host reports it (D28; structural twin of the host `BackendUsage`). */
@@ -146,7 +152,8 @@ export type TabInfoHook = () => {
     readonly visible?: boolean
     readonly contentId: string
     readonly actions: {
-      openResource(address: string): void
+      openResource(address: string, options?: { readonly replaceTab?: boolean }): void
+      openTab?(kind: string, options?: { readonly replaceTab?: boolean }): void
       close(): void
     }
   }
@@ -198,6 +205,8 @@ export type FullEntry =
     /** The turn's ordered blocks as logged (D58): binary content replaced by references. */
     readonly blocks?: readonly LoggedBlock[]
     readonly blocksTruncated?: true
+    /** What the turn's bounds left out (D75): dropped blocks and tool calls kept without outputs; absent on older records. */
+    readonly blocksOmitted?: BlocksOmitted
     /** The turn's final plan and the latest usage report (D58 Step 4); absent when the agent sent neither. */
     readonly plan?: TurnPlan
     readonly usage?: TurnUsage
@@ -232,6 +241,16 @@ export interface ChatDetailInjected {
   readonly features: FeatureStore
   /** The data source for a chat; one per chatId, shared by the body and the chip title. */
   readonly sourceFor: (chatId: string) => DetailSource
+  /** Per-chat model/effort selector actions (moved from list cards into detail header in 1.3.0). */
+  readonly settings?: ChatSettingsActions
+  /** The DSH session hosting this right-sidebar detail tab (D44/D85); undefined outside a session seat. */
+  readonly currentSessionId?: string
+  /** Send a new message to an idle/released chat (auto-reconnect; D94 defaults to quiet `notifyOwner: false`, explicit `true` mounts an `acp-user-chat` sync job). */
+  readonly sendMessage?: (chatId: string, message: string, notifyOwner?: boolean) => Promise<{ readonly jobId?: string; readonly direct?: true }>
+  /** Queue a mid-turn steering instruction into a running turn (D85). */
+  readonly steerTurn?: (chatId: string, message: string) => Promise<{ readonly queued: boolean; readonly messageId?: string }>
+  /** Jump to the owning DSH conversation via `uiWorkspace.openSession(sessionId)` (D85). */
+  readonly openSession?: (sessionId: string) => void
   readonly close: (chatId: string) => Promise<void>
   readonly purge: (chatId: string, remote?: boolean) => Promise<{ readonly remote?: 'deleted' | 'already-gone' }>
 }
@@ -306,8 +325,25 @@ export interface ChatSettingsActions {
   change(chatId: string, field: 'model' | 'effort', value: string): Promise<void>
 }
 
+/** Options passed when starting a direct ACP chat from the sidebar (D89). */
+export interface StartChatOptions {
+  readonly backend?: string
+  readonly role?: string
+}
+
+/** Result returned by `acpResume/start` (D89). */
+export interface StartChatResult {
+  readonly chatId: string
+  readonly backend: string
+  readonly backendDisplay: string
+  readonly role?: string
+  readonly fallbackNotice?: string
+}
+
 export interface ChatsPanelInjected {
   readonly profileForms?: () => import('./ProfileSettings.tsx').ProfileForms | undefined
+  /** Low-weight outbound link at the bottom of Backend status jumping to `openBundle('dsh-acp-resume')` (1.2.2; never a header gear). */
+  readonly openSettingsLink?: () => void
   readonly settings?: ChatSettingsActions
   readonly features: FeatureStore
   readonly hooks: { readonly chats: Observable<ChatsSnapshot> }
@@ -316,6 +352,8 @@ export interface ChatsPanelInjected {
   readonly workflowsFor?: (poll: boolean) => Observable<WorkflowsSnapshot>
   /** The DSH session viewing the panel (the seat's `inject` sessionId); `undefined` when none is on screen. */
   readonly currentSessionId: string | undefined
+  /** Open a new direct ACP chat from the right sidebar without going through the main model (D89). */
+  readonly startChat?: (options?: StartChatOptions) => Promise<StartChatResult>
   /** Fetch now; the result arrives through `chats`. */
   readonly refresh: () => void
   /** Release the chat's process (record kept); rejects with the failure text. */

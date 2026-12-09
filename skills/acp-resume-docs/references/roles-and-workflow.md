@@ -16,6 +16,17 @@
 
 同一工作区共享蓝图；每个 DSH 主会话有独立的花名册，记录角色对应的 chatId。修改蓝图后要让某个既有绑定采用新配置，可以按 role 关闭并解除绑定，下次派工重新供给。按 chatId 释放只关进程，后续仍可恢复。角色不能彼此直接交谈，跨角色发现由调度者转发。
 
+### 运行时指定工作区
+
+按角色派工时，send 可以带 `cwd`（绝对路径），让这个角色在本会话里第一次建会话时就在该目录工作，不必把每个任务目录写进蓝图。之后续聊、释放后重连都留在这个目录。
+
+- 角色还没有会话：用传入的目录建会话，替代蓝图里的 cwd。
+- 角色已有会话、目录相同：正常发送。`/a/` 与 `/a` 视为同一目录；符号链接按字面比较。
+- 角色已有会话、目录不同：报错并写出两个路径，什么都不发送。要换目录，先按 role 关闭（会解除绑定），下次带新 cwd 派工即可。
+- 不传：与以前一样用蓝图里的 cwd。
+- 按 chatId 发送不接受 cwd：会话建立时目录就固定了，换目录需要新建会话。
+- 工作流：`acp_workflow` 也可带一个 cwd，整次运行的每个角色（含合并角色）都按上面的规则使用它；已在别的目录工作的角色在它那一步失败，其余成员照常。暂不支持每个步骤各自一个目录。
+
 ### 面板上能看到团队里谁在做什么
 
 本会话已入花名册的角色会自动出现在右侧栏 **ACP 会话 → 团队派工** 区块（无需额外配置、不新增文件或轮询），按「进行中 → 出错 → 已取消 → 已完成 → 等待派工」排序展示每张角色卡的最新任务与回执摘要，点击整卡直达该角色的详情页签，释放或删除在卡片右上角 `⋯` 菜单操作；已归入团队的角色不会在下方「其他活跃会话」或「已释放」中重复出现。
@@ -39,3 +50,11 @@ templates 中每项需要唯一的非空 name、非空 steps；description 可�
 - 角色功能默认开，模板功能默认关。开启 workflow 还须开启 roles。直接调用能显示工作流进度卡；侧栏按 owner 展示运行和最近五次历史。运行结束后花名册里的角色会话仍可续聊。
 
 看到 unknown role、invalid 或 pass chatId instead 时，先从调用会话的实际工作目录找文件，再查名字及所属主会话。详见[排错](troubleshooting.md)。
+
+## 人工确认门控（step.ask）
+
+步骤可声明 `ask: auto` 或 `ask: required`（也可写成带 `title` / `text` / `options` / `recommend` / `allowFreeText` 的对象）。`auto` 仅当该步输出包含合法 ask 对象时挂起，`required` 总是挂起（输出未带 ask 时用最小兜底）。挂起时 `acp_workflow` 返回 `status: "suspended"` 与 `pendingAsk`（`runId` / `gateId` / 问题内容），检查点原子写入 `workflows/checkpoints/<runId>.json`，进程重启后仍可恢复。
+
+- 恢复用 `acp_workflow_resume(runId, gateId, action)`：`approve`（可带 `choice` / `text`，答案以 `{stepId_answer}` 注入后续步骤）、`reject`（结束运行）、`rerun`（重跑该步）。
+- 通用返工用 `action: "rework"` 加 `targetStep` 与原因：从目标步截断已完成结果、`attempts[step]` 递增、把原因注入该步 prompt，只重跑该步及下游。
+- 挂起、恢复与返工都会在事件总线发出 `workflow.suspended` / `workflow.resumed` / `workflow.rework`；`workflow.started` 携带全量 `plan`，面板据此显示尚未执行的步骤。

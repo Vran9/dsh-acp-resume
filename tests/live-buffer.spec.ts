@@ -84,7 +84,7 @@ it('carries the ordered blocks, plan and usage, and joins every text block into 
     { kind: 'tool_update', toolCallId: 't1', patch: { status: 'completed' } },
     { kind: 'text', text: '再说' },
     { kind: 'plan', plan: { type: 'items', entries: [{ content: 'a', status: 'in_progress' }] } },
-    { kind: 'usage', used: 3, size: 10 },
+    { kind: 'usage', usage: { kind: 'tokens', used: 3, size: 10 } },
   ]) timeline.apply({ seq: ++seq, ...event } as TurnEvent)
   const s = new LiveBuffer(timeline, () => {}).subscribe()
   const frame = (await s.frames[Symbol.asyncIterator]().next()).value
@@ -97,7 +97,7 @@ it('carries the ordered blocks, plan and usage, and joins every text block into 
       { kind: 'text', text: '再说' },
     ],
     plan: { type: 'items', entries: [{ content: 'a', status: 'in_progress' }] },
-    usage: { used: 3, size: 10 },
+    usage: { kind: 'tokens', used: 3, size: 10 },
   })
   s.close()
 })
