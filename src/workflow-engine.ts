@@ -659,6 +659,14 @@ function configuredOptions(
     .filter(option => option.trim() !== '')
 }
 
+function mergeAskAbout(configAbout: string, sourceAbout: string): string {
+  if (configAbout === '') return sourceAbout
+  if (sourceAbout === '') return configAbout
+  if (sourceAbout.includes(configAbout)) return sourceAbout
+  if (configAbout.includes(sourceAbout)) return configAbout
+  return `${configAbout}\n${sourceAbout}`
+}
+
 function normalizeAsk(
   value: unknown,
   step: Step,
@@ -692,11 +700,11 @@ function normalizeAsk(
   const allowFreeText = typeof source['allowFreeText'] === 'boolean'
     ? source['allowFreeText']
     : (config.allowFreeText ?? false)
-  const rawAbout = typeof source['about'] === 'string' && source['about'].trim() !== ''
-    ? source['about']
-    : config.about !== undefined
-      ? fillTemplate(config.about, params, done, answers)
-      : ''
+  const sourceAbout = typeof source['about'] === 'string' ? source['about'].trim() : ''
+  const configAbout = config.about !== undefined ? fillTemplate(config.about, params, done, answers).trim() : ''
+  // Config about carries routing markers such as gate=delivery. An expert's
+  // about is useful context, but it must never replace the marker.
+  const rawAbout = mergeAskAbout(configAbout, sourceAbout)
   const rawKey = typeof source['key'] === 'string' && source['key'].trim() !== ''
     ? source['key'].trim()
     : config.key !== undefined

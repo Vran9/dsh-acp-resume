@@ -97,6 +97,14 @@ templates:
           resume: step
       - id: after
         parallel: [worker]
+  - name: about_merge
+    steps:
+      - id: gate
+        parallel: [worker]
+        ask:
+          policy: required
+          options: [yes, no]
+          about: "gate=delivery"
 `
 
 const templates = parseTeamConfig(TEAM, '/ws').templates
@@ -206,6 +214,14 @@ describe('workflow ask boundaries', () => {
       allowFreeText: true,
     })
     expect(suspended.pendingAsk?.text).toContain('plain result')
+  })
+
+  it('keeps the configured routing about when the expert also writes one', async () => {
+    const ask = JSON.stringify({ ask: { title: 'AI title', text: 'AI text', about: 'expert note' } })
+    const suspended = await runWorkflow(pool({ worker: [ask] }), template('about_merge'), {}, CONTEXT, new AbortController().signal)
+    expect(suspended.status).toBe('suspended')
+    expect(suspended.pendingAsk?.title).toBe('AI title')
+    expect(suspended.pendingAsk?.about).toBe('gate=delivery\nexpert note')
   })
 
   it('fail_fast stops after a failed member instead of carrying on', async () => {
