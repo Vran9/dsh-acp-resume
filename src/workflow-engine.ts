@@ -623,9 +623,13 @@ async function askForStep(
   }
   if (config.policy === 'auto') return undefined
   // Only a step that must stop reaches here; let the configured role write the
-  // card before falling back to a short generic sentence.
-  const generated = await askFromModel(send, outcome.result, step, config, params, done, answers, runMeta, runId, now)
-  if (generated !== undefined) return generated
+  // card before falling back to a short generic sentence. An explicit
+  // title+text in the template wins over the summarizer.
+  const configuredCopy = (config.title ?? '').trim() !== '' && (config.text ?? '').trim() !== ''
+  if (!configuredCopy) {
+    const generated = await askFromModel(send, outcome.result, step, config, params, done, answers, runMeta, runId, now)
+    if (generated !== undefined) return generated
+  }
   return synthesizeAsk(outcome.result, step, config, params, done, answers, runMeta, runId, now)
 }
 
