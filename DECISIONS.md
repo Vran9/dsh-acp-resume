@@ -2050,3 +2050,14 @@ D91 核查时记下:本机 `codex-cli 0.170.0` 的 `generate-ts` 中这个请求
 - 9 个受影响套件全绿（`check-client-style.spec.ts` 3/3、`job-wait-gate.spec.ts` 16/16、`dispatcher-preset.spec.ts` 17/17、`d85-panel-chat.spec.ts` 7/7、`d89-direct-chat-host.spec.ts` 6/6、`d93-direct-chat-audit-host.spec.ts` 3/3、`d85-composer.spec.tsx` 4/4、`d89-direct-chat-client.spec.tsx` 7/7、`client.spec.tsx` 263/263；注：`d85-panel-chat.spec.ts` 首跑 1 处测试夹具因释放重连生成 `fresh-session` 事件+轮记录共 2 条，修正断言后定向复跑绿）。
 - 三组变异全确认必红并还原：① `shouldNotify` 改回 `notifyOwner ?? true`（默认误挂 job）→ 红（`expected { jobId: 'acp-user-chat-test1' } to deeply equal { direct: true }`）；② 勾选后 `kind` 改回 `'acp-chat'` → 红（`expected { jobId: 'acp-chat-test1' } to deeply equal { jobId: 'acp-user-chat-test1' }`）；③ `runTurnAsJob` 去掉 `leadingNotice` → 红（`chunks[0]` 丢失非派工边界提示）。
 - `ego-browser` 416px 实载 DSH CSS + `ui-primitives` 截取输入框同步开关关/开两态，首版目视发现勾选态因文案略长导致复选框换行跳动，收短提示文案并取消加粗后复截确认关/开两态同一基线（`hintTop === labelTop === 481px`）、零横滚溢出。全量测试基线 1128 → 1129。
+
+## D95 steer 双队列与结果契约（2026-12-05 实现，2026-12-09 合并上游后补记，1.9.0）
+
+**背景**：`acp_chat_steer` 原先只有单一的「在途插话」语义。上游 1.8.0 合入后，`AcpSteerResult` 与面板同处一条路径（D85/D94 的侧栏插话），需要明确队列语义与回执字段，避免把 `queue` 字段当成回归。
+
+**决策**：
+1. `acp_chat_steer` 与 `AcpConnection.steer` 增加可选 `queue`：`steering`（默认，当前步边界生效）与 `followUp`（本轮结束后继续；kiro `_session/steering` 带 `queue: 'followUp'`，其他后端不支持时抛 `AcpSteerUnsupportedError`）。
+2. `AcpSteerResult` 增加可选 `queue` 字段回填实际生效的队列；面板 Remote `steer` 仍只回 `queued` / `messageId`（旧客户端兼容），`pool.steer` 回执携带 `queue`，`tests/connection.spec.ts`、`tests/pool.spec.ts`、`tests/d85-panel-chat.spec.ts` 的断言随之包含该字段。
+3. 合并上游时 `pool.steer` 同时保留上游的 `timeline.recordSteer` + `buffer.touch()`：插话文本在实时流与轮日志中可见，且不改变注册表。
+
+**验证**：`tests/steer.spec.ts` 9 例、`connection.spec.ts` 73 例、`pool.spec.ts` 111 例、`d85-panel-chat.spec.ts` 7 例全绿（Windows 下 2 例 `chmod` 只读目录用例与 2 例 POSIX 路径断言用例为平台性失败，基线同样红）。合并后全量基线 1142。

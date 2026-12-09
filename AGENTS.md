@@ -144,6 +144,7 @@ pnpm test        # vitest run;pnpm 依赖预检失败时直接 ./node_modules/.b
 
 
 
+- Windows 本机运行有 4 例平台性失败(`pool.spec.ts` 的 2 例 `chmod` 只读目录模拟、`team.spec.ts` 的 2 例 POSIX 路径断言),在基线提交上同样红,不属回归;CI(Linux)仍应全绿。
 - D8 豁免已恢复为条件运行:官方 checkout(默认按 `~/Developer/open-source-projects/deepseek-harness` 探测,可用环境变量 `DSH_OFFICIAL_CHECKOUT` 覆盖)在场时全绿、`pnpm test` 退出码 0;缺席时该 24 例自动跳过,其余仍须全绿。
 - 测试同时验证 lib/ 与源码行为前先 `pnpm build`,保证 lib/ 不是陈旧产物。
 

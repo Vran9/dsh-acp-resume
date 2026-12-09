@@ -50,3 +50,11 @@ templates 中每项需要唯一的非空 name、非空 steps；description 可�
 - 角色功能默认开，模板功能默认关。开启 workflow 还须开启 roles。直接调用能显示工作流进度卡；侧栏按 owner 展示运行和最近五次历史。运行结束后花名册里的角色会话仍可续聊。
 
 看到 unknown role、invalid 或 pass chatId instead 时，先从调用会话的实际工作目录找文件，再查名字及所属主会话。详见[排错](troubleshooting.md)。
+
+## 人工确认门控（step.ask）
+
+步骤可声明 `ask: auto` 或 `ask: required`（也可写成带 `title` / `text` / `options` / `recommend` / `allowFreeText` 的对象）。`auto` 仅当该步输出包含合法 ask 对象时挂起，`required` 总是挂起（输出未带 ask 时用最小兜底）。挂起时 `acp_workflow` 返回 `status: "suspended"` 与 `pendingAsk`（`runId` / `gateId` / 问题内容），检查点原子写入 `workflows/checkpoints/<runId>.json`，进程重启后仍可恢复。
+
+- 恢复用 `acp_workflow_resume(runId, gateId, action)`：`approve`（可带 `choice` / `text`，答案以 `{stepId_answer}` 注入后续步骤）、`reject`（结束运行）、`rerun`（重跑该步）。
+- 通用返工用 `action: "rework"` 加 `targetStep` 与原因：从目标步截断已完成结果、`attempts[step]` 递增、把原因注入该步 prompt，只重跑该步及下游。
+- 挂起、恢复与返工都会在事件总线发出 `workflow.suspended` / `workflow.resumed` / `workflow.rework`；`workflow.started` 携带全量 `plan`，面板据此显示尚未执行的步骤。
