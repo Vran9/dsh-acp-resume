@@ -113,6 +113,13 @@ export interface AskConfig {
   readonly expect?: AskExpectation
   /** Resume at this step (re-run it with the answer) instead of the next one. */
   readonly resume?: 'next' | 'step'
+  /**
+   * Role that writes the ask when the step output has none. The engine sends it
+   * the step output and expects one JSON object `{"ask":{"title","text"}}`, so
+   * the confirmation copy is always written by a model, never assembled by
+   * string rules in this engine.
+   */
+  readonly summarize?: string
 }
 
 /** Step ask declaration: shorthand policy or full AskConfig object. */
@@ -544,7 +551,7 @@ function step(raw: Record<string, unknown>, at: string, roles: ReadonlySet<strin
 function askPolicy(value: unknown, at: string): StepAsk | undefined {
   if (value === undefined || value === null) return undefined
   if (typeof value === 'string') return askPolicyName(value, at)
-  const raw = record(value, at, ['policy', 'title', 'text', 'options', 'recommend', 'allowFreeText', 'about', 'key', 'when', 'expect', 'resume'])
+  const raw = record(value, at, ['policy', 'title', 'text', 'options', 'recommend', 'allowFreeText', 'about', 'key', 'when', 'expect', 'resume', 'summarize'])
   const policy = askPolicyName(str(raw['policy'], `${at}.policy`, true) as string, `${at}.policy`)
   const title = str(raw['title'], `${at}.title`)
   const text = str(raw['text'], `${at}.text`)
@@ -570,6 +577,7 @@ function askPolicy(value: unknown, at: string): StepAsk | undefined {
   }
   const when = askCondition(raw['when'], `${at}.when`)
   const expect = askExpectation(raw['expect'], `${at}.expect`)
+  const summarize = str(raw['summarize'], `${at}.summarize`)
   let resume: 'next' | 'step' | undefined
   if (raw['resume'] !== undefined && raw['resume'] !== null) {
     const value = str(raw['resume'], `${at}.resume`, true) as string
@@ -588,6 +596,7 @@ function askPolicy(value: unknown, at: string): StepAsk | undefined {
     ...(when === undefined ? {} : { when }),
     ...(expect === undefined ? {} : { expect }),
     ...(resume === undefined ? {} : { resume }),
+    ...(summarize === undefined ? {} : { summarize }),
   }
 }
 

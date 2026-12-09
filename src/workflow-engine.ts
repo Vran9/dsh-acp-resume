@@ -306,6 +306,16 @@ export async function runWorkflow(
     contained(() => observer.stepStart?.(step.id, step.title))
     const notices = new Map<string, string>()
     const send = observedSend(pool, observer, context, signal, permissionResolver, notices, options.cwd)
+    // A summarizer turn is not a pipeline member, so it sends directly instead
+    // of going through observedSend and adding a phantom node to the run.
+    const askSend: StepSend = (role, _stepId, prompt) => pool.sendByRole(
+      role,
+      prompt,
+      context,
+      signal,
+      permissionResolver === undefined ? {} : { permissionResolver },
+      options.cwd === undefined ? {} : { cwd: options.cwd },
+    )
     const outcome = await runStep(send, step, params, done, answers, rework, step.id)
     const report = memberReport(step, outcome, notices)
     if (outcome.result !== undefined) {
@@ -318,7 +328,7 @@ export async function runWorkflow(
     if (step.onError === 'fail_fast' && outcome.failedMember === true) {
       return stop('failed', `step ${step.id}: one or more roles failed`)
     }
-    const ask = askForStep(step, outcome, params, done, answers, runMeta, runId, now)
+    const ask = await askForStep(askSend, step, outcome, params, done, answers, runMeta, runId, now)
     if (ask !== undefined) {
       // `resume: step` re-runs the gate itself so its role sees the answer.
       const rerunStep = askConfigOf(step).resume === 'step' && done.at(-1)?.id === step.id
@@ -582,7 +592,8 @@ function expectationFailure(expectation: AskExpectation, result: StepResult): st
 }
 
 /** Return a pending ask for a step, or undefined to continue. */
-function askForStep(
+async function askForStep(
+  send: StepSend,
   step: Step,
   outcome: { readonly result?: StepResult; readonly fatal?: string },
   params: Readonly<Record<string, string>>,
@@ -591,7 +602,7 @@ function askForStep(
   runMeta: Readonly<Record<string, unknown>>,
   runId: string,
   now: () => number,
-): PendingAsk | undefined {
+): Promise<PendingAsk | undefined> {
   const config = askConfigOf(step)
   if (config.policy === 'never' || outcome.result === undefined) return undefined
   if (config.when !== undefined && !conditionMet(config.when, done)) return undefined
@@ -600,6 +611,8 @@ function askForStep(
   if (config.expect !== undefined) {
     const failed = expectationFailure(config.expect, outcome.result)
     if (failed !== undefined) {
+      const generated = await askFromModel(send, outcome.result, step, config, params, done, answers, runMeta, runId, now)
+      if (generated !== undefined) return generated
       return synthesizeAsk(outcome.result, step, {
         ...config,
         title: config.title ?? '需要补充信息',
@@ -609,7 +622,51 @@ function askForStep(
     }
   }
   if (config.policy === 'auto') return undefined
+  // Only a step that must stop reaches here; let the configured role write the
+  // card before falling back to a short generic sentence.
+  const generated = await askFromModel(send, outcome.result, step, config, params, done, answers, runMeta, runId, now)
+  if (generated !== undefined) return generated
   return synthesizeAsk(outcome.result, step, config, params, done, answers, runMeta, runId, now)
+}
+
+/**
+ * Ask the configured role to write the confirmation card from the step output.
+ * The engine only parses the contracted JSON object; the copy itself is the
+ * model's, so no string rules decide what the operator reads.
+ */
+async function askFromModel(
+  send: StepSend,
+  result: StepResult,
+  step: Step,
+  config: AskConfig,
+  params: Readonly<Record<string, string>>,
+  done: readonly StepResult[],
+  answers: Readonly<Record<string, string>>,
+  runMeta: Readonly<Record<string, unknown>>,
+  runId: string,
+  now: () => number,
+): Promise<PendingAsk | undefined> {
+  const role = config.summarize
+  if (role === undefined || role.trim() === '') return undefined
+  const prompt = [
+    '请基于下面的步骤输出，写一张人工确认卡。只输出一个 JSON 对象，不要输出任何其他文字：',
+    '{"ask":{"title":"...","text":"..."}}',
+    '要求：title 不超过 30 字，说清要确认的动作、设备和对象；text 用 2–4 句自然语言，说清已完成什么、关键结论、对业务的影响，以及确认和取消分别会发生什么。',
+    '总结必须由你重新组织：不要复制原始输出，不要出现 ### 标题、角色名、JSON、日志或代码块。',
+    '',
+    '当前步骤输出：',
+    renderStep(result),
+  ].join('\n')
+  try {
+    const sent = await send(role, step.id, prompt, step.meta)
+    if (turnError(sent) !== undefined) return undefined
+    const value = parseJsonObject(sent.output)
+    if (value === undefined) return undefined
+    const candidate = value['ask'] ?? value['pendingAsk']
+    return normalizeAsk(candidate, step, config, params, done, answers, runMeta, runId, now)
+  } catch {
+    return undefined
+  }
 }
 
 function askMeta(step: Step, runMeta: Readonly<Record<string, unknown>>): Readonly<Record<string, unknown>> {
@@ -638,11 +695,14 @@ function extractAsk(
     texts.push(result.result)
   }
   for (const text of texts) {
-    const value = parseJsonObject(text)
-    if (value === undefined) continue
-    const candidate = value['ask'] ?? value['pendingAsk']
-    const ask = normalizeAsk(candidate, step, config, params, done, answers, runMeta, runId, now)
-    if (ask !== undefined) return ask
+    // An expert often wraps its answer in prose or several JSON blocks. Scan
+    // every balanced object instead of only the first-to-last brace span,
+    // otherwise a valid trailing {"ask": ...} is thrown away with the prose.
+    for (const value of jsonObjectCandidates(text)) {
+      const candidate = value['ask'] ?? value['pendingAsk']
+      const ask = normalizeAsk(candidate, step, config, params, done, answers, runMeta, runId, now)
+      if (ask !== undefined) return ask
+    }
   }
   return undefined
 }
@@ -738,19 +798,24 @@ function synthesizeAsk(
   now: () => number,
 ): PendingAsk {
   const filledTitle = config.title !== undefined ? fillTemplate(config.title, params, done, answers) : ''
-  const summary = summarizeStepResult(result) || plainStepSummary(renderStep(result))
+  // The summary field is written by the expert (AI), so the engine only passes
+  // it through. When the output carries none, keep the card short rather than
+  // dumping the rendered step report or running string heuristics on it.
+  const summary = stepResultSummary(result)
   const summaryLine = summary.split(/\r?\n/).map(line => line.trim()).find(line => line !== '') ?? ''
   const title = filledTitle.trim() !== ''
     ? filledTitle
     : summaryLine !== ''
-      ? clip(`请确认：${summaryLine}`, 80)
+      ? clipAtSentence(`请确认：${summaryLine}`, 80)
       : step.title === undefined || step.title.trim() === ''
         ? `需要你确认：${step.id}`
         : `需要你确认：${step.title.trim()}`
   const filledText = config.text !== undefined ? fillTemplate(config.text, params, done, answers) : ''
   const text = filledText.trim() !== ''
     ? filledText
-    : `“${step.title?.trim() || step.id}”已完成。请确认是否继续。\n\n${summary || clip(renderStep(result), 400)}`
+    : summary !== ''
+      ? summary
+      : `“${step.title?.trim() || step.id}”已完成，请确认是否继续。`
   const customOptions = configuredOptions(config, params, done, answers)
   const options = customOptions.length > 0 ? customOptions : ['继续执行', '终止流程']
   const recommend = Math.min(config.recommend ?? 0, Math.max(0, options.length - 1))
@@ -774,76 +839,24 @@ function synthesizeAsk(
 }
 
 /**
- * Pick the human summary out of a step result instead of dumping the raw
- * rendered report (which starts with "### Step ..." and may embed JSON).
- * Prefer summary/findings/missing_data, then a plain first paragraph.
+ * Pass through the summary the expert wrote in its contracted JSON output.
+ * This is deliberately not a text parser: when the output has no summary
+ * field, callers either use a configured summarizer role or show a short
+ * fallback, rather than guessing which part of the raw report is meaningful.
  */
-function summarizeStepResult(result: StepResult): string {
-  const texts: string[] = []
-  if ('results' in result) {
-    for (const value of Object.values(result.results)) if (typeof value === 'string') texts.push(value)
-  } else if ('result' in result) {
-    texts.push(result.result)
-  }
-  for (const text of texts) {
+function stepResultSummary(result: StepResult): string {
+  for (const text of stepOutputTexts(result)) {
     const value = parseJsonObject(text)
     if (value === undefined) continue
-    const lines: string[] = []
-    const seen = new Set<string>()
-    const push = (line: string): void => {
-      const trimmed = line.trim()
-      if (trimmed === '' || seen.has(trimmed)) return
-      seen.add(trimmed)
-      lines.push(trimmed)
-    }
-    appendResultSummary(value, push)
+    const summary = typeof value['summary'] === 'string' ? value['summary'].trim() : ''
+    if (summary !== '') return clipAtSentence(summary, 600)
     const output = value['output']
     if (typeof output === 'object' && output !== null && !Array.isArray(output)) {
-      appendResultSummary(output as Record<string, unknown>, push)
+      const nested = (output as Record<string, unknown>)['summary']
+      if (typeof nested === 'string' && nested.trim() !== '') return clipAtSentence(nested.trim(), 600)
     }
-    if (lines.length > 0) return clip(lines.join('\n'), 600)
   }
   return ''
-}
-
-function appendResultSummary(value: Record<string, unknown>, push: (line: string) => void): void {
-  const summary = typeof value['summary'] === 'string' ? value['summary'] : ''
-  if (summary.trim() !== '') push(summary)
-  const findings = Array.isArray(value['findings']) ? value['findings'] : []
-  for (const finding of findings.slice(0, 2)) {
-    if (typeof finding !== 'object' || finding === null) continue
-    const item = finding as Record<string, unknown>
-    const title = typeof item['title'] === 'string' ? item['title'] : ''
-    const detail = typeof item['detail'] === 'string' ? item['detail'] : ''
-    if (title.trim() !== '' || detail.trim() !== '') {
-      push(detail.trim() !== '' ? `${title.trim()}：${detail.trim()}` : title)
-    }
-  }
-  const missing = Array.isArray(value['missing_data']) ? value['missing_data'] : []
-  for (const item of missing.slice(0, 2)) {
-    if (typeof item === 'string' && item.trim() !== '') push(`缺口：${item}`)
-  }
-  if (value['summary'] === undefined) {
-    const verdict = typeof value['verdict'] === 'string' ? value['verdict'] : ''
-    const status = typeof value['status'] === 'string' ? value['status'] : ''
-    if (verdict.trim() !== '') push(`结论：${verdict}`)
-    else if (status.trim() !== '') push(`状态：${status}`)
-  }
-}
-
-function plainStepSummary(text: string): string {
-  const lines = text
-    .replace(/```[\s\S]*?```/g, ' ')
-    .split(/\r?\n/)
-    .map(line => line.trim())
-    .filter(line => {
-      if (line === '') return false
-      if (line.startsWith('{') || line.startsWith('}') || line.startsWith('[') || line.startsWith(']')) return false
-      if (line.startsWith('"')) return false
-      if (line.startsWith('###') || line.startsWith('####')) return false
-      return true
-    })
-  return clip(lines.slice(0, 3).join('\n'), 400)
 }
 
 function parseJsonObject(text: string): Record<string, unknown> | undefined {
@@ -866,7 +879,58 @@ function parseJsonObject(text: string): Record<string, unknown> | undefined {
   return undefined
 }
 
-function clip(text: string, limit: number): string {
+/** Clip at a sentence or line boundary so a summary never ends mid-word. */
+function clipAtSentence(text: string, limit: number): string {
   const chars = Array.from(text)
-  return chars.length <= limit ? text : `${chars.slice(0, limit).join('')}…`
+  if (chars.length <= limit) return text
+  const head = chars.slice(0, limit).join('')
+  const cut = Math.max(
+    head.lastIndexOf('。'),
+    head.lastIndexOf('！'),
+    head.lastIndexOf('？'),
+    head.lastIndexOf('.'),
+    head.lastIndexOf('\n'),
+  )
+  if (cut >= Math.floor(limit / 2)) return head.slice(0, cut + 1).trim()
+  return `${head.trim()}…`
+}
+
+/** Every balanced JSON object in text, in order, ignoring braces inside strings. */
+function jsonObjectCandidates(text: string): Record<string, unknown>[] {
+  const found: Record<string, unknown>[] = []
+  for (let start = text.indexOf('{'); start >= 0; start = text.indexOf('{', start + 1)) {
+    let depth = 0
+    let inString = false
+    let escaped = false
+    for (let i = start; i < text.length; i += 1) {
+      const ch = text[i]
+      if (inString) {
+        if (escaped) escaped = false
+        else if (ch === '\\') escaped = true
+        else if (ch === '"') inString = false
+        continue
+      }
+      if (ch === '"') {
+        inString = true
+        continue
+      }
+      if (ch === '{') {
+        depth += 1
+      } else if (ch === '}') {
+        depth -= 1
+        if (depth === 0) {
+          try {
+            const value: unknown = JSON.parse(text.slice(start, i + 1))
+            if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
+              found.push(value as Record<string, unknown>)
+            }
+          } catch {
+            /* not JSON; keep scanning */
+          }
+          break
+        }
+      }
+    }
+  }
+  return found
 }

@@ -105,6 +105,14 @@ templates:
           policy: required
           options: [yes, no]
           about: "gate=delivery"
+  - name: summarize
+    steps:
+      - id: gate
+        parallel: [worker]
+        ask:
+          policy: required
+          options: [yes, no]
+          summarize: worker
 `
 
 const templates = parseTeamConfig(TEAM, '/ws').templates
@@ -213,26 +221,59 @@ describe('workflow ask boundaries', () => {
       options: ['继续执行', '终止流程'],
       allowFreeText: true,
     })
-    expect(suspended.pendingAsk?.text).toContain('plain result')
+    // The raw step output is never copied into the card.
+    expect(suspended.pendingAsk?.text).toBe('“first”已完成，请确认是否继续。')
   })
 
-  it('summarizes a JSON step result instead of dumping the rendered report', async () => {
+  it('passes through the summary field the expert wrote', async () => {
     const output = JSON.stringify({
       schema_version: 1,
       summary: 'TAR 策略已生成：1 条 alert 规则，目标 TAR V0200R0800C00B20261130。',
-      findings: [
-        { title: '覆盖复核', detail: '规则覆盖 /solr/demo/select 的 JNDI 载荷。' },
-        { title: '风险', detail: '仅告警，不下发阻断。' },
-      ],
-      missing_data: ['未验证真实流量命中'],
+      findings: [{ title: '覆盖复核', detail: '规则覆盖 /solr/demo/select 的 JNDI 载荷。' }],
     })
     const suspended = await runWorkflow(pool({ worker: [output] }), template('gated'), { target: 'T' }, CONTEXT, new AbortController().signal)
     expect(suspended.status).toBe('suspended')
     expect(suspended.pendingAsk?.title).toContain('TAR 策略已生成')
-    expect(suspended.pendingAsk?.text).toContain('1 条 alert 规则')
-    expect(suspended.pendingAsk?.text).toContain('覆盖复核')
-    expect(suspended.pendingAsk?.text).not.toContain('schema_version')
-    expect(suspended.pendingAsk?.text).not.toContain('### Step')
+    expect(suspended.pendingAsk?.text).toBe('TAR 策略已生成：1 条 alert 规则，目标 TAR V0200R0800C00B20261130。')
+  })
+
+  it('finds an ask that follows prose and another JSON block', async () => {
+    const output = [
+      '静态覆盖分析完成，结论如下。',
+      '{"schema_version":1,"summary":"3 条规则覆盖 /solr/demo/select。"}',
+      '最终结论：{"ask":{"title":"确认下发 TAR 策略","text":"目标 TAR V0200R0800C00B20261130，共 3 条规则；确认后立即下发。","options":["确认下发","取消"]}}',
+    ].join('\n')
+    const suspended = await runWorkflow(pool({ worker: [output] }), template('gated'), { target: 'T' }, CONTEXT, new AbortController().signal)
+    expect(suspended.status).toBe('suspended')
+    expect(suspended.pendingAsk).toMatchObject({
+      title: '确认下发 TAR 策略',
+      text: '目标 TAR V0200R0800C00B20261130，共 3 条规则；确认后立即下发。',
+    })
+  })
+
+  it('asks the configured summarizer role to write the card when the step has no ask', async () => {
+    const stepOutput = '{"summary":"3 条规则覆盖 /solr/demo/select。"}'
+    const askOutput = JSON.stringify({
+      ask: { title: '确认下发 TAR 策略', text: '目标 TAR V0200R0800C00B20261130，共 3 条规则；确认后立即下发。' },
+    })
+    const fake = pool({ worker: [stepOutput, askOutput] })
+    const suspended = await runWorkflow(fake, template('summarize'), {}, CONTEXT, new AbortController().signal)
+    expect(suspended.status).toBe('suspended')
+    expect(suspended.pendingAsk).toMatchObject({
+      title: '确认下发 TAR 策略',
+      text: '目标 TAR V0200R0800C00B20261130，共 3 条规则；确认后立即下发。',
+    })
+    const prompts = fake.prompts.get('worker') ?? []
+    expect(prompts).toHaveLength(2)
+    expect(prompts[1]).toContain('只输出一个 JSON 对象')
+    expect(prompts[1]).toContain('当前步骤输出')
+  })
+
+  it('never dumps the rendered step report when no summary can be found', async () => {
+    const output = '### Step confirm_delivery\n#### closure-validator\n{"schema_version":1,"mode":"analysis_only"'
+    const suspended = await runWorkflow(pool({ worker: [output] }), template('gated'), { target: 'T' }, CONTEXT, new AbortController().signal)
+    expect(suspended.status).toBe('suspended')
+    expect(suspended.pendingAsk?.text).toBe('“first”已完成，请确认是否继续。')
   })
 
   it('keeps the configured routing about when the expert also writes one', async () => {
