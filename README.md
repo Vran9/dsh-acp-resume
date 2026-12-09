@@ -111,6 +111,7 @@ sequenceDiagram
   - `auto`：步骤输出包含合法 `ask` 结构时自动挂起。
   - `required`：步骤结束后强制挂起，可使用输出中的 `ask` 或模板声明的兜底配置。
   - 完整对象形式 `AskConfig`：支持 `policy`、`title`、`text`、`options`、`recommend`、`allowFreeText`、`about`、`key`，其中文本类字段均支持 `{param}` / `{stepId}` 占位符渲染。
+  - 条件与契约：`when` 引用前序步骤的 JSON 路径（如 `{ step: rule_gen, path: result, nonEmpty: true }`），条件不满足时直接跳过门控，适合“没有产物就不问下发”的场景；`expect` 声明 `auto` 步骤的输出契约（`json` / `path` / `nonEmpty`），输出不满足时把角色原文当作问题挂起；`resume: step` 让回答后重跑当前步骤（配合 `{stepId_answer}` 使用），而不是跳到下一步。
 - **Checkpoint 持久化与跨轮恢复**：
   - 挂起时将已完成步骤、下一步索引、`pendingAsk`、已收集 `answers`、`params` 与 `meta` 原子写入 `workflows/checkpoints/<runId>.json`，释放当前轮次不占主线程。
   - 支持通过模型工具 `acp_workflow_resume` 或面板 Remote 方法 `acpResume/resumeWorkflow` 恢复，支持三种动作：`approve`（继续后续步骤）、`reject`（中止并结算 `aborted`）、`rerun`（携带反馈重跑当前步）。
