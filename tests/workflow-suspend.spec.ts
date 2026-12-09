@@ -65,6 +65,38 @@ templates:
         ask: required
       - id: third
         parallel: [worker]
+  - name: conditional
+    steps:
+      - id: produce
+        parallel: [worker]
+      - id: gate
+        parallel: [worker]
+        ask:
+          policy: required
+          title: Confirm
+          text: Proceed?
+          options: [yes, no]
+          when:
+            step: produce
+            path: result
+            nonEmpty: true
+      - id: after
+        parallel: [worker]
+  - name: expect
+    steps:
+      - id: produce
+        parallel: [worker]
+        prompt: "rules {produce_answer}"
+        ask:
+          policy: auto
+          title: More info
+          options: [retry, stop]
+          expect:
+            json: true
+            path: result
+          resume: step
+      - id: after
+        parallel: [worker]
 `
 
 const templates = parseTeamConfig(TEAM, '/ws').templates
@@ -369,5 +401,44 @@ describe('workflow rework', () => {
     const parsed = (store as unknown as { root: string }).root
     expect(parsed).toContain('checkpoints')
     expect(JSON.parse(raw).rework.targetStep).toBe('first')
+  })
+
+  it('skips a required gate when its condition does not hold', async () => {
+    const empty = pool({ worker: [JSON.stringify({ result: [] }), 'gate done', 'after done'] })
+    const skipped = await runWorkflow(empty, template('conditional'), {}, CONTEXT, new AbortController().signal)
+    expect(skipped.status).toBe('completed')
+    expect(skipped.steps.map(step => step.id)).toEqual(['produce', 'gate', 'after'])
+
+    const filled = pool({ worker: [JSON.stringify({ result: [{ rules: [] }] }), 'gate done'] })
+    const asked = await runWorkflow(filled, template('conditional'), {}, CONTEXT, new AbortController().signal)
+    expect(asked.status).toBe('suspended')
+    expect(asked.pendingAsk?.sourceStep).toBe('gate')
+    expect(asked.pendingAsk?.title).toBe('Confirm')
+  })
+
+  it('turns an invalid step output into an ask and re-runs the step with the answer', async () => {
+    const rules = JSON.stringify({ result: [{ type: 'TAR', rules: [{ name: 'r1' }] }] })
+    const fake = pool({ worker: ['请补充设备版本', rules, 'after done'] })
+    let checkpoint: WorkflowCheckpoint | undefined
+    const first = await runWorkflow(fake, template('expect'), {}, CONTEXT, new AbortController().signal, {}, undefined, {
+      runId: 'run-expect',
+      onCheckpoint: value => { checkpoint = value },
+    })
+    expect(first.status).toBe('suspended')
+    expect(first.pendingAsk).toMatchObject({ sourceStep: 'produce', title: 'More info' })
+    expect(first.pendingAsk?.text).toContain('请补充设备版本')
+    expect(first.pendingAsk?.options).toEqual(['retry', 'stop'])
+    expect(first.pendingAsk?.allowFreeText).toBe(true)
+    expect(checkpoint?.nextStepIndex).toBe(0)
+    expect(checkpoint?.done).toEqual([])
+
+    const resumed = await runWorkflow(fake, template('expect'), {}, CONTEXT, new AbortController().signal, {}, undefined, {
+      runId: 'run-expect',
+      checkpoint,
+      answers: { produce_answer: '设备版本：TAR V0200' },
+    })
+    expect(resumed.status).toBe('completed')
+    expect(fake.prompts.get('worker')?.[1]).toContain('设备版本：TAR V0200')
+    expect(resumed.steps.map(step => step.id)).toEqual(['produce', 'after'])
   })
 })

@@ -77,6 +77,26 @@ export interface RoleRef {
 /** When a completed step asks the caller before continuing. */
 export type AskPolicy = 'never' | 'auto' | 'required'
 
+/** Only raise an ask when an earlier step's JSON output satisfies this condition. */
+export interface AskCondition {
+  /** Earlier step id. */
+  readonly step: string
+  /** Dot path inside that step's JSON object; omitted means the object itself. */
+  readonly path?: string
+  /** Defaults to true: the value must be a non-empty string, array or object. */
+  readonly nonEmpty?: boolean
+}
+
+/** Output contract an auto ask checks before deciding the step produced a real result. */
+export interface AskExpectation {
+  /** Defaults to true: the output must parse as a JSON object. */
+  readonly json?: boolean
+  /** Dot path inside that JSON object that must exist. */
+  readonly path?: string
+  /** Defaults to true: the value at `path` must be non-empty. */
+  readonly nonEmpty?: boolean
+}
+
 /** Declarative ask gate configuration for a step (supports `{param}` placeholders). */
 export interface AskConfig {
   readonly policy: AskPolicy
@@ -87,6 +107,12 @@ export interface AskConfig {
   readonly allowFreeText?: boolean
   readonly about?: string
   readonly key?: string
+  /** Skip the ask when this condition does not hold (fail-closed). */
+  readonly when?: AskCondition
+  /** For `auto`: ask with the step output when it does not satisfy this contract. */
+  readonly expect?: AskExpectation
+  /** Resume at this step (re-run it with the answer) instead of the next one. */
+  readonly resume?: 'next' | 'step'
 }
 
 /** Step ask declaration: shorthand policy or full AskConfig object. */
@@ -518,7 +544,7 @@ function step(raw: Record<string, unknown>, at: string, roles: ReadonlySet<strin
 function askPolicy(value: unknown, at: string): StepAsk | undefined {
   if (value === undefined || value === null) return undefined
   if (typeof value === 'string') return askPolicyName(value, at)
-  const raw = record(value, at, ['policy', 'title', 'text', 'options', 'recommend', 'allowFreeText', 'about', 'key'])
+  const raw = record(value, at, ['policy', 'title', 'text', 'options', 'recommend', 'allowFreeText', 'about', 'key', 'when', 'expect', 'resume'])
   const policy = askPolicyName(str(raw['policy'], `${at}.policy`, true) as string, `${at}.policy`)
   const title = str(raw['title'], `${at}.title`)
   const text = str(raw['text'], `${at}.text`)
@@ -542,6 +568,14 @@ function askPolicy(value: unknown, at: string): StepAsk | undefined {
     if (typeof raw['allowFreeText'] !== 'boolean') throw new Error(`${at}.allowFreeText must be a boolean`)
     allowFreeText = raw['allowFreeText']
   }
+  const when = askCondition(raw['when'], `${at}.when`)
+  const expect = askExpectation(raw['expect'], `${at}.expect`)
+  let resume: 'next' | 'step' | undefined
+  if (raw['resume'] !== undefined && raw['resume'] !== null) {
+    const value = str(raw['resume'], `${at}.resume`, true) as string
+    if (value !== 'next' && value !== 'step') throw new Error(`${at}.resume must be next or step`)
+    resume = value
+  }
   return {
     policy,
     ...(title === undefined ? {} : { title }),
@@ -551,7 +585,34 @@ function askPolicy(value: unknown, at: string): StepAsk | undefined {
     ...(allowFreeText === undefined ? {} : { allowFreeText }),
     ...(about === undefined ? {} : { about }),
     ...(key === undefined ? {} : { key }),
+    ...(when === undefined ? {} : { when }),
+    ...(expect === undefined ? {} : { expect }),
+    ...(resume === undefined ? {} : { resume }),
   }
+}
+
+function askCondition(value: unknown, at: string): AskCondition | undefined {
+  if (value === undefined || value === null) return undefined
+  const raw = record(value, at, ['step', 'path', 'nonEmpty'])
+  const step = str(raw['step'], `${at}.step`, true) as string
+  const path = str(raw['path'], `${at}.path`)
+  const nonEmpty = optionalBoolean(raw['nonEmpty'], `${at}.nonEmpty`)
+  return { step, ...(path === undefined ? {} : { path }), ...(nonEmpty === undefined ? {} : { nonEmpty }) }
+}
+
+function askExpectation(value: unknown, at: string): AskExpectation | undefined {
+  if (value === undefined || value === null) return undefined
+  const raw = record(value, at, ['json', 'path', 'nonEmpty'])
+  const json = optionalBoolean(raw['json'], `${at}.json`)
+  const path = str(raw['path'], `${at}.path`)
+  const nonEmpty = optionalBoolean(raw['nonEmpty'], `${at}.nonEmpty`)
+  return { ...(json === undefined ? {} : { json }), ...(path === undefined ? {} : { path }), ...(nonEmpty === undefined ? {} : { nonEmpty }) }
+}
+
+function optionalBoolean(value: unknown, at: string): boolean | undefined {
+  if (value === undefined || value === null) return undefined
+  if (typeof value !== 'boolean') throw new Error(`${at} must be a boolean`)
+  return value
 }
 
 function askPolicyName(value: string, at: string): AskPolicy {

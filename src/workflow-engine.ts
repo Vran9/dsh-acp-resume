@@ -26,7 +26,7 @@
 
 import { randomUUID } from 'node:crypto'
 import type { PoolSendHooks, PoolSendResult, RoleCallContext, RoleSendOptions } from './pool.js'
-import type { AskConfig, Step, Template } from './team-config.js'
+import type { AskCondition, AskConfig, AskExpectation, Step, Template } from './team-config.js'
 import type { MemberOutcome } from './workflow-record.js'
 import type { PermissionRequestResolver } from './permission-request.js'
 import type { PendingAsk, WorkflowCheckpoint } from './workflow-checkpoint.js'
@@ -193,6 +193,11 @@ export function renderStep(step: StepResult): string {
 
 const PLACEHOLDER = /\{([A-Za-z_][A-Za-z0-9_-]{0,63})\}/g
 
+/** A gate that was skipped leaves its answer keys absent; render them as empty text. */
+function missingAnswerPlaceholder(name: string): boolean {
+  return name.endsWith('_answer') || name.endsWith('_choice') || name.endsWith('_action')
+}
+
 /**
  * Fill `{name}` placeholders without appending previous step results.
  * Used for declarative ask fields (title/text/options/about/key).
@@ -208,7 +213,7 @@ export function fillTemplate(
     if (Object.hasOwn(answers, name)) return answers[name] as string
     if (Object.hasOwn(params, name)) return params[name] as string
     const step = byId.get(name)
-    if (step === undefined) return whole
+    if (step === undefined) return missingAnswerPlaceholder(name) ? '' : whole
     return renderStep(step)
   })
 }
@@ -231,7 +236,7 @@ export function fillPrompt(
     if (Object.hasOwn(answers, name)) return answers[name] as string
     if (Object.hasOwn(params, name)) return params[name] as string
     const step = byId.get(name)
-    if (step === undefined) return whole
+    if (step === undefined) return missingAnswerPlaceholder(name) ? '' : whole
     referencedStep = true
     return renderStep(step)
   })
@@ -315,6 +320,8 @@ export async function runWorkflow(
     }
     const ask = askForStep(step, outcome, params, done, answers, runMeta, runId, now)
     if (ask !== undefined) {
+      // `resume: step` re-runs the gate itself so its role sees the answer.
+      const rerunStep = askConfigOf(step).resume === 'step' && done.at(-1)?.id === step.id
       // The target step re-completed: the rework is over; its attempt count stays.
       const reworkCleared = rework !== undefined && rework.targetStep === step.id
       const saved: WorkflowCheckpoint = {
@@ -325,8 +332,8 @@ export async function runWorkflow(
         template: template.name,
         params,
         ...(Object.keys(runMeta).length === 0 ? {} : { meta: runMeta }),
-        done: [...done],
-        nextStepIndex: index + 1,
+        done: rerunStep ? done.slice(0, -1) : [...done],
+        nextStepIndex: rerunStep ? index : index + 1,
         pendingAsk: ask,
         answers,
         startedAt,
@@ -520,6 +527,60 @@ function askConfigOf(step: Step): AskConfig {
   return typeof step.ask === 'string' ? { policy: step.ask } : step.ask
 }
 
+function stepOutputTexts(result: StepResult): string[] {
+  if ('results' in result) return Object.values(result.results).filter((value): value is string => typeof value === 'string')
+  if ('result' in result) return [result.result]
+  return []
+}
+
+function valueAtPath(root: Record<string, unknown>, path: string | undefined): unknown {
+  if (path === undefined || path.trim() === '') return root
+  let value: unknown = root
+  for (const key of path.split('.')) {
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
+    value = (value as Record<string, unknown>)[key]
+  }
+  return value
+}
+
+function isNonEmpty(value: unknown): boolean {
+  if (value === undefined || value === null) return false
+  if (typeof value === 'string') return value.trim() !== ''
+  if (Array.isArray(value)) return value.length > 0
+  if (typeof value === 'object') return Object.keys(value as Record<string, unknown>).length > 0
+  return true
+}
+
+function conditionMet(condition: AskCondition, done: readonly StepResult[]): boolean {
+  for (let index = done.length - 1; index >= 0; index -= 1) {
+    const step = done[index]
+    if (step?.id !== condition.step) continue
+    return stepOutputTexts(step).some(text => {
+      const parsed = parseJsonObject(text)
+      if (parsed === undefined) return false
+      const value = valueAtPath(parsed, condition.path)
+      return (condition.nonEmpty ?? true) ? isNonEmpty(value) : value !== undefined
+    })
+  }
+  return false
+}
+
+/** First output that breaks the declared contract, or undefined when all outputs satisfy it. */
+function expectationFailure(expectation: AskExpectation, result: StepResult): string | undefined {
+  for (const text of stepOutputTexts(result)) {
+    const parsed = parseJsonObject(text)
+    if ((expectation.json ?? true) && parsed === undefined) return text
+    if (parsed === undefined) continue
+    if (expectation.path !== undefined) {
+      const value = valueAtPath(parsed, expectation.path)
+      if ((expectation.nonEmpty ?? true) ? !isNonEmpty(value) : value === undefined) return text
+    } else if ((expectation.nonEmpty ?? true) && !isNonEmpty(parsed)) {
+      return text
+    }
+  }
+  return undefined
+}
+
 /** Return a pending ask for a step, or undefined to continue. */
 function askForStep(
   step: Step,
@@ -533,8 +594,20 @@ function askForStep(
 ): PendingAsk | undefined {
   const config = askConfigOf(step)
   if (config.policy === 'never' || outcome.result === undefined) return undefined
+  if (config.when !== undefined && !conditionMet(config.when, done)) return undefined
   const asked = extractAsk(outcome.result, step, config, params, done, answers, runMeta, runId, now)
   if (asked !== undefined) return asked
+  if (config.expect !== undefined) {
+    const failed = expectationFailure(config.expect, outcome.result)
+    if (failed !== undefined) {
+      return synthesizeAsk(outcome.result, step, {
+        ...config,
+        title: config.title ?? '需要补充信息',
+        text: config.text ?? failed,
+        allowFreeText: config.allowFreeText ?? true,
+      }, params, done, answers, runMeta, runId, now)
+    }
+  }
   if (config.policy === 'auto') return undefined
   return synthesizeAsk(outcome.result, step, config, params, done, answers, runMeta, runId, now)
 }
