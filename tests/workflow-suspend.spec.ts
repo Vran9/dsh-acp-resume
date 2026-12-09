@@ -216,6 +216,25 @@ describe('workflow ask boundaries', () => {
     expect(suspended.pendingAsk?.text).toContain('plain result')
   })
 
+  it('summarizes a JSON step result instead of dumping the rendered report', async () => {
+    const output = JSON.stringify({
+      schema_version: 1,
+      summary: 'TAR 策略已生成：1 条 alert 规则，目标 TAR V0200R0800C00B20261130。',
+      findings: [
+        { title: '覆盖复核', detail: '规则覆盖 /solr/demo/select 的 JNDI 载荷。' },
+        { title: '风险', detail: '仅告警，不下发阻断。' },
+      ],
+      missing_data: ['未验证真实流量命中'],
+    })
+    const suspended = await runWorkflow(pool({ worker: [output] }), template('gated'), { target: 'T' }, CONTEXT, new AbortController().signal)
+    expect(suspended.status).toBe('suspended')
+    expect(suspended.pendingAsk?.title).toContain('TAR 策略已生成')
+    expect(suspended.pendingAsk?.text).toContain('1 条 alert 规则')
+    expect(suspended.pendingAsk?.text).toContain('覆盖复核')
+    expect(suspended.pendingAsk?.text).not.toContain('schema_version')
+    expect(suspended.pendingAsk?.text).not.toContain('### Step')
+  })
+
   it('keeps the configured routing about when the expert also writes one', async () => {
     const ask = JSON.stringify({ ask: { title: 'AI title', text: 'AI text', about: 'expert note' } })
     const suspended = await runWorkflow(pool({ worker: [ask] }), template('about_merge'), {}, CONTEXT, new AbortController().signal)

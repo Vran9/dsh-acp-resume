@@ -738,16 +738,19 @@ function synthesizeAsk(
   now: () => number,
 ): PendingAsk {
   const filledTitle = config.title !== undefined ? fillTemplate(config.title, params, done, answers) : ''
+  const summary = summarizeStepResult(result) || plainStepSummary(renderStep(result))
+  const summaryLine = summary.split(/\r?\n/).map(line => line.trim()).find(line => line !== '') ?? ''
   const title = filledTitle.trim() !== ''
     ? filledTitle
-    : step.title === undefined || step.title.trim() === ''
-      ? `需要你确认：${step.id}`
-      : `需要你确认：${step.title.trim()}`
+    : summaryLine !== ''
+      ? clip(`请确认：${summaryLine}`, 80)
+      : step.title === undefined || step.title.trim() === ''
+        ? `需要你确认：${step.id}`
+        : `需要你确认：${step.title.trim()}`
   const filledText = config.text !== undefined ? fillTemplate(config.text, params, done, answers) : ''
-  const rendered = renderStep(result)
   const text = filledText.trim() !== ''
     ? filledText
-    : `“${step.title?.trim() || step.id}”已完成。请确认是否继续。\n\n${clip(rendered, 1800)}`
+    : `“${step.title?.trim() || step.id}”已完成。请确认是否继续。\n\n${summary || clip(renderStep(result), 400)}`
   const customOptions = configuredOptions(config, params, done, answers)
   const options = customOptions.length > 0 ? customOptions : ['继续执行', '终止流程']
   const recommend = Math.min(config.recommend ?? 0, Math.max(0, options.length - 1))
@@ -768,6 +771,79 @@ function synthesizeAsk(
     createdAt: now(),
     meta: askMeta(step, runMeta),
   }
+}
+
+/**
+ * Pick the human summary out of a step result instead of dumping the raw
+ * rendered report (which starts with "### Step ..." and may embed JSON).
+ * Prefer summary/findings/missing_data, then a plain first paragraph.
+ */
+function summarizeStepResult(result: StepResult): string {
+  const texts: string[] = []
+  if ('results' in result) {
+    for (const value of Object.values(result.results)) if (typeof value === 'string') texts.push(value)
+  } else if ('result' in result) {
+    texts.push(result.result)
+  }
+  for (const text of texts) {
+    const value = parseJsonObject(text)
+    if (value === undefined) continue
+    const lines: string[] = []
+    const seen = new Set<string>()
+    const push = (line: string): void => {
+      const trimmed = line.trim()
+      if (trimmed === '' || seen.has(trimmed)) return
+      seen.add(trimmed)
+      lines.push(trimmed)
+    }
+    appendResultSummary(value, push)
+    const output = value['output']
+    if (typeof output === 'object' && output !== null && !Array.isArray(output)) {
+      appendResultSummary(output as Record<string, unknown>, push)
+    }
+    if (lines.length > 0) return clip(lines.join('\n'), 600)
+  }
+  return ''
+}
+
+function appendResultSummary(value: Record<string, unknown>, push: (line: string) => void): void {
+  const summary = typeof value['summary'] === 'string' ? value['summary'] : ''
+  if (summary.trim() !== '') push(summary)
+  const findings = Array.isArray(value['findings']) ? value['findings'] : []
+  for (const finding of findings.slice(0, 2)) {
+    if (typeof finding !== 'object' || finding === null) continue
+    const item = finding as Record<string, unknown>
+    const title = typeof item['title'] === 'string' ? item['title'] : ''
+    const detail = typeof item['detail'] === 'string' ? item['detail'] : ''
+    if (title.trim() !== '' || detail.trim() !== '') {
+      push(detail.trim() !== '' ? `${title.trim()}：${detail.trim()}` : title)
+    }
+  }
+  const missing = Array.isArray(value['missing_data']) ? value['missing_data'] : []
+  for (const item of missing.slice(0, 2)) {
+    if (typeof item === 'string' && item.trim() !== '') push(`缺口：${item}`)
+  }
+  if (value['summary'] === undefined) {
+    const verdict = typeof value['verdict'] === 'string' ? value['verdict'] : ''
+    const status = typeof value['status'] === 'string' ? value['status'] : ''
+    if (verdict.trim() !== '') push(`结论：${verdict}`)
+    else if (status.trim() !== '') push(`状态：${status}`)
+  }
+}
+
+function plainStepSummary(text: string): string {
+  const lines = text
+    .replace(/```[\s\S]*?```/g, ' ')
+    .split(/\r?\n/)
+    .map(line => line.trim())
+    .filter(line => {
+      if (line === '') return false
+      if (line.startsWith('{') || line.startsWith('}') || line.startsWith('[') || line.startsWith(']')) return false
+      if (line.startsWith('"')) return false
+      if (line.startsWith('###') || line.startsWith('####')) return false
+      return true
+    })
+  return clip(lines.slice(0, 3).join('\n'), 400)
 }
 
 function parseJsonObject(text: string): Record<string, unknown> | undefined {
