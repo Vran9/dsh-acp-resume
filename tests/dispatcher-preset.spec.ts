@@ -30,10 +30,12 @@ function prefix(definition: PresetDefinition): string {
   return definition.plugins.find(row => row.id === 'persona')!.config.prefix
 }
 
-it('matches the reference definition including the intentional target-directory revision', () => {
+it('matches the reference definition including the intentional target-directory and D94 sync-notice revisions', () => {
   expect(defaultTools).toEqual({ readOnlyFs: false, web: true, present: true, todo: true, askUser: true, compaction: true })
   expect(preset({})).toEqual(golden)
   expect(dispatcher.buildDispatcherPreset()).toEqual(golden)
+  expect(prefix(preset({}))).toContain('acp-user-chat')
+  expect(prefix(preset({}))).toContain('do not dispatch follow-up work')
 })
 
 it('keeps the corrected built-in prefix byte-for-byte for omitted, blank and non-overriding settings', () => {

@@ -59,6 +59,7 @@ vi.mock('@deepseek-ai/dsh-client-ui-primitives', () => ({
   IconRefreshOutlineRegular: () => null,
   IconSettingsOutlineRegular: () => null,
   IconSlidersTwoOutlineRegular: () => null,
+  IconStopFillRegular: () => null,
   IconWarningOutlineRegular: () => null,
   Input: () => null,
   MarkdownText: () => null,
@@ -79,12 +80,9 @@ import {
   CARD_RADIUS,
   CARD_SURFACE,
   PanelCard,
-  RAIL_COLORS,
-  StatusRail,
   cleanPreview,
   useMarkdownLabels,
   type MarkdownLabels,
-  type RailState,
 } from '../src/client/panel-chrome.tsx'
 
 afterEach(() => {
@@ -96,41 +94,15 @@ const translator = (dict: Record<PanelCopyKey, string>): PanelTranslate => (key,
   dict[key].replace(/\{(\w+)\}/g, (_, name: string) => String(params?.[name] ?? `{${name}}`))
 
 describe('panel-chrome', () => {
-  it.each<[RailState, string]>([
-    ['running', '3px solid var(--dsw-alias-state-business-primary)'],
-    ['error', '3px solid var(--dsw-alias-state-error-primary)'],
-    ['warn', '3px solid var(--dsw-alias-state-warn-primary)'],
-    ['none', ''],
-  ])('renders StatusRail with data-state="%s" and expected CSS variable', (state, expectedBorderLeft) => {
-    const { container } = render(<StatusRail state={state}>body</StatusRail>)
-    const el = container.firstElementChild as HTMLElement
-    expect(el.getAttribute('data-state')).toBe(state)
-    expect(el.style.borderLeft).toBe(expectedBorderLeft)
-    if (state !== 'none') {
-      expect(expectedBorderLeft).toContain(RAIL_COLORS[state])
-    }
-  })
-
-  it('renders PanelCard with 10px radius, border-l2, card-fill, and four-state left rail', () => {
-    const { container, rerender } = render(<PanelCard>plain</PanelCard>)
+  it('renders PanelCard with uniform 10px radius, 0.5px border-l2, card-fill, and zero 3px left status rail (D84)', () => {
+    const { container } = render(<PanelCard>plain</PanelCard>)
     const card = container.firstElementChild as HTMLElement
-    expect(card.getAttribute('data-state')).toBe('none')
+    expect(card.hasAttribute('data-panel-card')).toBe(true)
+    expect(card.hasAttribute('data-rail')).toBe(false)
     expect(card.style.borderRadius).toBe(`${CARD_RADIUS}px`)
     expect(card.style.background).toBe(CARD_SURFACE)
-    expect(card.style.borderTop).toBe(CARD_BORDER)
-    expect(card.style.borderLeft).toBe(CARD_BORDER)
-
-    rerender(<PanelCard rail="running">live</PanelCard>)
-    expect(card.getAttribute('data-state')).toBe('running')
-    expect(card.style.borderLeft).toBe('3px solid var(--dsw-alias-state-business-primary)')
-
-    rerender(<PanelCard rail="error">err</PanelCard>)
-    expect(card.getAttribute('data-state')).toBe('error')
-    expect(card.style.borderLeft).toBe('3px solid var(--dsw-alias-state-error-primary)')
-
-    rerender(<PanelCard rail="warn">warn</PanelCard>)
-    expect(card.getAttribute('data-state')).toBe('warn')
-    expect(card.style.borderLeft).toBe('3px solid var(--dsw-alias-state-warn-primary)')
+    expect(card.style.border).toBe(CARD_BORDER)
+    expect(card.style.borderLeft).not.toMatch(/3px/)
   })
 
   it('strips Markdown syntax via extractMarkdownPlainText for plain text, code blocks, tables, and long text', () => {

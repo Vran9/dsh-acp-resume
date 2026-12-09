@@ -42,12 +42,13 @@ function git(...args) {
   return execFileSync('git', args, { encoding: 'utf8' }).trim()
 }
 
-async function github(path) {
+async function github(path, init = {}) {
   if (token === '') fail('GITHUB_TOKEN is not set')
   for (let attempt = 1; ; attempt++) {
     try {
       const response = await fetch(`https://api.github.com/repos/${REPO}${path}`, {
-        headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json' },
+        ...init,
+        headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json', ...init.headers },
       })
       if (response.status === 403 && response.headers.get('x-ratelimit-remaining') === '0') {
         const reset = Number(response.headers.get('x-ratelimit-reset')) * 1000
@@ -196,8 +197,16 @@ const commands = {
     if (pkg().version !== version) fail(`package.json is ${pkg().version}, asked to tag ${version}`)
     const sha = git('rev-parse', 'HEAD')
     if (git('rev-parse', 'origin/main') !== sha) fail('HEAD is not pushed')
-    if (git('tag', '-l', `v${version}`) !== '') fail(`tag v${version} already exists locally`)
-    if (git('ls-remote', '--tags', 'origin', `v${version}`) !== '') fail(`tag v${version} already exists on the remote`)
+    // The release workflow tags the pushed sha itself on green CI (see AGENTS.md). A tag that
+    // already points at HEAD is therefore the normal path on a re-run, not an error; one that
+    // points elsewhere is a real conflict.
+    const existing = git('tag', '-l', `v${version}`) === '' ? '' : git('rev-parse', '--short', `v${version}^{commit}`)
+    if (existing !== '' && existing !== sha.slice(0, 7)) fail(`tag v${version} already exists locally on ${existing}, not on HEAD`)
+    // `ls-remote --tags` lists the annotated tag object's sha, not the commit it points at;
+    // resolve the peeled form (`v1.2.0^{}`) to compare commits.
+    const remotePeeled = git('ls-remote', '--tags', 'origin', `v${version}^{{}}`).replace(/\t.*$/s, '').trim()
+    if (remotePeeled !== '' && remotePeeled !== sha) fail(`tag v${version} already exists on the remote on another commit`)
+    if (existing !== '') { say(`  tag v${version} already on HEAD (pushed by the release workflow)`); return }
     const runs = (await githubJson(`/actions/runs?head_sha=${sha}&per_page=20`)).workflow_runs
     const ci = runs.find((row) => row.name === 'ci')
     // Compare the full sha the API returns with the full local sha; a short sha never matches.
@@ -223,6 +232,21 @@ const commands = {
       return row.status === 'completed' ? row.conclusion : undefined
     })
     say(`  release run ${run}: ${conclusion}`)
+    // Sigstore transparency log occasionally answers 409 on first write (v1.5.2, run attempt 1). The tag stays
+    // where it is; rerunning the same run produces the same provenance and goes through on attempt 2.
+    if (conclusion !== 'success') {
+      const log0 = await jobLog(run, 'publish')
+      if (/TLOG_CREATE_ENTRY_ERROR|transparency log/.test(log0) && !process.env.RELEASE_NO_RERUN) {
+        say('  npm publish hit a transparency-log 409 — rerunning the failed job once (same tag, same shasum)')
+        const rerun = await github(`/actions/runs/${run}/rerun-failed-jobs`, { method: 'POST' })
+        if (!rerun.ok && rerun.status !== 201) fail(`rerun-failed-jobs → HTTP ${rerun.status}`)
+        await waitFor('release rerun', async () => {
+          const row = await githubJson(`/actions/runs/${run}`)
+          return row.status === 'completed' && row.run_attempt >= 2 ? row.conclusion : undefined
+        }, { minutes: 15 })
+        return npm(version)
+      }
+    }
     const log = await jobLog(run, 'publish')
     for (const line of log.split('\n')) if (/\s(Tests|Test Files)\s/.test(line)) say(`  ${line.replace(/^\S+\s+/, '')}`)
     if (conclusion !== 'success') fail('release did not succeed; inspect the run before retrying')
@@ -297,7 +321,11 @@ const commands = {
     say(`  repo index ${version}`)
     const mirror = await (await fetch('https://registry.npmmirror.com/dsh-acp-resume')).json().catch(() => ({}))
     say(`  npmmirror latest ${mirror['dist-tags']?.latest ?? 'unknown'} (informational; may lag)`)
-    execFileSync('git', ['pull', '--rebase', 'origin', 'main'], { stdio: 'inherit' })
+    // Fetch only: workers often have uncommitted edits in this tree and a `pull --rebase` would
+    // refuse (v1.3.3/v1.3.4 both hit this). The index step only verifies; it never needs to merge.
+    execFileSync('git', ['fetch', 'origin', '--quiet'])
+    const behind = execFileSync('git', ['rev-list', '--count', 'HEAD..origin/main'], { encoding: 'utf8' }).trim()
+    say(behind === '0' ? '  local main is up to date' : `  origin/main is ${behind} commit(s) ahead (bot index commit) — pull when the tree is clean`)
   },
 
   /**

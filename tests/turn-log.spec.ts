@@ -15,7 +15,7 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSyn
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { FINAL_TEXT_RESERVE_BYTES, MESSAGE_MAX_CHARS, OUTPUT_MAX_CHARS, RECORD_MAX_BYTES, RETAINED_ENTRIES, TurnLog, type LogEntryInput, type TurnRecord } from '../src/turn-log.ts'
+import { FINAL_TEXT_RESERVE_BYTES, MESSAGE_MAX_CHARS, OUTPUT_MAX_CHARS, RECORD_MAX_BYTES, RETAINED_ENTRIES, TurnLog, type LogEntryInput, type LoggedBlock, type TurnRecord } from '../src/turn-log.ts'
 import { ERROR_NOTE_MAX, TOOL_CONTENT_MAX, TurnTimeline, type TurnBlock } from '../src/turn-events.ts'
 
 const dirs: string[] = []
@@ -281,17 +281,23 @@ describe('TurnLog structured turns (D58)', () => {
     expect(record.blocksTruncated).toBeUndefined()
   })
 
-  it('keeps the line within 128 KiB by dropping blocks from the back (the final answer excepted), flags it, and leaves message and output intact', () => {
+  it('keeps the line within 128 KiB by eliding the oldest outputs first, listing every call, and counts it (D75)', () => {
     const { dir, log } = setup()
-    const chunk = (id: string): TurnBlock => ({ kind: 'tool', toolCallId: id, status: 'completed', startedAt: 1, rawOutput: 'r'.repeat(40 * 1024) })
+    const chunk = (id: string): TurnBlock => ({ kind: 'tool', toolCallId: id, status: 'completed', startedAt: 1, title: `Run ${id}`, rawOutput: 'r'.repeat(40 * 1024) })
     const blocks: TurnBlock[] = [{ kind: 'text', text: '前' }, chunk('t1'), chunk('t2'), chunk('t3'), chunk('t4'), { kind: 'text', text: '后' }]
     log.append('chat-a', turn('m', { output: '前后', blocks }))
     const line = readFileSync(join(dir, 'chat-a.jsonl'), 'utf8').trimEnd()
     expect(Buffer.byteLength(line)).toBeLessThanOrEqual(RECORD_MAX_BYTES)
     const record = only(log)
-    expect(record.blocks?.map(block => block.kind === 'tool' ? block.toolCallId : block.kind)).toEqual(['text', 't1', 't2', 't3', 'text'])
+    // Before D75 t4 was dropped whole; now every call is listed and the oldest give up their output.
+    expect(record.blocks?.map(block => block.kind === 'tool' ? block.toolCallId : block.kind)).toEqual(['text', 't1', 't2', 't3', 't4', 'text'])
+    const tools = record.blocks!.filter((block): block is Extract<LoggedBlock, { kind: 'tool' }> => block.kind === 'tool')
+    // Eliding t1 alone frees enough room: only the oldest gives way.
+    expect(tools.map(tool => tool.elided === true)).toEqual([true, false, false, false])
+    expect(tools[0]).toEqual({ kind: 'tool', toolCallId: 't1', status: 'completed', startedAt: 1, title: 'Run t1', elided: true })
     expect(record.blocks?.at(-1)).toEqual({ kind: 'text', text: '后' })
     expect(record.blocksTruncated).toBe(true)
+    expect(record.blocksOmitted).toEqual({ dropped: 0, elided: 1 })
     expect(record.output).toBe('前后')
     expect(record.message).toBe('m')
   })
@@ -305,7 +311,11 @@ describe('TurnLog structured turns (D58)', () => {
     const record = only(log)
     expect(record.blocks?.at(-1)).toEqual({ kind: 'text', text: '最终答复' })
     expect(record.blocks?.[0]).toEqual({ kind: 'text', text: '前' })
-    expect(record.blocks?.filter(block => block.kind === 'tool').length).toBeLessThan(ids.length)
+    // D75: all seven calls listed; the oldest lost their output to make the room.
+    const tools = record.blocks!.filter((block): block is Extract<LoggedBlock, { kind: 'tool' }> => block.kind === 'tool')
+    expect(tools).toHaveLength(ids.length)
+    expect(tools.filter(tool => tool.elided === true).length).toBeGreaterThan(0)
+    expect(tools.at(-1)!.elided).toBeUndefined()
     expect(record.blocksTruncated).toBe(true)
   })
 
@@ -324,7 +334,7 @@ describe('TurnLog structured turns (D58)', () => {
     expect(only(log).blocksTruncated).toBe(true)
   })
 
-  it('skips an oversized block and keeps smaller blocks that follow it in order (D58 A5 continue)', () => {
+  it('elides an oversized call instead of dropping it, and never marks a call that had no output (D75)', () => {
     const { dir, log } = setup()
     const huge: TurnBlock = { kind: 'tool', toolCallId: 'huge', status: 'completed', startedAt: 1, rawOutput: 'h'.repeat(130 * 1024) }
     const smallBefore: TurnBlock = { kind: 'tool', toolCallId: 'before', status: 'completed', startedAt: 1, title: 'Read a.ts' }
@@ -332,8 +342,10 @@ describe('TurnLog structured turns (D58)', () => {
     log.append('chat-a', turn('m', { output: 'done', blocks: [smallBefore, huge, smallAfter, { kind: 'text', text: 'done' }] }))
     expect(Buffer.byteLength(readFileSync(join(dir, 'chat-a.jsonl'), 'utf8').trimEnd())).toBeLessThanOrEqual(RECORD_MAX_BYTES)
     const record = only(log)
-    expect(record.blocks?.map(b => b.kind === 'tool' ? b.toolCallId : b.kind)).toEqual(['before', 'after', 'text'])
+    expect(record.blocks?.map(b => b.kind === 'tool' ? b.toolCallId : b.kind)).toEqual(['before', 'huge', 'after', 'text'])
+    expect(record.blocks?.map(b => b.kind === 'tool' ? b.elided === true : undefined)).toEqual([false, true, false, undefined])
     expect(record.blocksTruncated).toBe(true)
+    expect(record.blocksOmitted).toEqual({ dropped: 0, elided: 1 })
   })
 
   it('strips image/blob base64 inside rawOutput and caps compaction.error at 1K on disk (D58 A3/A8)', () => {
@@ -413,6 +425,33 @@ describe('TurnLog structured turns (D58)', () => {
     expect(kept?.type === 'content' && kept.block.type === 'text' ? kept.block.text : '').toHaveLength(TOOL_CONTENT_MAX)
     expect(tool.truncated).toBe(true)
     expect(record.blocksTruncated).toBe(true)
+  })
+
+  it('drops elided inputs next, oldest first, when the headers alone overflow; adds memory drops to the counts; writes zeros for a text-only cut (D75)', () => {
+    const { dir, log } = setup()
+    // ~410 bytes per elided header with its shortened input: 400 of them overflow 128 KiB, 400 bare headers do not.
+    const calls = 400
+    const blocks: TurnBlock[] = Array.from({ length: calls }, (_, i): TurnBlock => ({
+      kind: 'tool', toolCallId: `c${i}`, status: 'completed', startedAt: 1, title: `Run ${i}`, toolKind: 'execute',
+      rawInput: { command: `${'c'.repeat(240)} ${'a'.repeat(240)} ${'b'.repeat(240)}` }, rawOutput: 'o'.repeat(2048),
+    }))
+    log.append('chat-a', turn('m', { output: 'o', blocks, blocksTruncated: true, blocksOmitted: { dropped: 7, elided: 0 } }))
+    expect(Buffer.byteLength(readFileSync(join(dir, 'chat-a.jsonl'), 'utf8').trimEnd())).toBeLessThanOrEqual(RECORD_MAX_BYTES)
+    const record = only(log)
+    const tools = record.blocks!.filter((block): block is Extract<LoggedBlock, { kind: 'tool' }> => block.kind === 'tool')
+    // Every header made it; the oldest lost their input as well, the newest kept it.
+    expect(tools).toHaveLength(calls)
+    expect(tools.every(tool => tool.elided === true && tool.rawOutput === undefined)).toBe(true)
+    expect(tools[0]!.rawInput).toBeUndefined()
+    expect(tools.at(-1)!.rawInput).toBeDefined()
+    const firstWithInput = tools.findIndex(tool => tool.rawInput !== undefined)
+    expect(tools.slice(firstWithInput).every(tool => tool.rawInput !== undefined)).toBe(true)
+    expect(record.blocksOmitted).toEqual({ dropped: 7, elided: calls })
+    // A turn whose only cut was a text head: the flag with zero counts.
+    log.append('chat-a', turn('n', { output: 'x', blocks: [{ kind: 'thought', text: '想', truncated: 'tail' }, { kind: 'text', text: 'x' }], blocksTruncated: true }))
+    const second = log.read('chat-a')[1] as TurnRecord
+    expect(second.blocksTruncated).toBe(true)
+    expect(second.blocksOmitted).toEqual({ dropped: 0, elided: 0 })
   })
 
   it('carries an in-memory drop as blocksTruncated, and stores no blocks for a text-only turn equal to its output', () => {

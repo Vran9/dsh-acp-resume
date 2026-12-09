@@ -27,8 +27,9 @@ import { FeaturesSource } from '../src/client/features-source.ts'
 import { BackendStatusSource } from '../src/client/backend-status-source.ts'
 import { ChatsPanel, formatDuration, relativeTime, resetChatsPanelViewState, shortChatId, type ChatsPanelProps } from '../src/client/ChatsPanel.tsx'
 import { formatHybridTime, formatSettledDuration, formatTurnTime, formatTurnTimeTitle } from '../src/client/panel-time.ts'
-import { TurnBlocks, type ViewBlock } from '../src/client/turn-blocks.tsx'
-import { shortOwner } from '../src/client/panel-chrome.tsx'
+import { TurnBlocks, omittedNotice, shortenDisplayPath, summarizeProcessGroup, segmentTurnBlocks, type ViewBlock } from '../src/client/turn-blocks.tsx'
+import { COMPACT_STYLE_ATTR, MarkdownCompactStyle, PROMPT_BRIEF_CLASS, shortOwner } from '../src/client/panel-chrome.tsx'
+import { PromptBrief, clipAtBoundary, parsePromptBrief } from '../src/client/prompt-brief.tsx'
 import { ChatsSource, IDLE_POLL_INTERVAL_MS, POLL_INTERVAL_MS, QUIET_POLLS_BEFORE_BACKOFF, type PanelRpc, type PanelRpcResult } from '../src/client/chats-source.ts'
 import { ChatDetail, ChatDetailTitle, cwdName, type ChatDetailProps } from '../src/client/ChatDetail.tsx'
 import { CHAT_ADDRESS_PATTERN, chatAddress, parseChatAddress } from '../src/client/chat-address.ts'
@@ -57,6 +58,7 @@ vi.mock('@deepseek-ai/dsh-client-ui-primitives', () => ({  Button: ({ children, 
   IconRefreshOutlineRegular: () => <svg data-icon="refresh" aria-hidden="true" />,
   IconSettingsOutlineRegular: () => <svg data-icon="settings" aria-hidden="true" />,
   IconSlidersTwoOutlineRegular: () => <svg data-icon="sliders" aria-hidden="true" />,
+  IconStopFillRegular: () => <svg data-icon="stop" aria-hidden="true" />,
   IconWarningOutlineRegular: () => <svg data-icon="warning" aria-hidden="true" />,
   // D58 turn blocks: tool-kind and thought glyphs, and a JsonTree stand-in that exposes its data.
   IconThinkOutlineRegular: () => <svg data-icon="think" aria-hidden="true" />,
@@ -72,8 +74,8 @@ vi.mock('@deepseek-ai/dsh-client-ui-primitives', () => ({  Button: ({ children, 
   DEFAULT_TERMINAL_MAX_LINES: 16,
   DiffBlock: ({ diffs, maxLines }: { diffs: { path: string; oldText: string | null; newText: string }[]; maxLines?: number }) =>
     <div data-diff-block={diffs.map(d => d.path).join(',')} data-max-lines={maxLines}>{diffs.map(d => `${d.oldText ?? '∅'}→${d.newText}`).join('|')}</div>,
-  TerminalBlock: ({ command, output, running, runStateDot, maxLines, cwd, exitCode }: { command: string; output?: string; running?: boolean; runStateDot?: boolean; maxLines?: number; cwd?: string; exitCode?: number | null }) =>
-    <div data-terminal-block={command} data-running={String(running)} data-run-dot={String(runStateDot)} data-max-lines={maxLines} data-cwd={cwd} data-exit-code={exitCode === undefined ? undefined : String(exitCode)}>{output}</div>,
+  TerminalBlock: ({ command, output, copyText, running, background, runStateDot, maxLines, cwd, exitCode, className }: { command: string; output?: string; copyText?: string; running?: boolean; background?: boolean; runStateDot?: boolean; maxLines?: number; cwd?: string; exitCode?: number | null; className?: string }) =>
+    <div data-terminal-block={command} data-copy-text={copyText} className={className} data-running={String(running)} data-background={background ? 'true' : undefined} data-run-dot={String(runStateDot)} data-max-lines={maxLines} data-cwd={cwd} data-exit-code={exitCode === undefined ? undefined : String(exitCode)}>{output}</div>,
   ImageLightbox: ({ src, labels, onClose }: { src: string; labels: { dialog: string; close: string }; onClose: () => void }) =>
     <div role="dialog" aria-label={labels.dialog} data-lightbox={src}><button type="button" onClick={onClose}>{labels.close}</button></div>,
   CodeBlock: ({ code, lang }: { code: string; lang?: string }) => <pre data-code-block={lang ?? ''}>{code}</pre>,
@@ -82,8 +84,8 @@ vi.mock('@deepseek-ai/dsh-client-ui-primitives', () => ({  Button: ({ children, 
   UserMessageBubble: ({ children, ...rest }: Record<string, unknown> & { children?: ReactNode }) => <div data-user-bubble="" {...rest}>{children}</div>,
   PathLabel: ({ path }: { path: string }) => <span data-path-label={path}>{path}</span>,
   languageForPath: (path: string) => path.endsWith('.ts') ? 'typescript' : undefined,
-  DisclosureRow: ({ icon, title, open, expandable, onToggle, running, expandOnRowClick, keepContentWhenOpen, collapsedContent, headerAccessory, children }: {
-    icon?: ReactNode; title: string; open: boolean; expandable: boolean; onToggle: () => void;
+  DisclosureRow: ({ icon, title, titleClassName, open, expandable, onToggle, running, expandOnRowClick, keepContentWhenOpen, collapsedContent, headerAccessory, children }: {
+    icon?: ReactNode; title: string; titleClassName?: string; open: boolean; expandable: boolean; onToggle: () => void;
     running?: boolean; expandOnRowClick?: boolean; keepContentWhenOpen?: boolean;
     collapsedContent?: ReactNode; headerAccessory?: ReactNode; children?: ReactNode;
   }) => {
@@ -109,7 +111,7 @@ vi.mock('@deepseek-ai/dsh-client-ui-primitives', () => ({  Button: ({ children, 
               <span>{icon}</span>
             )}
             <span data-shimmer={running || undefined}>
-              <span>{title}</span>
+              <span data-disclosure-title="" className={titleClassName}>{title}</span>
               {(keepContentWhenOpen || !open) && collapsedContent}
             </span>
           </div>
@@ -449,19 +451,23 @@ describe('backend readiness', () => {
     render(<ChatsPanel {...props({ ...ready([]), usage }, { backendStatus })} />)
     const region = screen.getByRole('region', { name: zh.backendStatusHeading })
     expect(region.querySelector('[data-disclosure-row]')).toBeTruthy()
-    // Usage stays visible inside the backend section card even while collapsed.
-    expect(region.querySelector('[data-usage-backend="codex"]')?.textContent).toBe('codex · prolite · 剩 83%')
+    // Usage stays visible inside the backend section card even while collapsed (D28 copy + D88 MetaDot).
+    const codexUsage = region.querySelector('[data-usage-backend="codex"]') as HTMLElement
+    expect(codexUsage.textContent).not.toContain('·')
+    expect([...codexUsage.querySelectorAll('[data-usage-part]')].map(el => el.textContent)).toEqual(['codex', 'prolite', '剩 83%'])
+    expect(codexUsage.querySelectorAll('[data-usage-sep][data-shimmer-decoration]')).toHaveLength(2)
     expect(region.querySelector('[data-usage-backend="codex"]')?.getAttribute('title')).not.toMatch(/\d{4}-\d{2}-\d{2}T/)
 
     fireEvent.click(within(region).getByRole('button', { name: '后端状态 Codex 就绪' }))
     const cards = [...region.querySelectorAll('[data-backend-id]')] as HTMLElement[]
-    expect(cards.map(c => [c.getAttribute('data-backend-id'), c.getAttribute('data-state')])).toEqual([
-      ['codex', 'none'],
-      ['kiro', 'warn'],
+    expect(cards.map(c => [c.getAttribute('data-backend-id'), c.querySelector('[data-dot]')?.getAttribute('data-dot')])).toEqual([
+      ['codex', 'done'],
+      ['kiro', 'warning'],
       ['agy', 'error'],
-      ['review', 'warn'],
-      ['other', 'warn'],
+      ['review', 'warning'],
+      ['other', 'warning'],
     ])
+    expect(cards.every(c => !c.style.borderLeft.includes('3px'))).toBe(true)
     expect(cards[0]?.querySelector('[data-state-dot]')?.getAttribute('data-state')).toBe('done')
     expect(within(cards[0]!).getByText(zh.backendReady).closest('[data-tag]')?.getAttribute('data-tone')).toBe('success')
     expect(cards[2]?.querySelector('[data-state-dot]')?.getAttribute('data-state')).toBe('error')
@@ -581,7 +587,7 @@ describe('ChatsPanel', () => {
     const titled = chat({ chatId: 'chat-titled', title: '首轮问题', lastActive: NOW - 4 * 60_000 })
     const legacy = chat({ chatId: `chat-${UUID_B}`, remoteSessionId: '9c0d1e2f-2222', cwd: '/work', active: false, lastActive: NOW - 2 * 3_600_000 })
     render(<ChatsPanel {...props(ready([labelled, titled, legacy]))} />)
-    fireEvent.click(screen.getByRole('button', { name: '已释放 (1) · 展开' }))
+    fireEvent.click(screen.getByRole('button', { name: '已释放 (1) 展开' }))
     const cards = screen.getAllByRole('listitem') as HTMLElement[]
     expect(cards).toHaveLength(3)
     const name = (card: HTMLElement): string => (card.querySelector('[data-name]') as HTMLElement).textContent ?? ''
@@ -615,7 +621,7 @@ describe('ChatsPanel', () => {
       chat({ chatId: 'chat-err', active: false, attention: 'error' }),
       chat({ chatId: 'chat-rel', active: false }),
     ]))} />)
-    fireEvent.click(screen.getByRole('button', { name: '已释放 (3) · 展开' }))
+    fireEvent.click(screen.getByRole('button', { name: '已释放 (3) 展开' }))
     const dot = (id: string): [string | null, string | null | undefined] => {
       const el = container.querySelector(`[data-chat-id="${id}"] [data-dot]`) as HTMLElement
       return [el.getAttribute('data-dot'), el.querySelector('[data-state-dot]')?.getAttribute('data-state')]
@@ -646,7 +652,13 @@ describe('ChatsPanel', () => {
     ]
     const { container, rerender } = render(<ChatsPanel {...props({ ...ready([chat()]), usage })} />)
     const lines = [...container.querySelectorAll('[data-usage-backend]')] as HTMLElement[]
-    expect(lines.map(l => l.textContent)).toEqual(['codex · prolite · 剩 17%', 'codex2 · 额度读取失败'])
+    expect(lines.every(l => !l.textContent?.includes('·'))).toBe(true)
+    expect(lines.map(l => [...l.querySelectorAll('[data-usage-part]')].map(p => p.textContent))).toEqual([
+      ['codex', 'prolite', '剩 17%'],
+      ['codex2', '额度读取失败'],
+    ])
+    expect(lines[0]?.querySelectorAll('[data-usage-sep][data-shimmer-decoration]')).toHaveLength(2)
+    expect(lines[1]?.querySelectorAll('[data-usage-sep][data-shimmer-decoration]')).toHaveLength(1)
     expect(lines[0]?.getAttribute('title')).toMatch(/^周窗口已用 83% · .+ 重置$/)
     expect(lines[1]?.getAttribute('title')).toBe('usage read timed out after 15000 ms')
     rerender(<ChatsPanel {...props({ ...ready([chat()]), usage: [usage[0]!] })} />)
@@ -689,32 +701,49 @@ describe('ChatsPanel', () => {
       ],
     }
 
-    it('renders nothing for a session without workflows, and lists running then recent rows with the documented dots', () => {
+    it('renders nothing for a session without workflows, pins running workflows at top, and folds recent workflows by default (1.3.0)', () => {
       const { container, rerender } = render(<ChatsPanel {...props(ready([chat()]), { workflowsFor: () => staticWorkflows({ status: 'ready', running: [], recent: [] }) })} />)
       expect(container.querySelector('[data-workflows]')).toBeNull()
       rerender(<ChatsPanel {...props(ready([chat()]), { workflowsFor: () => staticWorkflows(snapshot) })} />)
-      const section = container.querySelector('[data-workflows]') as HTMLElement
-      expect(within(section).getByRole('heading', { level: 3 }).textContent).toBe('工作流 · 1 进行中')
-      const rows = [...section.querySelectorAll('[data-workflow]')] as HTMLElement[]
-      expect(rows.map(r => r.getAttribute('data-workflow'))).toEqual(['run-live', 'run-ok', 'run-bad', 'run-cut'])
-      expect(rows.map(r => r.querySelector('[data-dot]')?.getAttribute('data-dot'))).toEqual(['ongoing', 'done', 'error', 'warning'])
-      expect(rows.map(r => r.querySelector('[data-panel-card]')?.getAttribute('data-state'))).toEqual(['running', 'none', 'error', 'warn'])
-      expect(rows.every(r => r.querySelector('[data-icon="chevron-down"]') !== null)).toBe(true)
-      expect(rows[0]?.textContent).toBe('dual_review · independent已运行 3分12秒')
-      expect(rows[1]?.textContent).toBe(`chain${formatTurnTime(t, { startedAt: NOW - 30 * 60_000, endedAt: NOW - 20 * 60_000 }, NOW)}`)
-      expect(rows[1]?.textContent).toContain('10分0秒')
-      expect((rows[2]?.querySelector('button') as HTMLElement).getAttribute('title')).toBe('失败: step independent: every role failed')
-      // The block sits before the active chats (D47 authoritative order: ③ Workflows → ④a Active chats).
-      const order = [...container.querySelectorAll('[data-chat-id], [data-workflows]')].map(el => el.hasAttribute('data-workflows') ? 'workflows' : 'chat')
-      expect(order).toEqual(['workflows', 'chat'])
+      // Running workflow is pinned at the very top inside running-pinned (before active chats).
+      const pinned = container.querySelector('[data-section="running-pinned"]') as HTMLElement
+      const runningRows = [...pinned.querySelectorAll('[data-workflow]')] as HTMLElement[]
+      expect(runningRows.map(r => r.getAttribute('data-workflow'))).toEqual(['run-live'])
+      expect(runningRows[0]?.querySelector('[data-dot]')?.getAttribute('data-dot')).toBe('ongoing')
+      expect((runningRows[0]?.querySelector('[data-panel-card]') as HTMLElement).style.borderLeft).not.toMatch(/3px/)
+      expect(runningRows[0]?.textContent).not.toContain('·')
+      expect(runningRows[0]?.querySelector('[data-workflow-name]')?.textContent).toBe('dual_reviewindependent')
+      expect(runningRows[0]?.querySelector('[data-wf-sep][data-shimmer-decoration]')).not.toBeNull()
+      expect(runningRows[0]?.querySelector('[data-elapsed]')?.textContent).toBe('已运行 3分12秒')
+
+      // Finished workflows sit inside the folded "近期工作流 (3)" group until expanded.
+      const recentSection = container.querySelector('[data-section="workflows"]') as HTMLElement
+      expect(recentSection.querySelectorAll('[data-workflow]')).toHaveLength(0)
+      fireEvent.click(within(recentSection).getByRole('button', { name: /近期工作流 \(3\)/ }))
+      const recentRows = [...recentSection.querySelectorAll('[data-workflow]')] as HTMLElement[]
+      expect(recentRows.map(r => r.getAttribute('data-workflow'))).toEqual(['run-ok', 'run-bad', 'run-cut'])
+      expect(recentRows.map(r => r.querySelector('[data-dot]')?.getAttribute('data-dot'))).toEqual(['done', 'error', 'warning'])
+      expect(recentRows.every(r => !(r.querySelector('[data-panel-card]') as HTMLElement).style.borderLeft.includes('3px'))).toBe(true)
+      expect([...runningRows, ...recentRows].every(r => r.querySelector('[data-icon="chevron-down"]') !== null)).toBe(true)
+      expect(recentRows[0]?.textContent).toBe(`chain${formatTurnTime(t, { startedAt: NOW - 30 * 60_000, endedAt: NOW - 20 * 60_000 }, NOW)}`)
+      expect(recentRows[0]?.textContent).toContain('10分0秒')
+      expect((recentRows[1]?.querySelector('button') as HTMLElement).getAttribute('title')).toBe('失败: step independent: every role failed')
+      // Running workflow sits before active chats, recent workflows sit after active chats.
+      const order = [...container.querySelectorAll('[data-chat-id], [data-workflows-running], [data-section="workflows"]')].map(el =>
+        el.hasAttribute('data-workflows-running') ? 'running-wf' : el.getAttribute('data-section') === 'workflows' ? 'recent-wf' : 'chat',
+      )
+      expect(order).toEqual(['running-wf', 'chat', 'recent-wf'])
     })
 
     it('expands a row into steps and members, and a member opens its chat detail tab', () => {
       const info = tabInfo()
       const { container } = render(<ChatsPanel {...props(ready([chat()]), { workflowsFor: () => staticWorkflows(snapshot), useTabInfo: info.hook })} />)
+      fireEvent.click(within(container.querySelector('[data-section="workflows"]') as HTMLElement).getByRole('button', { name: /近期工作流 \(3\)/ }))
       fireEvent.click(within(container.querySelector('[data-workflow="run-ok"]') as HTMLElement).getByRole('button', { name: '展开工作流 chain' }))
       const expanded = container.querySelector('[data-workflow="run-ok"] [data-workflow-steps]') as HTMLElement
-      expect(expanded.textContent).toBe('independent审核员A chat-a1b2c3d4审核员B chat-e5f6a7b8done · 交回模型')
+      expect(expanded.textContent).not.toContain('·')
+      expect(expanded.textContent).toBe('independent审核员A chat-a1b2c3d4审核员B chat-e5f6a7b8done交回模型')
+      expect(expanded.querySelector('[data-wf-sep][data-shimmer-decoration]')).not.toBeNull()
       expect([...expanded.querySelectorAll('[data-member] [data-dot]')].map(d => d.getAttribute('data-dot'))).toEqual(['done', 'error'])
       fireEvent.click(within(expanded).getByRole('button', { name: '打开 审核员B 的会话' }))
       expect(info.openResource).toHaveBeenCalledWith(chatAddress(`chat-${UUID_B}`))
@@ -788,14 +817,18 @@ describe('ChatsPanel', () => {
   })
 
   it('counts the session chats by state in the header line', () => {
-    render(<ChatsPanel {...props(ready([
+    const { container } = render(<ChatsPanel {...props(ready([
       chat({ chatId: 'chat-run', inFlight: { chatId: 'chat-run', message: 'm', startedAt: NOW - 5_000 } }),
       chat({ chatId: 'chat-act', active: true }),
       chat({ chatId: 'chat-act2', active: true }),
       chat({ chatId: 'chat-rel', active: false }),
       chat({ chatId: 'chat-foreign', ownerSessionId: 'someone-else' }),
     ]))} />)
-    expect(screen.getByText('1 进行中 · 2 空闲 · 1 已释放')).toBeTruthy()
+    const states = container.querySelector('[data-count="states"]') as HTMLElement
+    expect(states.textContent).not.toContain('·')
+    expect([...states.querySelectorAll('[data-count-part]')].map(el => el.textContent)).toEqual(['1 进行中', '2 空闲', '1 已释放'])
+    expect(states.querySelectorAll('[data-stat-sep][data-shimmer-decoration]')).toHaveLength(2)
+    expect(states.style.fontSize).toBe('var(--dsh-content-font-size-secondary, 13px)')
   })
 
   it('folds active chats only past six, showing five and "show the other N"; the released group is untouched', () => {
@@ -807,7 +840,7 @@ describe('ChatsPanel', () => {
     expect(shown()).toBe(8)
     fireEvent.click(screen.getByRole('button', { name: '收起' }))
     expect(shown()).toBe(5)
-    expect(screen.getByRole('button', { name: '已释放 (1) · 展开' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: '已释放 (1) 展开' })).toBeTruthy()
     cleanup()
     // Six fit without folding: a toggle would cost a row to hide one chat.
     const { container: six } = render(<ChatsPanel {...props(ready(rows.slice(0, 6)))} />)
@@ -875,11 +908,14 @@ describe('ChatsPanel', () => {
     const { container } = render(<ChatsPanel {...props(ready(rows))} />)
     const ids = (): (string | null)[] => [...container.querySelectorAll('li')].map(li => li.getAttribute('data-chat-id'))
     expect(ids()).toEqual(['chat-a1', 'chat-a2'])
-    const toggle = screen.getByRole('button', { name: '已释放 (3) · 展开' })
+    const toggle = screen.getByRole('button', { name: '已释放 (3) 展开' })
     expect(toggle.getAttribute('aria-expanded')).toBe('false')
+    expect(toggle.textContent).not.toContain('·')
+    expect(toggle.querySelector('[data-disclosure-title]')?.className).toBe('acp-config-title')
+    expect(toggle.querySelector('[data-released-sep][data-shimmer-decoration]')).not.toBeNull()
 
     fireEvent.click(toggle)
-    expect(toggle.textContent).toBe('已释放 (3) · 收起')
+    expect(toggle.textContent).toBe('已释放 (3) 收起')
     expect(toggle.getAttribute('aria-expanded')).toBe('true')
     expect(ids()).toEqual(['chat-a1', 'chat-a2', 'chat-r1', 'chat-r2', 'chat-r3'])
     // The group header sits between the two lists.
@@ -889,7 +925,7 @@ describe('ChatsPanel', () => {
     expect(toggle.compareDocumentPosition(lists[1] as Node) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
 
     fireEvent.click(toggle)
-    expect(toggle.textContent).toBe('已释放 (3) · 展开')
+    expect(toggle.textContent).toBe('已释放 (3) 展开')
     expect(ids()).toEqual(['chat-a1', 'chat-a2'])
   })
 
@@ -903,7 +939,7 @@ describe('ChatsPanel', () => {
     render(<ChatsPanel {...props(ready([chat({ active: false }), chat({ chatId: `chat-${UUID_B}`, active: false })]))} />)
     expect(screen.queryByText('暂无 ACP 会话')).toBeNull()
     expect(screen.queryAllByRole('listitem')).toHaveLength(0)
-    fireEvent.click(screen.getByRole('button', { name: '已释放 (2) · 展开' }))
+    fireEvent.click(screen.getByRole('button', { name: '已释放 (2) 展开' }))
     expect(screen.getAllByRole('listitem')).toHaveLength(2)
   })
 
@@ -914,8 +950,8 @@ describe('ChatsPanel', () => {
     }
     expect(Object.keys(en).sort()).toEqual(Object.keys(zh).sort())
     render(<ChatsPanel {...props(ready([chat({ active: false })]), { t: translator(en) })} />)
-    fireEvent.click(screen.getByRole('button', { name: 'Released (1) · Expand' }))
-    expect(screen.getByRole('button', { name: 'Released (1) · Collapse' })).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Released (1) Expand' }))
+    expect(screen.getByRole('button', { name: 'Released (1) Collapse' })).toBeTruthy()
   })
 
   const pickCardAction = (label: string): void => {
@@ -932,19 +968,19 @@ describe('ChatsPanel', () => {
     expect(screen.queryByRole('dialog')).toBeNull()
   })
 
-  it('asks before releasing a chat with a turn in flight; cancel keeps it, confirm releases', async () => {
+  it('asks before stopping a chat with a turn in flight; cancel keeps it, confirm stops', async () => {
     const p = props(ready([chat({ inFlight: { chatId: `chat-${UUID_A}`, message: 'm', startedAt: NOW - 5_000 } })]))
     render(<ChatsPanel {...p} />)
-    pickCardAction('释放进程')
-    const dialog = screen.getByRole('dialog', { name: '释放 chat-a1b2c3d4?' })
+    pickCardAction('停止本轮')
+    const dialog = screen.getByRole('dialog', { name: '停止 chat-a1b2c3d4 的本轮任务?' })
     expect(within(dialog).getByText('将中止正在运行的本轮任务并释放进程(历史记录保留,后续仍可重连)。')).toBeTruthy()
     fireEvent.click(within(dialog).getByRole('button', { name: '取消' }))
     expect(screen.queryByRole('dialog')).toBeNull()
     expect(p.close).not.toHaveBeenCalled()
 
-    pickCardAction('释放进程')
+    pickCardAction('停止本轮')
     await act(async () => {
-      fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '释放' }))
+      fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '停止本轮' }))
     })
     expect(p.close).toHaveBeenCalledWith(`chat-${UUID_A}`)
     expect(p.purge).not.toHaveBeenCalled()
@@ -1043,30 +1079,32 @@ describe('ChatsPanel', () => {
     expect(p.refresh).toHaveBeenCalledTimes(1)
   })
 
-  it('orders sections by attention (header → workflows → active-chats → backend → released-chats) and titles standalone chats "活跃会话" (D47 Step 4)', () => {
+  it('orders sections by live priority (header → running-pinned → team → active-chats → workflows → backend → released-chats) and titles standalone chats "活跃会话" (D47 / 1.3.0)', () => {
     const view = { status: 'ready', checking: false, data: backendFixture } as const
     const backendStatus = { getSnapshot: () => view, subscribe: () => () => {}, check: vi.fn(async () => {}) }
     const wfSnapshot: WorkflowsSnapshot = {
       status: 'ready',
       fetchedAt: NOW,
       running: [{ runId: 'r1', template: 'dual_review', startedAt: NOW - 10_000, currentStep: 'review', steps: [] }],
-      recent: [],
+      recent: [{ runId: 'r2', template: 'chain', startedAt: NOW - 30_000, endedAt: NOW - 20_000, status: 'completed', steps: [] }],
     }
     const { container, rerender } = render(<ChatsPanel {...props(ready([
       chat({ chatId: 'chat-active', active: true, inFlight: { chatId: 'chat-active', message: '## Fix `bug` with **care**', startedAt: NOW - 5_000 } }),
+      chat({ chatId: 'chat-idle', active: true }),
       chat({ chatId: 'chat-rel', active: false, attention: 'error' }),
     ]), {
       backendStatus,
       workflowsFor: () => ({ getSnapshot: () => wfSnapshot, subscribe: () => () => {} }),
     })} />)
     const sectionOrder = [...container.querySelectorAll('[data-section]')].map(el => el.getAttribute('data-section'))
-    expect(sectionOrder).toEqual(['header', 'team', 'workflows', 'active-chats', 'backend', 'released-chats'])
+    expect(sectionOrder).toEqual(['header', 'running-pinned', 'team', 'active-chats', 'workflows', 'backend', 'released-chats'])
     // Without team roles, active section heading reads "活跃会话" (zh) / "Active chats" (en).
     const activeSection = container.querySelector('[data-section="active-chats"]') as HTMLElement
     expect(within(activeSection).getByRole('heading', { level: 3 }).textContent).toBe(zh.activeChatsHeading)
-    // PanelCard left rail + cleaned Markdown preview on active chat card.
+    // Static running dot + cleaned Markdown preview on running chat card (zero 3px left rail, D84).
     const activeCard = container.querySelector('[data-chat-id="chat-active"] [data-panel-card]') as HTMLElement
-    expect(activeCard.getAttribute('data-state')).toBe('running')
+    expect(activeCard.querySelector('[data-dot]')?.getAttribute('data-dot')).toBe('ongoing')
+    expect(activeCard.style.borderLeft).not.toMatch(/3px/)
     expect(activeCard.querySelector('[data-preview]')?.textContent).toBe('Fix bug with care')
 
     rerender(<ChatsPanel {...props(ready([chat({ chatId: 'chat-active', active: true })]), { t: translator(en) })} />)
@@ -1399,7 +1437,7 @@ async function panelConnection(rpc: PanelRpc, remote: RemoteStub = REMOTE_STUB) 
   provideRemote(ctx, remote)
   await ctx.plugin(client)
   const list = (services.bodies[0]!.options.inject as (session: string) => ChatsPanelInjected)(TEST_SESSION)
-  const detail = services.bodies[1]!.options.inject() as ChatDetailInjected
+  const detail = (services.bodies[1]!.options.inject as (session: string) => ChatDetailInjected)(TEST_SESSION)
   const title = services.bodies[2]!.options.inject() as ChatDetailInjected
   return { ctx, list, detail, title }
 }
@@ -1526,6 +1564,7 @@ describe('D35 capability boundaries', () => {
     await act(async () => {})
     await act(async () => { await vi.advanceTimersByTimeAsync(30_000) })
     expect(history).toHaveBeenCalledTimes(1)
+    fireEvent.click(screen.getByRole('button', { name: /近期工作流 \(1\)/ }))
     fireEvent.click(screen.getByRole('button', { name: '展开工作流 saved' }))
     fireEvent.click(screen.getByRole('button', { name: /打开 A/ }))
     expect(info.openResource).toHaveBeenCalledWith(chatAddress('chat-1'))
@@ -1562,7 +1601,7 @@ describe('apply (client wiring)', () => {
     const fiber = await ctx.plugin(client)
     expect(warn).not.toHaveBeenCalled()
 
-    expect(services.tabs).toHaveLength(2)
+    expect(services.tabs).toHaveLength(3)
     const tab = services.tabs[0] as { id: string; kind: string; title: () => string; guide: { title: () => string }[]; patterns?: unknown; multiple?: unknown }
     expect(tab).toMatchObject({ id: 'dsh-acp-resume', kind: 'acp-resume.chats' })
     expect(tab.patterns).toBeUndefined()
@@ -1570,11 +1609,16 @@ describe('apply (client wiring)', () => {
     expect(tab.title()).toBe('ACP 会话')
     expect(tab.guide.map(entry => entry.title())).toEqual(['ACP 会话'])
     expect(services.dictionaries).toEqual(['acpResumePanel'])
-    // The list body, the detail body, and the detail chip title.
+    // The list body, the detail body, the detail chip title, direct-chat guide & starter (D89), then bundle config (1.3.2) and main monitor (D65-A).
     expect(services.bodies.map(b => [b.options.name, b.options.key])).toEqual([
       ['sidebar.right.pane.tab', 'dsh-acp-resume'],
       ['sidebar.right.pane.tab', 'dsh-acp-resume/chat'],
       ['sidebar.right.pane.tab.title', 'dsh-acp-resume/chat'],
+      ['sidebar.right.tab.guide.entry', 'dsh-acp-resume/direct'],
+      ['sidebar.right.pane.tab', 'dsh-acp-resume/direct'],
+      ['plugins.bundle.config', 'dsh-acp-resume'],
+      ['sidebar.panellist', undefined], // keyed by `id`, not `key`
+      ['main', 'acp-monitor'],
     ])
     const body = services.bodies[0] as (typeof services.bodies)[number]
     expect(body.options).toMatchObject({ name: 'sidebar.right.pane.tab', key: 'dsh-acp-resume', locale: 'acpResumePanel' })
@@ -1649,8 +1693,8 @@ describe('apply (client wiring)', () => {
     expect(services.bodies).toHaveLength(0)
 
     ctx.provide('connection', { rpc: mockRpc() })
-    await vi.waitFor(() => { expect(services.tabs).toHaveLength(2) })
-    expect(services.bodies).toHaveLength(3)
+    await vi.waitFor(() => { expect(services.tabs).toHaveLength(3) })
+    expect(services.bodies).toHaveLength(8) // 3 sidebar + 2 direct-chat (D89) + plugins.bundle.config (1.3.2) + sidebar.panellist + main (D65-A)
     expect(warn).toHaveBeenCalledTimes(1)
     await fiber.dispose()
     expect(services.tabs).toHaveLength(0)
@@ -1796,11 +1840,12 @@ describe('ChatDetail (D18, D30 density)', () => {
     const heading = screen.getByRole('heading', { level: 2 })
     expect(heading.textContent).toBe('审阅')
     expect(heading.getAttribute('title')).toBe(`chat-${UUID_A}\nowner test-ses\ncwd /tmp\n远端 4fb07582-1111-4111-8111-111111111111\n活跃`)
-    expect(container.querySelector('[data-meta]')?.textContent).toBe(`2 轮 · ${formatTurnTime(t, { at: chat().lastActive }, NOW)} · tmp`)
-    // Gone from the body: cwd, remote id, first-turn line, the section's turn count, the refresh button.
+    expect([...container.querySelectorAll('[data-meta] [data-meta-item]')].map(n => n.textContent)).toEqual(['2 轮', formatTurnTime(t, { at: chat().lastActive }, NOW), 'tmp'])
+    expect(container.querySelectorAll('[data-meta] [data-meta-sep]')).toHaveLength(2)
+    // Gone from the body: cwd, remote id, first-turn line, the section's turn count, the refresh button, and legacy "轮次记录" heading (1.3.1).
     expect(container.textContent).not.toMatch(/cwd|远端|首轮/)
     expect(screen.queryByRole('button', { name: '刷新会话' })).toBeNull()
-    expect(screen.getByRole('heading', { level: 3 }).textContent).toBe('轮次记录')
+    expect(screen.queryByRole('heading', { level: 3, name: zh.turnsHeading })).toBeNull()
   })
 
   it('names the chat like the list (label, then title, then short id) and names the backend only with several', () => {
@@ -1813,35 +1858,49 @@ describe('ChatDetail (D18, D30 density)', () => {
     expect(name(chat({ title: '首轮问题' }))).toBe('首轮问题')
     expect(name(chat())).toBe('chat-a1b2c3d4')
     const { container } = render(<ChatDetail {...detailProps(fakeSource(detailSnapshot({ chat: chat({ turnCount: 4, backend: 'review', backendDisplay: 'review', backendCount: 2 }) }))).injected} />)
-    expect(container.querySelector('[data-meta]')?.textContent).toBe(`review · 4 轮 · ${formatTurnTime(t, { at: chat().lastActive }, NOW)} · tmp`)
+    expect([...container.querySelectorAll('[data-meta] [data-meta-item]')].map(n => n.textContent)).toEqual(['review', '4 轮', formatTurnTime(t, { at: chat().lastActive }, NOW), 'tmp'])
+    expect(container.querySelectorAll('[data-meta] [data-meta-sep]')).toHaveLength(3)
   })
 
-  it('lists turns newest first as cards with visible sequence numbers: question with time and non-completed tags, answer; events as one line on a rail', () => {
+  it('shows the newest settled turn as the focal expanded card below a collapsed top earlier-history bar (1.3.1)', () => {
     const entries = [turn(1), lostEvent(2), turn(3, { stopReason: 'aborted', freshSession: true, message: '再问一次', output: '' })]
     const { injected } = detailProps(fakeSource(detailSnapshot({ entries })))
     const { container } = render(<ChatDetail {...injected} />)
-    expect([...container.querySelectorAll('li')].map(li => li.getAttribute('data-seq'))).toEqual(['3', '2', '1'])
-    const row3 = container.querySelector('[data-seq="3"]') as HTMLElement
+    // Top earlier history is collapsed by default; focal turn #3 sits below it expanded in-place.
+    const earlier = container.querySelector('[data-earlier]') as HTMLElement
+    const row3 = container.querySelector('[data-focal-turn][data-seq="3"]') as HTMLElement
+    expect(earlier).not.toBeNull()
+    expect(row3).not.toBeNull()
+    expect(earlier.compareDocumentPosition(row3) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
     expect(within(row3).getByText('已取消').closest('[data-tag]')?.getAttribute('data-tone')).toBe('neutral')
     expect(within(row3).getByText('新会话').closest('[data-tag]')?.getAttribute('data-tone')).toBe('info')
     expect(within(row3).getByText(formatTurnTime(t, turn(3), NOW))).toBeTruthy()
-    expect(row3.querySelector('[data-answer]')?.textContent).toBe('(无回答文本)')
+    expect(row3.querySelector('[data-full="output"]')?.textContent).toBe('(无回答文本)')
     expect(within(row3).getByText('#3')).toBeTruthy()
-    expect((row3.querySelector('[data-panel-card]') as HTMLElement).style.borderRadius).toBe('10px')
+    // D79 / D84: focal turn flows directly on `bg-base` without a PanelCard shell or 3px left rail.
+    expect(row3.querySelector('[data-panel-card]')).toBeNull()
+    expect(row3.querySelector('[data-rail]')).toBeNull()
+    expect((row3.querySelector('[data-focal-body]') as HTMLElement).style.background).toBe('transparent')
     const header = container.querySelector('header') as HTMLElement
     const scrollBody = container.querySelector('[data-detail-scroll]') as HTMLElement
     expect(header.style.position).not.toBe('sticky')
     expect(scrollBody.contains(header)).toBe(false)
     expect(scrollBody.contains(row3)).toBe(true)
-    const row1 = container.querySelector('[data-seq="1"]') as HTMLElement
+
+    // Expanding top earlier history reveals #2 (event) and slim collapsed #1.
+    fireEvent.click(within(earlier).getByRole('button', { name: /更早的 2 条记录/ }))
+    expect([...earlier.querySelectorAll('li')].map(li => li.getAttribute('data-seq'))).toEqual(['2', '1'])
+    const row1 = container.querySelector('li[data-seq="1"]') as HTMLElement
     expect(row1.querySelector('[data-tag]')).toBeNull()
-    expect(row1.querySelector('[data-question]')?.textContent).toBe('问题1')
+    expect(row1.querySelector('[data-prompt-brief]')).toBeNull()
+    expect(row1.querySelector('[data-question]')?.textContent).toBe('↗ 问题1')
     expect(row1.querySelector('[data-answer]')?.textContent).toBe('回答1')
-    expect(within(row1).queryByText(/^[问答]$/)).toBeNull()
     const event = container.querySelector('[data-event="session-lost"]') as HTMLElement
     expect(event.querySelector('[data-tag]')).toBeNull()
     expect(event.textContent).toBe('远端会话已丢失,已新开会话' + formatTurnTime(t, lostEvent(2), NOW))
-    expect((event.querySelector('[data-panel-card]') as HTMLElement).style.borderLeft).toMatch(/3px solid/)
+    expect(event.querySelector('[data-panel-card]')).toBeNull()
+    expect(event.querySelector('[data-rail]')).toBeNull()
+    expect(event.querySelector('[data-dot="warning"]')).not.toBeNull()
   })
 
   it('puts a running entry on top with a spinner, its first two lines, and a live timer; the meta line switches to running', async () => {
@@ -1850,12 +1909,14 @@ describe('ChatDetail (D18, D30 density)', () => {
     const { container } = render(<ChatDetail {...detailProps(source).injected} />)
     const top = container.querySelector('[data-live-section]') as HTMLElement
     expect(top.closest('ul')).toBeNull()
-    expect(top.querySelector('[data-rail]')?.getAttribute('data-state')).toBe('running')
+    expect(top.querySelector('[data-rail]')).toBeNull()
+    expect((top.querySelector('[data-live-body]') as HTMLElement).style.borderLeft).toBe('')
     expect(top.hasAttribute('data-running')).toBe(true)
     expect(top.querySelector('[data-dot]')?.getAttribute('data-dot')).toBe('ongoing')
     expect(top.querySelector('[data-running-preview]')?.textContent).toBe('第一行\n第二行…')
     expect(within(top).getByText('已运行 1分20秒')).toBeTruthy()
-    expect(container.querySelector('[data-meta]')?.textContent).toBe('进行中 1分20秒 · tmp')
+    expect([...container.querySelectorAll('[data-meta] [data-meta-item]')].map(n => n.textContent)).toEqual(['进行中 1分20秒', 'tmp'])
+    expect(container.querySelectorAll('[data-meta] [data-meta-sep]')).toHaveLength(1)
     await act(async () => { fireEvent.click(within(top).getByRole('button', { name: zh.liveShowPrompt })) })
     expect(top.querySelector('[data-running-full]')?.textContent).toBe(running.message)
     expect(source.loadEntry).not.toHaveBeenCalled()
@@ -1866,7 +1927,7 @@ describe('ChatDetail (D18, D30 density)', () => {
     const running: RunningItem = { kind: 'running', startedAt: NOW - 80_000, message: 'm' }
     const { container, unmount } = render(<ChatDetail {...detailProps(fakeSource(detailSnapshot({ entries: [running] }))).injected} />)
     act(() => { vi.advanceTimersByTime(3_000) })
-    expect(container.querySelector('[data-meta]')?.textContent).toBe('进行中 1分23秒 · tmp')
+    expect([...container.querySelectorAll('[data-meta] [data-meta-item]')].map(n => n.textContent)).toEqual(['进行中 1分23秒', 'tmp'])
     unmount()
     render(<ChatDetail {...detailProps(fakeSource(detailSnapshot({ entries: [turn(1)] }))).injected} />)
     expect(vi.getTimerCount()).toBe(0)
@@ -1875,7 +1936,9 @@ describe('ChatDetail (D18, D30 density)', () => {
   it('shows a reconnect failure with the unsent message', () => {
     const failed: EventItem = { seq: 1, kind: 'event', event: 'reconnect-failed', at: NOW - 60_000 * 2, message: '继续', error: 'process exited' }
     const { container } = render(<ChatDetail {...detailProps(fakeSource(detailSnapshot({ entries: [failed] }))).injected} />)
-    expect((container.querySelector('[data-event="reconnect-failed"]') as HTMLElement).textContent).toBe('重连失败:process exited · 未能发送:继续' + formatTurnTime(t, failed, NOW))
+    const eventEl = container.querySelector('[data-event="reconnect-failed"]') as HTMLElement
+    expect(eventEl.querySelector('[data-event-sep][data-shimmer-decoration]')).not.toBeNull()
+    expect(eventEl.textContent).toBe('重连失败:process exited未能发送:继续' + formatTurnTime(t, failed, NOW))
   })
 
   it('shows one grey line for an empty log, and none while loading', () => {
@@ -1887,18 +1950,16 @@ describe('ChatDetail (D18, D30 density)', () => {
     expect(screen.getByText('正在读取…')).toBeTruthy()
   })
 
-  it('previews up to two question lines and three answer lines, clamped, and flags more as full text', () => {
+  it('renders slim 1-line prompt & answer previews on collapsed history cards with no nested PromptBrief or full-hint (1.3.1)', () => {
     const long = turn(1, { message: '问一\n\n问二\n问三', output: '答一\n答二\n答三\n答四' })
     const fits = turn(2, { message: '问一\n问二', output: '答一\n答二\n答三' })
     const { container } = render(<ChatDetail {...detailProps(fakeSource(detailSnapshot({ entries: [long, fits] }))).injected} />)
-    const q = container.querySelector('[data-seq="1"] [data-question]') as HTMLElement
-    const a = container.querySelector('[data-seq="1"] [data-answer]') as HTMLElement
-    expect(q.textContent).toBe('问一\n问二…')
-    expect(a.textContent).toBe('答一\n答二\n答三…')
-    expect(q.style.webkitLineClamp).toBe('2')
-    expect(a.style.webkitLineClamp).toBe('3')
-    expect(container.querySelector('[data-seq="1"] [data-full-hint]')?.textContent).toBe('全文 · 4 行')
-    expect(container.querySelector('[data-seq="2"] [data-full-hint]')).toBeNull()
+    fireEvent.click(within(container.querySelector('[data-earlier]') as HTMLElement).getByRole('button', { name: /更早的 1 条记录/ }))
+    const row1 = container.querySelector('li[data-seq="1"]') as HTMLElement
+    expect(row1.querySelector('[data-prompt-brief]')).toBeNull()
+    expect(row1.querySelector('[data-question]')?.textContent).toBe('↗ 问一…')
+    expect(row1.querySelector('[data-answer]')?.textContent).toBe('答一…')
+    expect(row1.querySelector('[data-full-hint]')).toBeNull()
   })
 
   it('uses the shared times and hover titles for today, yesterday, earlier dates and a subsecond turn', () => {
@@ -1911,18 +1972,17 @@ describe('ChatDetail (D18, D30 density)', () => {
     }
   })
 
-  it('cleans previews and renders both expanded bodies with the official HTML omission flag', () => {
+  it('cleans previews and renders focal expanded body with the official HTML omission flag', () => {
     const row = turn(1, { message: '**任务**', output: '检查 <i>结果</i>' })
     const { container } = render(<ChatDetail {...detailProps(fakeSource(detailSnapshot({ entries: [row] }))).injected} />)
     expect(container.querySelector('[data-question]')?.textContent).toBe('任务')
-    fireEvent.click(head(container, 1))
     const body = container.querySelector('[data-full="output"] [data-md="body"]')!
     expect(body.getAttribute('data-omit-html')).toBe('true')
     expect(body.textContent).toBe('检查 结果')
     expect(body.querySelector('i')).toBeNull()
   })
 
-  it('rails a turn red for an error, orange for a stop short or a fresh-session answer, and none when it completed plainly', () => {
+  it('marks turn status with leading StateDot and tags without 3px left rails (D84)', () => {
     const entries = [
       turn(1),
       turn(2, { stopReason: 'error' }),
@@ -1931,18 +1991,15 @@ describe('ChatDetail (D18, D30 density)', () => {
       turn(5, { freshSession: true }),
     ]
     const { container } = render(<ChatDetail {...detailProps(fakeSource(detailSnapshot({ entries }))).injected} />)
-    fireEvent.click(screen.getByRole('button', { name: /更早的 2 条记录/ }))
-    const rail = (seq: number): [string | null, string] => {
-      const row = container.querySelector(`[data-seq="${seq}"]`) as HTMLElement
-      return [row.getAttribute('data-rail'), (row.querySelector('[data-panel-card]') as HTMLElement).style.borderLeft]
-    }
-    expect(rail(1)[0]).toBeNull()
-    expect(rail(2)[0]).toBe('error')
-    expect(rail(2)[1]).toMatch(/3px solid var\(--dsw-alias-state-error-primary\)/)
-    for (const seq of [3, 4, 5]) {
-      expect(rail(seq)[0]).toBe('warn')
-      expect(rail(seq)[1]).toMatch(/3px solid var\(--dsw-alias-state-warn-primary\)/)
-    }
+    fireEvent.click(screen.getByRole('button', { name: /更早的 4 条记录/ }))
+    expect(container.querySelector('[data-rail]')).toBeNull()
+    const dotOf = (seq: number): string | null =>
+      container.querySelector(`[data-seq="${seq}"] [data-turn-head] [data-dot]`)?.getAttribute('data-dot') ?? null
+    expect(dotOf(1)).toBe('done')
+    expect(dotOf(2)).toBe('error')
+    expect(dotOf(3)).toBe('warning')
+    expect(dotOf(4)).toBe('warning')
+    expect(dotOf(5)).toBe('done')
   })
 
   it('ends the meta line with the cwd\'s last segment only', () => {
@@ -1950,65 +2007,71 @@ describe('ChatDetail (D18, D30 density)', () => {
     expect(cwdName('C:\\work\\repo\\')).toBe('repo')
     expect(cwdName('/')).toBe('/')
     const { container } = render(<ChatDetail {...detailProps(fakeSource(detailSnapshot({ chat: chat({ cwd: '/Users/me/Developer/dsh-acp-resume', turnCount: 12 }) }))).injected} />)
-    expect(container.querySelector('[data-meta]')?.textContent).toBe(`12 轮 · ${formatTurnTime(t, { at: chat().lastActive }, NOW)} · dsh-acp-resume`)
+    expect([...container.querySelectorAll('[data-meta] [data-meta-item]')].map(n => n.textContent)).toEqual(['12 轮', formatTurnTime(t, { at: chat().lastActive }, NOW), 'dsh-acp-resume'])
     expect(screen.getByRole('heading', { level: 2 }).getAttribute('title')).toContain('cwd /Users/me/Developer/dsh-acp-resume')
   })
 
-  it('marks a cut turn with "full text · N lines" at the end of the answer line, and a fully shown one with nothing', () => {
+  it('omits legacy full-hint lines on slim collapsed history cards (1.3.1)', () => {
     const entries = [turn(1, { message: '一\n二\n三', messageMore: true }), turn(2, { message: '就一行', output: '也一行' })]
     const { container } = render(<ChatDetail {...detailProps(fakeSource(detailSnapshot({ entries }))).injected} />)
-    expect(container.querySelector('[data-seq="1"] [data-full-hint]')?.textContent).toBe('展开全文')
+    fireEvent.click(within(container.querySelector('[data-earlier]') as HTMLElement).getByRole('button', { name: /更早的 1 条记录/ }))
+    expect(container.querySelector('[data-seq="1"] [data-full-hint]')).toBeNull()
     expect(container.querySelector('[data-seq="2"] [data-full-hint]')).toBeNull()
   })
 
-  it('toggles a turn from its whole row (click or Enter), and the open turn ends with a collapse button', async () => {
-    const { container } = render(<ChatDetail {...detailProps(fakeSource(detailSnapshot({ entries: [turn(1, { messageMore: true })] }))).injected} />)
+  it('toggles a history turn from its header (click or Enter) with unified body and no bottom collapse button (1.3.1)', async () => {
+    const { container } = render(<ChatDetail {...detailProps(fakeSource(detailSnapshot({ entries: [turn(1, { messageMore: true }), turn(2)] }))).injected} />)
+    fireEvent.click(within(container.querySelector('[data-earlier]') as HTMLElement).getByRole('button', { name: /更早的 1 条记录/ }))
     const row = head(container, 1)
     expect(row.getAttribute('role')).toBe('button')
     expect(row.getAttribute('tabindex')).toBe('0')
     expect(row.getAttribute('aria-expanded')).toBe('false')
     await act(async () => { fireEvent.click(row) })
     expect(row.getAttribute('aria-expanded')).toBe('true')
-    const reply = container.querySelector('[data-full="output"]') as HTMLElement
+    const reply = container.querySelector('li[data-seq="1"] [data-full="output"]') as HTMLElement
     fireEvent.mouseDown(reply)
     fireEvent.click(reply)
     expect(row.getAttribute('aria-expanded')).toBe('true')
-    expect((container.querySelector('[data-full="message"]') as HTMLElement).style.maxHeight).toBe('')
-    expect(container.querySelector('[data-seq="1"] [data-full-hint]')).toBeNull()
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '收起第 1 条' })) })
+    // No bottom collapse button; header click collapses the turn cleanly.
+    expect(screen.queryByRole('button', { name: '收起第 1 条' })).toBeNull()
+    await act(async () => { fireEvent.click(row) })
     expect(row.getAttribute('aria-expanded')).toBe('false')
     await act(async () => { fireEvent.keyDown(row, { key: 'Enter' }) })
     expect(row.getAttribute('aria-expanded')).toBe('true')
   })
 
-  it('keeps at most one turn open: opening another closes the first', async () => {
-    const { container } = render(<ChatDetail {...detailProps(fakeSource(detailSnapshot({ entries: [turn(1), turn(2)] }))).injected} />)
+  it('keeps at most one history turn open inside EarlierHistory: opening another closes the first', async () => {
+    const { container } = render(<ChatDetail {...detailProps(fakeSource(detailSnapshot({ entries: [turn(1), turn(2), turn(3)] }))).injected} />)
+    fireEvent.click(within(container.querySelector('[data-earlier]') as HTMLElement).getByRole('button', { name: /更早的 2 条记录/ }))
     await act(async () => { fireEvent.click(head(container, 1)) })
-    expect(container.querySelectorAll('[data-open]')).toHaveLength(1)
+    expect(container.querySelectorAll('li[data-open]')).toHaveLength(1)
     await act(async () => { fireEvent.click(head(container, 2)) })
-    expect([...container.querySelectorAll('[data-open]')].map(li => li.getAttribute('data-seq'))).toEqual(['2'])
+    expect([...container.querySelectorAll('li[data-open]')].map(li => li.getAttribute('data-seq'))).toEqual(['2'])
   })
 
-  it('fetches the full text once when the preview is cut, and never when it is complete', async () => {
-    const source = fakeSource(detailSnapshot({ entries: [turn(1, { message: '问…', output: '答…', messageMore: true, outputMore: true }), turn(2)] }))
+  it('fetches the full text once when a history turn is cut, and never when it is complete', async () => {
+    const source = fakeSource(detailSnapshot({ entries: [turn(1, { message: '问…', output: '答…', messageMore: true, outputMore: true }), turn(2), turn(3)] }))
     const { container } = render(<ChatDetail {...detailProps(source).injected} />)
-    expect(container.querySelector('[data-full]')).toBeNull()
+    expect(source.loadEntry).not.toHaveBeenCalled()
+    fireEvent.click(within(container.querySelector('[data-earlier]') as HTMLElement).getByRole('button', { name: /更早的 2 条记录/ }))
     await act(async () => { fireEvent.click(head(container, 1)) })
     expect(source.loadEntry).toHaveBeenCalledWith(1)
-    expect(container.querySelector('[data-seq="1"] [data-full="message"]')?.textContent).toBe('完整问题1')
-    expect(container.querySelector('[data-seq="1"] [data-full="output"]')?.textContent).toBe('完整回答1')
+    const li1 = container.querySelector('li[data-seq="1"]') as HTMLElement
+    expect(li1.querySelector('[data-full="output"]')?.textContent).toBe('完整回答1')
+    // PromptBrief starts collapsed in expanded turn; expand it to verify full fetched message.
+    fireEvent.click(within(li1).getByRole('button', { name: zh.liveShowPrompt }))
+    expect(li1.querySelector('[data-full="message"]')?.textContent).toBe('完整问题1')
     await act(async () => { fireEvent.click(head(container, 1)) })
     await act(async () => { fireEvent.click(head(container, 1)) })
     expect(source.loadEntry).toHaveBeenCalledTimes(1)
     await act(async () => { fireEvent.click(head(container, 2)) })
     expect(source.loadEntry).toHaveBeenCalledTimes(1)
-    expect(container.querySelector('[data-seq="2"] [data-full="message"]')?.textContent).toBe('问题2')
+    expect(container.querySelector('li[data-seq="2"] [data-full="output"]')?.textContent).toBe('回答2')
   })
 
   it('hides the diagnostic behind its own toggle, and tags an error turn', async () => {
     const { container } = render(<ChatDetail {...detailProps(fakeSource(detailSnapshot({ entries: [turn(2, { stopReason: 'error', diagnostic: 'stage: prompt' })] }))).injected} />)
     expect(within(container.querySelector('[data-seq="2"]') as HTMLElement).getByText('出错').closest('[data-tag]')?.getAttribute('data-tone')).toBe('danger')
-    await act(async () => { fireEvent.click(head(container, 2)) })
     expect(container.querySelector('[data-diagnostic]')).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: '查看诊断' }))
     expect(container.querySelector('[data-diagnostic]')?.textContent).toBe('stage: prompt')
@@ -2028,13 +2091,13 @@ describe('ChatDetail (D18, D30 density)', () => {
     ]
     const view = render(<ChatDetail {...detailProps(fakeSource(detailSnapshot({ entries, fetchedAt: now }))).injected} />)
 
-    // Recent quota turn (#5): warning tone tag + orange rail (not danger/red).
+    // Recent quota turn (#5): warning tone tag + warning dot (not danger/red, zero 3px rail).
     const recentQuota = view.container.querySelector('[data-seq="5"]') as HTMLElement
-    const zhTag = within(recentQuota).getByText(zh.stopQuota).closest('[data-tag]') as HTMLElement
+    const zhTag = within(recentQuota.querySelector('[data-turn-head]') as HTMLElement).getByText(zh.stopQuota).closest('[data-tag]') as HTMLElement
     expect(zhTag.textContent).toBe('额度耗尽')
     expect(zhTag.getAttribute('data-tone')).toBe('warning')
-    expect(recentQuota.getAttribute('data-rail')).toBe('warn')
-    expect((recentQuota.querySelector('[data-panel-card]') as HTMLElement).style.borderLeft).toMatch(/3px solid var\(--dsw-alias-state-warn-primary\)/)
+    expect(recentQuota.querySelector('[data-rail]')).toBeNull()
+    expect(recentQuota.querySelector('[data-turn-head] [data-dot]')?.getAttribute('data-dot')).toBe('warning')
 
     // Folded earlier history (#1 quota + #2 generic error): 1 failed, 1 need attention (quota counted under warning, not error).
     const earlier = within(view.container.querySelector('[data-earlier]') as HTMLElement)
@@ -2044,16 +2107,16 @@ describe('ChatDetail (D18, D30 density)', () => {
     // English copy check.
     view.rerender(<ChatDetail {...detailProps(fakeSource(detailSnapshot({ entries, fetchedAt: now })), { t: translator(en) }).injected} />)
     const enQuota = view.container.querySelector('[data-seq="5"]') as HTMLElement
-    const enTag = within(enQuota).getByText(en.stopQuota).closest('[data-tag]') as HTMLElement
+    const enTag = within(enQuota.querySelector('[data-turn-head]') as HTMLElement).getByText(en.stopQuota).closest('[data-tag]') as HTMLElement
     expect(enTag.textContent).toBe('quota used up')
     expect(enTag.getAttribute('data-tone')).toBe('warning')
-    expect(enQuota.getAttribute('data-rail')).toBe('warn')
+    expect(enQuota.querySelector('[data-turn-head] [data-dot]')?.getAttribute('data-dot')).toBe('warning')
     const enEarlier = within(view.container.querySelector('[data-earlier]') as HTMLElement)
     expect(enEarlier.getByText('1 failed')).toBeTruthy()
     expect(enEarlier.getByText('1 need attention')).toBeTruthy()
   })
 
-  it('renders an upstream-unavailable turn with warning tag, orange rail, zh/en copy, and counts it as warning rather than error (D50)', () => {
+  it('renders an upstream-unavailable turn with warning tag, warning dot, zh/en copy, and counts it as warning rather than error (D50)', () => {
     const now = new Date(2026, 10, 30, 12).getTime()
     const day = 86400000
     const entries = [
@@ -2066,11 +2129,11 @@ describe('ChatDetail (D18, D30 density)', () => {
     const view = render(<ChatDetail {...detailProps(fakeSource(detailSnapshot({ entries, fetchedAt: now }))).injected} />)
 
     const recent = view.container.querySelector('[data-seq="5"]') as HTMLElement
-    const zhTag = within(recent).getByText(zh.stopUpstream).closest('[data-tag]') as HTMLElement
+    const zhTag = within(recent.querySelector('[data-turn-head]') as HTMLElement).getByText(zh.stopUpstream).closest('[data-tag]') as HTMLElement
     expect(zhTag.textContent).toBe('上游暂不可用')
     expect(zhTag.getAttribute('data-tone')).toBe('warning')
-    expect(recent.getAttribute('data-rail')).toBe('warn')
-    expect((recent.querySelector('[data-panel-card]') as HTMLElement).style.borderLeft).toMatch(/3px solid var\(--dsw-alias-state-warn-primary\)/)
+    expect(recent.querySelector('[data-rail]')).toBeNull()
+    expect(recent.querySelector('[data-turn-head] [data-dot]')?.getAttribute('data-dot')).toBe('warning')
 
     const earlier = within(view.container.querySelector('[data-earlier]') as HTMLElement)
     expect(earlier.getByText('1 出错')).toBeTruthy()
@@ -2078,47 +2141,50 @@ describe('ChatDetail (D18, D30 density)', () => {
 
     view.rerender(<ChatDetail {...detailProps(fakeSource(detailSnapshot({ entries, fetchedAt: now })), { t: translator(en) }).injected} />)
     const enRecent = view.container.querySelector('[data-seq="5"]') as HTMLElement
-    const enTag = within(enRecent).getByText(en.stopUpstream).closest('[data-tag]') as HTMLElement
+    const enTag = within(enRecent.querySelector('[data-turn-head]') as HTMLElement).getByText(en.stopUpstream).closest('[data-tag]') as HTMLElement
     expect(enTag.textContent).toBe('upstream unavailable')
     expect(enTag.getAttribute('data-tone')).toBe('warning')
-    expect(enRecent.getAttribute('data-rail')).toBe('warn')
+    expect(enRecent.querySelector('[data-turn-head] [data-dot]')?.getAttribute('data-dot')).toBe('warning')
     expect(Object.keys(en).sort()).toEqual(Object.keys(zh).sort())
   })
 
   it('shows the failure when the full text cannot be read, keeping the preview', async () => {
     const source = fakeSource(detailSnapshot({ entries: [turn(1, { message: '问…', messageMore: true })] }), async () => { throw new Error('acp-resume/unknown-turn: trimmed') })
     const { container } = render(<ChatDetail {...detailProps(source).injected} />)
-    await act(async () => { fireEvent.click(head(container, 1)) })
-    expect(screen.getByRole('alert').textContent).toBe('读取全文失败:acp-resume/unknown-turn: trimmed')
+    expect((await screen.findByRole('alert')).textContent).toBe('读取全文失败:acp-resume/unknown-turn: trimmed')
+    fireEvent.click(screen.getByRole('button', { name: zh.liveShowPrompt }))
     expect(container.querySelector('[data-full="message"]')?.textContent).toBe('问…')
   })
 
-  it('keeps four entries visible and folds older days, counts and paging below the newest three', () => {
+  it('folds all earlier entries above the focal latest turn with day headers, error/event counts, and paging (1.3.1)', () => {
     const now = new Date(2026, 10, 26, 12).getTime()
     const day = 86400000
     const rows = [lostEvent(1), turn(2, { stopReason: 'error' }), turn(3), turn(4), turn(5)]
       .map((item, i) => ({ ...item, at: now - (i === 0 ? 2 : i === 1 ? 1 : 0) * day }))
     const view = render(<ChatDetail {...detailProps(fakeSource(detailSnapshot({ entries: rows.slice(1), fetchedAt: now }))).injected} />)
-    expect(view.container.querySelectorAll('li[data-seq]')).toHaveLength(4)
-    expect(view.container.querySelector('[data-earlier]')).toBeNull()
+    // Focal turn #5 sits expanded below the collapsed top "更早的 3 条记录" bar.
+    expect(view.container.querySelector('[data-focal-turn][data-seq="5"]')).not.toBeNull()
+    expect(view.container.querySelectorAll('li[data-seq]')).toHaveLength(0)
+    expect(view.container.querySelector('[data-earlier]')?.textContent).toContain('更早的 3 条记录')
+
     const source = fakeSource(detailSnapshot({ entries: rows, total: 8, fetchedAt: now }))
     view.rerender(<ChatDetail {...detailProps(source).injected} />)
-    expect([...view.container.querySelectorAll('li[data-seq]')].map(el => el.getAttribute('data-seq'))).toEqual(['5','4','3'])
     const earlier = within(view.container.querySelector('[data-earlier]') as HTMLElement)
     expect(earlier.getByText('1 出错')).toBeTruthy()
     expect(earlier.getByText('1 事件')).toBeTruthy()
     expect(earlier.getByText('+3 条未加载')).toBeTruthy()
-    expect(earlier.getByText('11-24 12:00 – 昨天 12:00')).toBeTruthy()
+    expect(earlier.getByText('11-24 12:00 – 12:00')).toBeTruthy()
     expect(screen.queryByText('加载更早的记录')).toBeNull()
-    fireEvent.click(earlier.getByRole('button', { name: /更早的 2 条记录/ }))
-    expect(earlier.getAllByRole('heading').map(el => el.textContent)).toEqual(['昨天', '11-24'])
+    fireEvent.click(earlier.getByRole('button', { name: /更早的 4 条记录/ }))
+    expect(earlier.getAllByRole('heading').map(el => el.textContent)).toEqual(['今天', '昨天', '11-24'])
     fireEvent.click(earlier.getByText('加载更早的记录'))
     expect(source.loadMore).toHaveBeenCalledTimes(1)
   })
 
   it('offers older entries when the log holds more than is shown', () => {
     const source = fakeSource(detailSnapshot({ entries: [turn(5), turn(6)], total: 6 }))
-    render(<ChatDetail {...detailProps(source).injected} />)
+    const { container } = render(<ChatDetail {...detailProps(source).injected} />)
+    fireEvent.click(within(container.querySelector('[data-earlier]') as HTMLElement).getByRole('button', { name: /更早的 1 条记录/ }))
     expect(screen.getByText('显示最近 2 / 共 6 条')).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: '加载更早的记录' }))
     expect(source.loadMore).toHaveBeenCalledTimes(1)
@@ -2153,16 +2219,16 @@ describe('ChatDetail (D18, D30 density)', () => {
     expect((screen.getByRole('menuitem', { name: '释放进程' }) as HTMLButtonElement).disabled).toBe(true)
   })
 
-  it('asks before releasing while a turn is in flight; confirm releases without closing the tab', async () => {
+  it('asks before stopping while a turn is in flight via ⋯ menu; confirm stops without closing the tab', async () => {
     const { injected, info } = detailProps(fakeSource(detailSnapshot({ entries: [{ kind: 'running', message: '长任务', startedAt: NOW - 5_000 }] })))
     render(<ChatDetail {...injected} />)
-    pick('释放进程')
-    const dialog = screen.getByRole('dialog', { name: '释放 chat-a1b2c3d4?' })
+    pick('停止本轮')
+    const dialog = screen.getByRole('dialog', { name: '停止 chat-a1b2c3d4 的本轮任务?' })
     expect(within(dialog).getByText('将中止正在运行的本轮任务并释放进程(历史记录保留,后续仍可重连)。')).toBeTruthy()
     fireEvent.click(within(dialog).getByRole('button', { name: '取消' }))
     expect(injected.close).not.toHaveBeenCalled()
-    pick('释放进程')
-    await act(async () => { fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '释放' })) })
+    pick('停止本轮')
+    await act(async () => { fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '停止本轮' })) })
     expect(injected.close).toHaveBeenCalledWith(`chat-${UUID_A}`)
     expect(injected.purge).not.toHaveBeenCalled()
     expect(info.closeTab).not.toHaveBeenCalled()
@@ -2220,20 +2286,17 @@ describe('ChatDetail (D18, D30 density)', () => {
     const b = fakeSource(detailSnapshot({ chat: chat({ chatId: `chat-${UUID_B}`, label: '乙' }), entries: [turn(1, { message: '乙问' })] }))
     const first = detailProps(a, { sourceFor: id => (id === `chat-${UUID_A}` ? a : b) })
     const second = detailProps(b, { sourceFor: id => (id === `chat-${UUID_A}` ? a : b) }, tabInfo(chatAddress(`chat-${UUID_B}`)))
-    const { container } = render(<><ChatDetail {...first.injected} /><ChatDetail {...second.injected} /></>)
+    render(<><ChatDetail {...first.injected} /><ChatDetail {...second.injected} /></>)
     expect(screen.getByText('乙')).toBeTruthy()
-    await act(async () => { fireEvent.click(head(container, 1)) })
-    expect(a.loadEntry).toHaveBeenCalledTimes(1)
+    await vi.waitFor(() => expect(a.loadEntry).toHaveBeenCalledTimes(1))
     expect(b.loadEntry).not.toHaveBeenCalled()
   })
 
   it('renders in English too', () => {
     const { injected } = detailProps(fakeSource(detailSnapshot({ entries: [turn(1, { message: 'a\nb', messageMore: true })] })), { t: translator(en) })
     const { container } = render(<ChatDetail {...injected} />)
-    expect(screen.getByText('Turn history')).toBeTruthy()
-    expect(container.querySelector('[data-meta]')?.textContent).toBe(`2 turns · ${formatTurnTime(translator(en), { at: chat().lastActive }, NOW)} · tmp`)
+    expect([...container.querySelectorAll('[data-meta] [data-meta-item]')].map(n => n.textContent)).toEqual(['2 turns', formatTurnTime(translator(en), { at: chat().lastActive }, NOW), 'tmp'])
     expect(within(container.querySelector('[data-seq="1"]') as HTMLElement).getByText(formatTurnTime(translator(en), turn(1), NOW))).toBeTruthy()
-    expect(container.querySelector('[data-full-hint]')?.textContent).toBe('Show full text')
     expect(screen.getByRole('button', { name: 'More actions' })).toBeTruthy()
   })
 
@@ -2250,7 +2313,7 @@ describe('ChatDetail (D18, D30 density)', () => {
     const header = container.querySelector('header') as HTMLElement
     const scrollBody = container.querySelector('[data-detail-scroll]') as HTMLElement
     const liveSection = container.querySelector('[data-live-section]') as HTMLElement
-    const styleEl = container.querySelector('style') as HTMLStyleElement
+    const styleEl = document.head.querySelector(`style[${COMPACT_STYLE_ATTR}]`) as HTMLStyleElement
 
     expect(root.style.overflow).toBe('hidden')
     expect(header.style.position).not.toBe('sticky')
@@ -2264,6 +2327,7 @@ describe('ChatDetail (D18, D30 density)', () => {
     expect(styleEl.textContent).toContain('.md-code-block > :has(> [data-code-block-banner]) { position: static; z-index: auto; }')
     expect(styleEl.textContent).toContain('[data-detail-offscreen]')
     expect(styleEl.textContent).toContain('animation-play-state: paused !important')
+    expect(styleEl.textContent).not.toContain('[data-detail-offscreen] *')
   })
 
   it('pauses RunningWorkspace shimmer/animations and offscreen scroll updates via IntersectionObserver and tab visibility (D49)', () => {
@@ -2601,13 +2665,14 @@ describe('snapshot-equal (D21)', () => {
 })
 
 
-describe('D44 per-chat controls', () => {
-  it.each([['zh', zh], ['en', en]] as const)('renders the three reported agy catalogs and refreshes once per selection in %s', async (_, copy) => {
+describe('D44 per-chat controls (in ChatDetail header since 1.3.0)', () => {
+  it.each([['zh', zh], ['en', en]] as const)('renders the three reported agy catalogs in ChatDetail and refreshes once per selection in %s', async (_, copy) => {
     let model = neon
     const read = vi.fn(async () => ({ backend: 'agy', supported: true, canChange: true, ...readSessionChoices({ configOptions: configOptions(model) }) }))
     const change = vi.fn(async (_id: string, field: 'model' | 'effort', value: string) => { if (field === 'model') model = value })
     const settings = { read, change }
-    render(<ChatsPanel {...props(ready([chat()]), { settings, t: translator(copy) })} />)
+    const { injected } = detailProps(fakeSource(detailSnapshot({ chat: chat() })), { settings, t: translator(copy) })
+    render(<ChatDetail {...injected} />)
     expect(read).not.toHaveBeenCalled()
     fireEvent.click(screen.getByRole('button', { name: new RegExp(copy.sessionSettings) }))
     const modelInput = await screen.findByRole('combobox', { name: copy.sessionModel })
@@ -2620,18 +2685,24 @@ describe('D44 per-chat controls', () => {
     await act(async () => { fireEvent.change(modelInput, { target: { value: orchestrator } }) })
     expect((modelInput as HTMLSelectElement).selectedOptions[0]?.text).toBe('Orchestrator (Neon)')
     expect(screen.queryByRole('combobox', { name: copy.sessionEffort })).toBeNull()
-    expect(screen.getByText(copy.sessionEffort + ' · ' + copy.effortNotOffered)).toBeTruthy()
+    const notOffered = document.querySelector('[data-effort-not-offered]') as HTMLElement
+    expect(notOffered).not.toBeNull()
+    expect(notOffered.textContent).not.toContain('·')
+    expect(notOffered.textContent).toContain(copy.sessionEffort)
+    expect(notOffered.textContent).toContain(copy.effortNotOffered)
+    expect(notOffered.querySelector('[data-hint-sep][data-shimmer-decoration]')).not.toBeNull()
     expect(read).toHaveBeenCalledTimes(3)
     expect(change).toHaveBeenCalledTimes(2)
   })
 
-  it('renders disabled selectors during a turn and explanations for released and Codex chats', async () => {
+  it('renders disabled selectors during a turn and explanations for released and Codex chats in ChatDetail', async () => {
     const show = async (data: ChatOptions, active: boolean) => {
       const inFlight = data.reason === 'running' ? { chatId: 'a', startedAt: NOW, message: 'test' } : undefined
-      render(<ChatsPanel {...props(ready([chat({ active, inFlight })]), {
-        settings: { read: async () => data, change: vi.fn() }, t: translator(en),
-      })} />)
-      if (!active) fireEvent.click(screen.getByRole('button', { name: /^Released \(1\)/ }))
+      const { injected } = detailProps(fakeSource(detailSnapshot({ chat: chat({ active, inFlight }) })), {
+        settings: { read: async () => data, change: vi.fn() },
+        t: translator(en),
+      })
+      render(<ChatDetail {...injected} />)
       await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Settings for this chat/ })) })
     }
     await show({ ...readSessionChoices({ configOptions: configOptions(neon) }), supported: true, canChange: false, backend: 'agy', reason: 'running' }, true)
@@ -2666,11 +2737,12 @@ describe('D44 per-chat controls', () => {
     expect(call).toHaveBeenCalledTimes(1)
   })
 
-  it('updates the list row after a confirmed change and surfaces the restart hint on a rejected release', async () => {
+  it('updates ChatDetail settings after a confirmed change (keeping list free of ChatSettings) and surfaces the restart hint on a rejected release', async () => {
     let model = neon
     const baseRpc = mockRpc(() => [chat({ currentModel: model, currentEffort: 'high' })])
     const call = vi.fn<PanelRpc['call']>(async (channel, endpoint, payload) => {
       if (endpoint === 'acpResumeInfo/features') return { ok: true, value: defaultFeatureView.features }
+      if (endpoint === 'acpResume/turns') return { ok: true, value: { chat: chat({ currentModel: model, currentEffort: 'high' }), entries: [], total: 0 } }
       if (endpoint === 'acpResume/chatOptions') return { ok: true, value: {
         ...readSessionChoices({ configOptions: configOptions(model) }), backend: 'agy', supported: true, canChange: true,
       } }
@@ -2683,15 +2755,25 @@ describe('D44 per-chat controls', () => {
       if (endpoint === 'acpResume/close') return { ok: false, error: { code: 'gateway/arguments-invalid', message: 'unexpected "sessionId"' } }
       return baseRpc.call(channel, endpoint, payload)
     })
-    const { ctx, list } = await panelConnection({ call })
+    const { ctx, list, detail } = await panelConnection({ call })
     try {
       renderBody(list)
+      await screen.findByText('chat-a1b2c3d4')
+      // 1.3.0: list cards no longer mount per-chat settings.
+      expect(document.querySelector('[data-chat-settings]')).toBeNull()
+      cleanup()
+
+      const useTabInfo = tabInfo(chatAddress(chat().chatId)).hook
+      render(<ChatDetail {...detail} useTabInfo={useTabInfo} t={translator(zh)} />)
       fireEvent.click(await screen.findByRole('button', { name: /仅此会话设置/ }))
       expect(document.querySelector('[data-chat-settings] [data-disclosure-row]')).toBeTruthy()
       expect(document.querySelector('[data-chat-settings] [data-icon="sliders"]')).toBeTruthy()
       expect(document.querySelector('[data-chat-settings]')?.textContent).not.toMatch(/[▾▴]/)
       fireEvent.change(await screen.findByRole('combobox', { name: '模型' }), { target: { value: sonnet } })
-      expect(await screen.findByText(sonnet + ' · high')).toBeTruthy()
+      await vi.waitFor(() => {
+        expect([...document.querySelectorAll('[data-chat-settings] [data-settings-value]')].map(n => n.textContent)).toEqual([sonnet, 'high'])
+      })
+      expect(document.querySelectorAll('[data-chat-settings] [data-settings-sep]')).toHaveLength(2)
       fireEvent.click(screen.getByRole('button', { name: '更多操作' }))
       fireEvent.click(within(screen.getByRole('menu')).getByRole('menuitem', { name: '释放进程' }))
       expect(await screen.findByText(zh.restartForChatActions)).toBeTruthy()
@@ -2701,20 +2783,25 @@ describe('D44 per-chat controls', () => {
 
   it('renders running, released-editable, choicesUnknown, Codex, and active copy in zh and en (D48)', async () => {
     for (const copy of [zh, en]) {
+      const mountDetail = (target: PanelChat, settings: { read: (id: string) => Promise<ChatOptions>; change: (id: string, field: 'model' | 'effort', value: string) => Promise<void> }) => {
+        const { injected } = detailProps(fakeSource(detailSnapshot({ chat: target })), { settings, t: translator(copy) })
+        render(<ChatDetail {...injected} />)
+      }
+
       // Active idle
-      render(<ChatsPanel {...props(ready([chat({ active: true })]), {
-        settings: { read: async () => ({ ...readSessionChoices({ configOptions: configOptions(neon) }), backend: 'agy', supported: true, canChange: true }), change: vi.fn() },
-        t: translator(copy),
-      })} />)
+      mountDetail(chat({ active: true }), {
+        read: async () => ({ ...readSessionChoices({ configOptions: configOptions(neon) }), backend: 'agy', supported: true, canChange: true }),
+        change: vi.fn(),
+      })
       await act(async () => { fireEvent.click(screen.getByRole('button', { name: new RegExp(copy.sessionSettings) })) })
       expect(screen.getByText(copy.switchLifetime)).toBeTruthy()
       cleanup()
 
       // Running
-      render(<ChatsPanel {...props(ready([chat({ active: true, inFlight: { chatId: 'a', startedAt: NOW, message: 'work' } })]), {
-        settings: { read: async () => ({ ...readSessionChoices({ configOptions: configOptions(neon) }), backend: 'agy', supported: true, canChange: false, reason: 'running' }), change: vi.fn() },
-        t: translator(copy),
-      })} />)
+      mountDetail(chat({ active: true, inFlight: { chatId: 'a', startedAt: NOW, message: 'work' } }), {
+        read: async () => ({ ...readSessionChoices({ configOptions: configOptions(neon) }), backend: 'agy', supported: true, canChange: false, reason: 'running' }),
+        change: vi.fn(),
+      })
       await act(async () => { fireEvent.click(screen.getByRole('button', { name: new RegExp(copy.sessionSettings) })) })
       expect(screen.getByText(copy.switchRunning)).toBeTruthy()
       expect(screen.getAllByRole('combobox').every(el => (el as HTMLSelectElement).disabled)).toBe(true)
@@ -2723,14 +2810,10 @@ describe('D44 per-chat controls', () => {
       // Released (editable): dropdowns enabled, change succeeds, displays "next reconnect" copy
       let selectedModel = neon
       const change = vi.fn(async (_id: string, field: 'model' | 'effort', value: string) => { if (field === 'model') selectedModel = value })
-      render(<ChatsPanel {...props(ready([chat({ active: false })]), {
-        settings: {
-          read: async () => ({ ...readSessionChoices({ configOptions: configOptions(selectedModel) }), backend: 'agy', supported: true, canChange: true, reason: 'released' }),
-          change,
-        },
-        t: translator(copy),
-      })} />)
-      fireEvent.click(screen.getByRole('button', { name: new RegExp(copy.releasedGroup.replace('{count}', '1').replace(/[()]/g, '\\$&')) }))
+      mountDetail(chat({ active: false }), {
+        read: async () => ({ ...readSessionChoices({ configOptions: configOptions(selectedModel) }), backend: 'agy', supported: true, canChange: true, reason: 'released' }),
+        change,
+      })
       await act(async () => { fireEvent.click(screen.getByRole('button', { name: new RegExp(copy.sessionSettings) })) })
       const modelSelect = screen.getByRole('combobox', { name: copy.sessionModel }) as HTMLSelectElement
       expect(modelSelect.disabled).toBe(false)
@@ -2742,11 +2825,10 @@ describe('D44 per-chat controls', () => {
       cleanup()
 
       // Released (choicesUnknown): no selects, no error, shows unknown copy
-      render(<ChatsPanel {...props(ready([chat({ active: false })]), {
-        settings: { read: async () => ({ backend: 'agy', supported: true, canChange: true, choicesUnknown: true, reason: 'released' }), change: vi.fn() },
-        t: translator(copy),
-      })} />)
-      fireEvent.click(screen.getByRole('button', { name: new RegExp(copy.releasedGroup.replace('{count}', '1').replace(/[()]/g, '\\$&')) }))
+      mountDetail(chat({ active: false }), {
+        read: async () => ({ backend: 'agy', supported: true, canChange: true, choicesUnknown: true, reason: 'released' }),
+        change: vi.fn(),
+      })
       await act(async () => { fireEvent.click(screen.getByRole('button', { name: new RegExp(copy.sessionSettings) })) })
       expect(screen.getByText(copy.switchChoicesUnknown)).toBeTruthy()
       expect(screen.queryByRole('combobox')).toBeNull()
@@ -2754,10 +2836,10 @@ describe('D44 per-chat controls', () => {
       cleanup()
 
       // Codex unsupported
-      render(<ChatsPanel {...props(ready([chat({ active: true })]), {
-        settings: { read: async () => ({ backend: 'codex', supported: false, canChange: false, reason: 'codex session-level switch is not available yet' }), change: vi.fn() },
-        t: translator(copy),
-      })} />)
+      mountDetail(chat({ active: true }), {
+        read: async () => ({ backend: 'codex', supported: false, canChange: false, reason: 'codex session-level switch is not available yet' }),
+        change: vi.fn(),
+      })
       await act(async () => { fireEvent.click(screen.getByRole('button', { name: new RegExp(copy.sessionSettings) })) })
       expect(screen.getByText(copy.switchUnsupported)).toBeTruthy()
       cleanup()
@@ -2770,7 +2852,8 @@ describe('D44 per-chat controls', () => {
     }
   })
 
-  it('wires backendDefaults metadata from BackendStatus into ProfileSettings and blocks invalid effort (D48)', async () => {
+  it('wires backendDefaults metadata from BackendStatus into BundleConfig and blocks invalid effort (D48/1.3.2)', async () => {
+    const { BundleConfig } = await import('../src/client/ProfileSettings.tsx')
     const mutate = vi.fn(async () => true)
     const form = (value: Record<string, unknown>) => {
       const snap = { status: 'ready', writable: true, revision: 3, value }
@@ -2796,13 +2879,8 @@ describe('D44 per-chat controls', () => {
       check: async () => {},
     }
     const forms = { main: form({ roles: true, workflow: false, backendDefaults: {} }), dispatcher: form({}) }
-    render(<ChatsPanel {...props(ready([]), {
-      backendStatus,
-      profileForms: () => forms,
-      t: translator(zh),
-    })} />)
-    fireEvent.click(screen.getByRole('button', { name: zh.profileSettings }))
-    // The defaults block is a div inside the settings `<section>`; the save/validation `status` is a sibling of the block, inside that `<section>`.
+    render(<BundleConfig backendStatus={backendStatus} profileForms={() => forms} t={translator(zh)} />)
+    fireEvent.click(document.querySelector('[data-config-section="main"] [data-disclosure-row]') as HTMLElement)
     const section = (document.querySelector('[data-backend-defaults-section]') as HTMLElement).closest('section') as HTMLElement
     expect(section).toBeTruthy()
     expect(within(section).getAllByText(zh.backendAutomatic)).toHaveLength(2)
@@ -2813,8 +2891,6 @@ describe('D44 per-chat controls', () => {
     invalidOpt.value = 'max'
     agyEffort.appendChild(invalidOpt)
     fireEvent.change(agyEffort, { target: { value: 'max' } })
-    // The panel itself has a persistent screen-reader `status`; look for the settings one inside the section.
-    // The panel itself has a persistent screen-reader `status`; look for the settings one inside the section.
     expect(within(section).getByRole('status').textContent).toContain('is not a valid effort level for agy')
     expect(mutate).not.toHaveBeenCalled()
   })
@@ -2844,27 +2920,35 @@ describe('structured turn blocks (D58 Step 2)', () => {
   const text = (value: string) => ({ kind: 'text' as const, text: value })
   const rowOf = (el: Element): HTMLElement => within(el as HTMLElement).getAllByRole('button')[0] as HTMLElement
 
-  it('① a live thought stays open only while it is the timeline tail, folds when a tool or next block arrives, and respects manual toggles; history thoughts start folded', () => {
+  it('① a live thought starts collapsed to one streaming summary line (matching DSH ReasoningRow, 1.3.4), folds back when leaving tail, and respects manual toggles once settled; history thoughts start folded', () => {
     const view = render(<TurnBlocks blocks={[thought('先看看配置')]} live t={t} />)
     const thoughts = (): HTMLElement[] => [...view.container.querySelectorAll('[data-block="thought"]')] as HTMLElement[]
     const block = (): HTMLElement => thoughts()[0]!
-    expect(block().querySelector('[data-thought-body]')?.textContent).toBe('先看看配置')
+    // Single live tail step stays ungrouped and starts collapsed with inline summary (no autoOpen).
+    expect(view.container.querySelector('[data-process-group]')).toBeNull()
+    expect(block().querySelector('[data-thought-body]')).toBeNull()
+    expect(block().querySelector('[data-thought-summary]')?.textContent).toBe('先看看配置')
     expect(block().textContent).toContain(zh.turnThinking)
-    // A tool call arriving after the thought immediately folds it (D58 1.0.1 tail-only Auto rule).
+    // Clicking opens the live viewport; arriving tool forms a 2-step process group; opening group shows folded earlier thought.
+    fireEvent.click(rowOf(block()))
+    expect(block().querySelector('[data-thought-body]')?.textContent).toBe('先看看配置')
     view.rerender(<TurnBlocks blocks={[thought('先看看配置'), { kind: 'tool', toolCallId: 'c1', status: 'in_progress', startedAt: 1 }]} live t={t} />)
+    expect(view.container.querySelector('[data-process-group]')).not.toBeNull()
+    fireEvent.click(view.container.querySelector('[data-process-group] [data-disclosure-row]') as HTMLElement)
     expect(block().querySelector('[data-thought-body]')).toBeNull()
     expect(block().querySelector('[data-thought-summary]')?.textContent).toBe('先看看配置')
     expect(block().textContent).toContain(zh.turnThought)
-    // A second thought at the tail opens while the earlier thought stays folded; then text folds the tail thought too.
+    // A second thought at the tail also starts collapsed with inline summary inside the open group.
     view.rerender(<TurnBlocks blocks={[thought('先看看配置'), { kind: 'tool', toolCallId: 'c1', status: 'completed', startedAt: 1, endedAt: 2 }, thought('再核对结果')]} live t={t} />)
     expect(thoughts()[0]!.querySelector('[data-thought-body]')).toBeNull()
-    expect(thoughts()[1]!.querySelector('[data-thought-body]')?.textContent).toBe('再核对结果')
+    expect(thoughts()[1]!.querySelector('[data-thought-body]')).toBeNull()
+    expect(thoughts()[1]!.querySelector('[data-thought-summary]')?.textContent).toBe('再核对结果')
     view.rerender(<TurnBlocks blocks={[thought('先看看配置'), { kind: 'tool', toolCallId: 'c1', status: 'completed', startedAt: 1, endedAt: 2 }, thought('再核对结果'), text('答')]} live t={t} />)
     expect(thoughts()[0]!.querySelector('[data-thought-body]')).toBeNull()
     expect(thoughts()[1]!.querySelector('[data-thought-body]')).toBeNull()
     fireEvent.click(rowOf(block()))
     expect(block().querySelector('[data-thought-body]')?.textContent).toBe('先看看配置')
-    // The reader's choice stands as the turn goes on.
+    // The reader's manual choice on a non-tail thought stands as the turn goes on.
     view.rerender(<TurnBlocks blocks={[thought('先看看配置'), { kind: 'tool', toolCallId: 'c1', status: 'completed', startedAt: 1, endedAt: 2 }, thought('再核对结果'), text('答复完成')]} live t={t} />)
     expect(block().querySelector('[data-thought-body]')).not.toBeNull()
     view.unmount()
@@ -2881,6 +2965,8 @@ describe('structured turn blocks (D58 Step 2)', () => {
       { kind: 'thought', text: '只有开始', startedAt: 5_000 },
       text('答'),
     ]} t={t} />)
+    // 3 consecutive thoughts are grouped; expand group to inspect per-row durations.
+    fireEvent.click(container.querySelector('[data-process-group] [data-disclosure-row]') as HTMLElement)
     const [first, legacy, startOnly] = [...container.querySelectorAll('[data-block="thought"]')] as HTMLElement[]
     expect(first!.querySelector('[data-thought-duration]')?.textContent).toBe(formatSettledDuration(t, 3_200))
     // After the one-line preview, inside the row.
@@ -2894,12 +2980,14 @@ describe('structured turn blocks (D58 Step 2)', () => {
     expect(first!.querySelector('[data-thought-body]')).not.toBeNull()
     expect(first!.querySelector('[data-thought-duration]')).toBeNull()
 
-    // Live: the running tail thought has no end yet; an earlier, ended thought shows its duration.
+    // Live: the running tail thought starts collapsed without duration (no end yet); an earlier, ended thought shows its duration.
     const live = render(<TurnBlocks blocks={[timed, { kind: 'tool', toolCallId: 'c1', status: 'in_progress', startedAt: 4_200 },
       { kind: 'thought', text: '还在想', startedAt: 4_500 }]} live t={t} />)
+    fireEvent.click(live.container.querySelector('[data-process-group] [data-disclosure-row]') as HTMLElement)
     const [ended, running] = [...live.container.querySelectorAll('[data-block="thought"]')] as HTMLElement[]
     expect(ended!.querySelector('[data-thought-duration]')?.textContent).toBe(formatSettledDuration(t, 3_200))
-    expect(running!.querySelector('[data-thought-body]')).not.toBeNull()
+    expect(running!.querySelector('[data-thought-body]')).toBeNull()
+    expect(running!.querySelector('[data-thought-summary]')?.textContent).toBe('还在想')
     expect(running!.querySelector('[data-thought-duration]')).toBeNull()
   })
 
@@ -2918,11 +3006,12 @@ describe('structured turn blocks (D58 Step 2)', () => {
     }
     try {
       const view = render(<TurnBlocks blocks={frame(0)} live active t={t} />)
+      // 40 tools start folded in one ProcessGroupRow; open it to verify inner D62 memoization.
+      fireEvent.click(view.container.querySelector('[data-process-group] [data-disclosure-row]') as HTMLElement)
       const mounted = renders
       for (let n = 1; n <= 20; n += 1) view.rerender(<TurnBlocks blocks={frame(n)} live active t={t} />)
-      expect(mounted).toBe(40)
-      // 20 frames × 1 changed card, not 20 × 40.
-      expect(renders - mounted).toBe(20)
+      // 20 frames × (1 group header + 1 changed card) = 40, not 20 × 40 = 800.
+      expect(renders - mounted).toBe(40)
       expect(view.container.querySelector('[data-tool-id="t39"]')?.textContent).toContain('tail step 20')
       expect(view.container.querySelector('[data-tool-id="t0"]')?.textContent).toContain('tool 0')
       // The re-rendered card hands DisclosureRow the same icon and folded-row nodes on every frame.
@@ -2931,13 +3020,16 @@ describe('structured turn blocks (D58 Step 2)', () => {
     } finally { disclosureSpy.calls = undefined }
   })
 
-  it('② a tool card folds to one line — kind icon, title, status, settled duration — and opens to its input in JsonTree', () => {
+  it('② a tool card folds to one line — kind icon, title, status, settled duration — and opens to plain formatted JSON in ioCard (D84)', () => {
     const tool: ViewBlock = { kind: 'tool', toolCallId: 'call-123456789', status: 'completed', title: 'Read a.ts', toolKind: 'read', startedAt: 1_000, endedAt: 3_500, rawInput: { path: 'a.ts' }, rawOutput: { lines: 12 } }
     const { container } = render(<TurnBlocks blocks={[tool, { kind: 'tool', toolCallId: 'call-abcdefghij', status: 'failed', startedAt: 1 }]} t={t} />)
+    // 2 tools form a process group; open group to inspect individual tool cards.
+    fireEvent.click(container.querySelector('[data-process-group] [data-disclosure-row]') as HTMLElement)
     const [card, bare] = [...container.querySelectorAll('[data-block="tool"]')] as HTMLElement[]
     expect(card!.querySelector('[data-icon="browse"]')).not.toBeNull()
     expect(card!.textContent).toContain('Read a.ts')
-    expect(card!.querySelector('[data-tag]')?.textContent).toBe(zh.turnToolCompleted)
+    // DSH ToolRow parity (1.2.2): completed calls stay silent (zero green tag), failed calls keep their error tag.
+    expect(card!.querySelector('[data-tag]')).toBeNull()
     expect(card!.querySelector('[data-tool-duration]')?.textContent).toBe(formatSettledDuration(t, 2_500))
     // Without a title or name the id's first 8 characters stand in; a running call shows no duration.
     expect(bare!.textContent).toContain('call-abc')
@@ -2945,20 +3037,21 @@ describe('structured turn blocks (D58 Step 2)', () => {
     expect(bare!.querySelector('[data-tool-duration]')).toBeNull()
     expect(bare!.querySelector('[data-icon="sparkle"]')).not.toBeNull()
     fireEvent.click(rowOf(card!))
-    expect(card!.querySelector('[data-tool-input] [data-json-tree]')?.textContent).toBe('{"path":"a.ts"}')
+    expect(card!.querySelector('[data-json-tree]')).toBeNull()
+    expect(card!.querySelector('[data-tool-input] [data-tool-io-text]')?.textContent).toBe(JSON.stringify({ path: 'a.ts' }, null, 2))
     // No content: the raw output is the fallback.
-    expect(card!.querySelector('[data-tool-output] [data-json-tree]')?.textContent).toBe('{"lines":12}')
+    expect(card!.querySelector('[data-tool-output] [data-tool-io-text]')?.textContent).toBe(JSON.stringify({ lines: 12 }, null, 2))
     // The header still shows status and duration while open.
     expect(card!.querySelector('[data-tool-duration]')).not.toBeNull()
   })
 
-  it('③ hides the raw output when the call reported content, and marks a cut content', () => {
+  it('③ hides the raw output when the call reported content, folds plain text content into ioCard OUT, and marks a cut content (D84)', () => {
     const tool: ViewBlock = { kind: 'tool', toolCallId: 't', status: 'completed', startedAt: 1, endedAt: 2, truncated: true,
       content: [{ type: 'content', block: { type: 'text', text: '文件正文' } }], rawOutput: { raw: 'secret-raw-output' } }
     const { container } = render(<TurnBlocks blocks={[tool]} t={t} />)
     fireEvent.click(rowOf(container.querySelector('[data-block="tool"]')!))
-    expect(container.querySelector('[data-tool-content="content"]')?.textContent).toBe('文件正文')
-    expect(container.querySelector('[data-tool-output]')).toBeNull()
+    expect(container.querySelector('[data-tool-output] [data-tool-io-text]')?.textContent).toBe('文件正文')
+    expect(container.querySelector('[data-tool-body] [data-md]')).toBeNull()
     expect(container.textContent).not.toContain('secret-raw-output')
     expect(container.querySelector('[data-tool-truncated]')?.textContent).toBe(zh.turnToolTruncated)
   })
@@ -2975,22 +3068,28 @@ describe('structured turn blocks (D58 Step 2)', () => {
     expect(container.textContent).not.toContain('"cmd"')
   })
 
-  it('④ opens a logged turn with blocks into the timeline (fetched with the full entry), and keeps an older record on plain text', async () => {
+  it('④ opens a logged turn with blocks into folded DSH process + visible answer (fetched automatically for focal), and keeps an older record on plain text', async () => {
     const logged = { seq: 2, kind: 'turn' as const, message: '问题2', output: '答复', blocks: [
       thought('想一想'), { kind: 'tool' as const, toolCallId: 't1', status: 'completed' as const, title: 'Search', toolKind: 'search' as const, startedAt: 1, endedAt: 2 }, text('答复'),
     ] }
     const loadEntry = vi.fn(async (seq: number): Promise<FullEntry> => seq === 2 ? logged : { seq, kind: 'turn', message: `问题${seq}`, output: `回答${seq}` })
     const source = { ...fakeSource(detailSnapshot({ entries: [turn(1), turn(2, { output: '答复', blockCount: 3 })] })), loadEntry }
     const { container } = render(<ChatDetail {...detailProps(source).injected} />)
-    fireEvent.click(screen.getByRole('button', { name: zh.turnToggle.replace('{seq}', '2') }))
-    expect(loadEntry).toHaveBeenCalledWith(2)
-    const row = container.querySelector('li[data-seq="2"]') as HTMLElement
-    await vi.waitFor(() => expect(row.querySelector('[data-full="blocks"] [data-turn-blocks]')).not.toBeNull())
-    expect([...row.querySelectorAll('[data-block]')].map(el => el.getAttribute('data-block'))).toEqual(['thought', 'tool', 'text'])
+    await vi.waitFor(() => expect(loadEntry).toHaveBeenCalledWith(2))
+    const row = container.querySelector('[data-focal-turn][data-seq="2"]') as HTMLElement
+    await vi.waitFor(() => expect(row.querySelector('[data-full="blocks"] [data-turn-process]')).not.toBeNull())
+    // Process auto-folds above the visible final answer on settled completed turns (1.3.1).
+    expect(row.querySelector('[data-block="text"]')?.textContent).toBe('答复')
+    expect(row.querySelector('[data-block="tool"]')).toBeNull()
     expect(row.querySelector('[data-full="output"]')).toBeNull()
-    // History thoughts start folded.
+    // Expanding the whole-turn process reveals the secondary process group; opening that group reveals thought + tool (thought still folded).
+    fireEvent.click(row.querySelector('[data-turn-process-toggle]') as HTMLElement)
+    expect(row.querySelector('[data-process-group]')).not.toBeNull()
+    fireEvent.click(row.querySelector('[data-process-group] [data-disclosure-row]') as HTMLElement)
+    expect([...row.querySelectorAll('[data-block]')].map(el => el.getAttribute('data-block'))).toEqual(['thought', 'tool', 'text'])
     expect(row.querySelector('[data-thought-body]')).toBeNull()
-    // Turn 1 has no blocks: no fetch, plain answer.
+    // Turn 1 sits in top EarlierHistory with no blocks: no fetch, plain answer on open.
+    fireEvent.click(within(container.querySelector('[data-earlier]') as HTMLElement).getByRole('button', { name: /更早的 1 条记录/ }))
     fireEvent.click(screen.getByRole('button', { name: zh.turnToggle.replace('{seq}', '1') }))
     const old = container.querySelector('li[data-seq="1"]') as HTMLElement
     expect(old.querySelector('[data-full="output"]')?.textContent).toBe('回答1')
@@ -3003,10 +3102,60 @@ describe('structured turn blocks (D58 Step 2)', () => {
       blocks: [{ kind: 'tool', toolCallId: 't1', status: 'completed', startedAt: 1, endedAt: 2 }] }
     const source = { ...fakeSource(detailSnapshot({ entries: [turn(1, { output: '最终答复', blockCount: 1 })] })), loadEntry: vi.fn(async () => logged) }
     const { container } = render(<ChatDetail {...detailProps(source).injected} />)
-    fireEvent.click(screen.getByRole('button', { name: zh.turnToggle.replace('{seq}', '1') }))
     await vi.waitFor(() => expect(container.querySelector('[data-full="blocks"]')).not.toBeNull())
     expect(container.querySelector('[data-full="blocks"]')?.textContent).toContain('最终答复')
     expect(container.querySelector('[data-blocks-truncated]')?.textContent).toBe(zh.turnBlocksTruncated)
+  })
+
+  it('heads a logged turn with the counted notice of what its bounds left out (D75)', async () => {
+    const logged: FullEntry = { seq: 1, kind: 'turn', message: '合并清单', output: '完成', blocksTruncated: true, blocksOmitted: { dropped: 0, elided: 2 },
+      plan: { type: 'items', entries: [{ content: '读文件', status: 'completed' }] },
+      blocks: [
+        { kind: 'tool', toolCallId: 'r1', status: 'completed', startedAt: 1, endedAt: 2, title: 'Read a.ts', toolKind: 'read', rawInput: { path: 'a.ts' }, elided: true },
+        { kind: 'tool', toolCallId: 'r2', status: 'completed', startedAt: 2, endedAt: 3, title: 'Read b.ts', toolKind: 'read', elided: true },
+        { kind: 'tool', toolCallId: 'r3', status: 'completed', startedAt: 3, endedAt: 4, title: 'Read c.ts', toolKind: 'read', content: [{ type: 'content', block: { type: 'text', text: 'c 的正文' } }] },
+        { kind: 'text', text: '完成' },
+      ] }
+    const source = { ...fakeSource(detailSnapshot({ entries: [turn(1, { output: '完成', blockCount: 4 })] })), loadEntry: vi.fn(async () => logged) }
+    const { container } = render(<ChatDetail {...detailProps(source).injected} />)
+    await vi.waitFor(() => expect(container.querySelector('[data-blocks-omitted]')).not.toBeNull())
+    const notice = container.querySelector('[data-blocks-omitted]') as HTMLElement
+    expect(notice.textContent).toBe(zh.turnOmittedElided.replace('{elided}', '2'))
+    // Turn head: before the plan and every block, not beside one of them.
+    for (const later of ['[data-turn-plan]', '[data-full="blocks"]']) {
+      const node = container.querySelector(later)
+      expect(node, later).not.toBeNull()
+      expect(notice.compareDocumentPosition(node as Node) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    }
+  })
+
+  it('words the notice by what was omitted, and keeps the generic line only for records from before the counts (D75)', () => {
+    expect(omittedNotice(true, undefined, t)).toBe(zh.turnBlocksTruncated)
+    expect(omittedNotice(false, undefined, t)).toBeUndefined()
+    expect(omittedNotice(true, { dropped: 0, elided: 0 }, t)).toBeUndefined()
+    expect(omittedNotice(true, { dropped: 3, elided: 0 }, t)).toBe(zh.turnOmittedDropped.replace('{dropped}', '3'))
+    expect(omittedNotice(true, { dropped: 0, elided: 12 }, t)).toBe(zh.turnOmittedElided.replace('{elided}', '12'))
+    expect(omittedNotice(true, { dropped: 3, elided: 12 }, t)).toBe(zh.turnOmittedBoth.replace('{dropped}', '3').replace('{elided}', '12'))
+    expect(zh.turnBlocksTruncated).not.toContain('未保留')
+  })
+
+  it('heads the live turn with the counted notice above its plan (D75)', () => {
+    const running = { kind: 'running', startedAt: NOW - 1200, message: '合并清单' } as const
+    let push!: (frame: LiveFrame) => void
+    const follow: FollowTurn = (_id, _start, listener) => { push = listener; return () => {} }
+    const { container } = render(<ChatDetail {...detailProps(fakeSource(detailSnapshot({ entries: [running] })), { followTurn: follow }).injected} />)
+    act(() => {
+      push({ kind: 'snapshot', seq: 1, text: '', truncated: false, blocksTruncated: true, blocksOmitted: { dropped: 0, elided: 5 },
+        plan: { type: 'items', entries: [{ content: '读文件', status: 'in_progress' }] },
+        blocks: [{ kind: 'thought', text: '先读' }, { kind: 'tool', toolCallId: 'r1', status: 'completed', startedAt: 1, title: 'Read a.ts', elided: true }] })
+    })
+    const notice = container.querySelector('[data-blocks-omitted]') as HTMLElement
+    expect(notice.textContent).toBe(zh.turnOmittedElided.replace('{elided}', '5'))
+    for (const later of ['[data-live-plan]', '[data-live-output]']) {
+      const node = container.querySelector(later)
+      expect(node, later).not.toBeNull()
+      expect(notice.compareDocumentPosition(node as Node) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    }
   })
 
   it('⑤ renders a live frame with blocks as the timeline, and an older host\'s text-only frame as plain text', () => {
@@ -3037,13 +3186,17 @@ describe('structured turn blocks (D58 Step 2)', () => {
     act(() => { push({ kind: 'snapshot', seq: 1, text: '', truncated: false, blocks: [], plan }) })
     expect(box().textContent).toBe(zh.liveWaiting)
     const planEl = container.querySelector('[data-live-plan] [data-turn-plan]') as HTMLElement
+    // 1.4.0: PlanPanel defaults to 1 collapsed row showing zero-omitting counts + active item; click expands entries.
+    expect(planEl.querySelector('[data-plan-active]')?.textContent).toBe('改文件')
+    fireEvent.click(planEl.querySelector('[data-plan-toggle]') as HTMLElement)
     expect([...planEl.querySelectorAll('[data-plan-entry]')].map(el => el.textContent)).toEqual(['读文件高', '改文件高'])
     expect(box().contains(planEl)).toBe(false)
     // Text and usage: usage below the box, also outside it.
     act(() => { push({ kind: 'snapshot', seq: 2, text: '答', truncated: false, blocks: [text('答')], plan, usage: { used: 24529, size: 828400 } }) })
     expect(box().querySelector('[data-block="text"]')).not.toBeNull()
-    const usageEl = container.querySelector('[data-live-usage] [data-usage-counts]') as HTMLElement
-    expect(usageEl.textContent).toContain('24,529')
+    const usageEl = container.querySelector('[data-live-usage] [data-usage-used]') as HTMLElement
+    expect(usageEl.textContent).toBe('上下文已用 3%')
+    expect(container.querySelector('[data-live-usage] [data-turn-usage]')?.getAttribute('title')).toContain('24,529')
     expect(box().contains(usageEl)).toBe(false)
     const position = (el: Element): number => [...container.querySelectorAll('*')].indexOf(el)
     expect(position(planEl)).toBeLessThan(position(box()))
@@ -3064,6 +3217,13 @@ describe('structured turn content (D58 Step 3)', () => {
     fireEvent.click(within(card).getAllByRole('button')[0] as HTMLElement)
     return container
   }
+
+  it('opens an elided call to its kept input and a note that its output was omitted (D75)', () => {
+    const container = openTool([{ kind: 'tool', toolCallId: 'r', status: 'completed', toolKind: 'read', title: 'Read a.ts', startedAt: 1, endedAt: 2, rawInput: { path: 'a.ts' }, elided: true }])
+    expect(container.querySelector('[data-tool-elided]')?.textContent).toBe(zh.turnToolElided)
+    expect(container.querySelector('[data-tool-input] [data-tool-io-text]')?.textContent).toBe(JSON.stringify({ path: 'a.ts' }, null, 2))
+    expect(container.querySelector('[data-tool-output]')).toBeNull()
+  })
 
   it('① renders each diff item as its own official DiffBlock with path, old/new text and the default line cap', () => {
     const container = openTool([{ kind: 'tool', toolCallId: 'e', status: 'completed', toolKind: 'edit', title: 'Edit', startedAt: 1, endedAt: 2, content: [
@@ -3171,16 +3331,16 @@ describe('three-review fixes, rendering (D58 line B)', () => {
     const loadEntry = vi.fn(async () => entry)
     const source = { ...fakeSource(detailSnapshot({ entries: [turn(1, { output: entry.kind === 'turn' ? entry.output : '', ...item })] })), loadEntry }
     const view = render(<ChatDetail {...detailProps(source).injected} />)
-    fireEvent.click(screen.getByRole('button', { name: zh.turnToggle.replace('{seq}', '1') }))
-    return { view, loadEntry, row: view.container.querySelector('li[data-seq="1"]') as HTMLElement }
+    return { view, loadEntry, row: view.container.querySelector('[data-focal-turn][data-seq="1"]') as HTMLElement }
   }
 
   it('B3 fetches a turn that carries only a plan or usage and shows them on the plain-answer path', async () => {
     const entry: FullEntry = { seq: 1, kind: 'turn', message: '问题1', output: '纯文本答复',
       plan: { type: 'items', entries: [{ content: '一步', status: 'completed' }] }, usage: { used: 10, size: 100 } }
     const { loadEntry, row } = await openTurn(entry, { hasMeta: true })
-    expect(loadEntry).toHaveBeenCalledWith(1)
-    await vi.waitFor(() => expect(row.querySelector('[data-usage-counts]')).not.toBeNull())
+    await vi.waitFor(() => expect(loadEntry).toHaveBeenCalledWith(1))
+    await vi.waitFor(() => expect(row.querySelector('[data-usage-used]')).not.toBeNull())
+    fireEvent.click(row.querySelector('[data-turn-plan] [data-plan-toggle]') as HTMLElement)
     expect(row.querySelector('[data-turn-plan] [data-plan-entry]')?.textContent).toBe('一步')
     expect(row.querySelector('[data-full="output"]')?.textContent).toBe('纯文本答复')
     expect(row.querySelector('[data-turn-blocks]')).toBeNull()
@@ -3196,7 +3356,7 @@ describe('three-review fixes, rendering (D58 line B)', () => {
     ]
     for (const [blocks, shown] of cases) {
       const { view, row } = await openTurn({ seq: 1, kind: 'turn', message: 'q', output: '整轮答复', blocks: blocks as never }, { blockCount: blocks.length })
-      await vi.waitFor(() => expect(row.querySelector('[data-turn-blocks]')).not.toBeNull())
+      await vi.waitFor(() => expect(row.querySelector('[data-full="blocks"]')).not.toBeNull())
       expect(row.querySelector('[data-full="blocks"] [data-full="output"]') !== null).toBe(shown)
       view.unmount()
     }
@@ -3206,26 +3366,29 @@ describe('three-review fixes, rendering (D58 line B)', () => {
     const tool = (id: string) => ({ kind: 'tool', toolCallId: id, status: 'completed', title: id, startedAt: 1, endedAt: 2 })
     const countOf = (haystack: string | null | undefined, needle: string): number => (haystack ?? '').split(needle).length - 1
 
-    // Multi-tool turn with head-truncated final answer and no prior text: drop trailing truncated block, render full output once.
+    // Multi-tool turn with head-truncated final answer and no prior text: drop trailing truncated block, render full output once below folded process.
     const single = await openTurn({
       seq: 1, kind: 'turn', message: 'q', output: '答复开头，后半段完整结论',
       blocks: [tool('t1'), tool('t2'), { kind: 'text', text: '答复开头', truncated: 'head' }] as never,
     }, { blockCount: 3 })
-    await vi.waitFor(() => expect(single.row.querySelector('[data-turn-blocks]')).not.toBeNull())
+    await vi.waitFor(() => expect(single.row.querySelector('[data-turn-process-toggle]')).not.toBeNull())
+    expect(single.row.querySelector('[data-full="blocks"] [data-full="output"]')?.textContent).toBe('答复开头，后半段完整结论')
+    fireEvent.click(single.row.querySelector('[data-turn-process-toggle]') as HTMLElement)
+    fireEvent.click(single.row.querySelector('[data-process-group] [data-disclosure-row]') as HTMLElement)
     expect([...single.row.querySelectorAll('[data-tool-id]')].map(el => el.getAttribute('data-tool-id'))).toEqual(['t1', 't2'])
     expect(single.row.querySelector('[data-block="text"]')).toBeNull()
-    expect(single.row.querySelector('[data-full="blocks"] [data-full="output"]')?.textContent).toBe('答复开头，后半段完整结论')
     expect(countOf(single.row.textContent, '答复开头')).toBe(1)
     single.view.unmount()
 
-    // Prior text exists before tools + head-truncated final answer: keep timeline truncated block + tail-omitted note, do not append output.
+    // Prior text exists before tools + head-truncated final answer: keep timeline truncated block + tail-omitted note below process, do not append output.
     const multi = await openTurn({
       seq: 1, kind: 'turn', message: 'q', output: '先查配置最终开头，完整结论',
       blocks: [{ kind: 'text', text: '先查配置' }, tool('t1'), { kind: 'text', text: '最终开头', truncated: 'head' }] as never,
     }, { blockCount: 3 })
-    await vi.waitFor(() => expect(multi.row.querySelector('[data-turn-blocks]')).not.toBeNull())
+    await vi.waitFor(() => expect(multi.row.querySelector('[data-turn-process-toggle]')).not.toBeNull())
     expect(multi.row.querySelector('[data-tail-omitted]')).not.toBeNull()
     expect(multi.row.querySelector('[data-full="blocks"] [data-full="output"]')).toBeNull()
+    fireEvent.click(multi.row.querySelector('[data-turn-process-toggle]') as HTMLElement)
     expect(countOf(multi.row.textContent, '先查配置')).toBe(1)
     expect(countOf(multi.row.textContent, '最终开头')).toBe(1)
     multi.view.unmount()
@@ -3319,34 +3482,44 @@ describe('D58 1.0.1 de-boxing & official primitives alignment', () => {
 
     fireEvent.click(screen.getByRole('button', { name: zh.liveShowPrompt }))
     const runningFull = container.querySelector('[data-running-full]') as HTMLElement
-    expect(runningFull.style.maxHeight).toBe('')
-    expect(runningFull.style.overflowY).toBe('')
+    // D80: expanded PromptBrief caps overflowing prompts in a bounded viewport instead of a second fold.
+    expect(runningFull.style.maxHeight).toBe('min(360px, 45vh)')
+    expect(runningFull.style.overflowY).toBe('auto')
+    expect(runningFull.style.overscrollBehaviorY).toBe('auto')
 
+    // In 1.2.1/1.3.1, prior history starts folded into [data-earlier]; open turn 1 and expand its PromptBrief (D80 bounded viewport).
+    const earlier = container.querySelector('[data-earlier]') as HTMLElement
+    fireEvent.click(within(earlier).getByRole('button'))
     fireEvent.click(screen.getByRole('button', { name: zh.turnToggle.replace('{seq}', '1') }))
-    const histMsg = container.querySelector('[data-full="message"]') as HTMLElement
-    expect(histMsg.style.maxHeight).toBe('')
-    expect(histMsg.style.overflowY).toBe('')
+    const li1 = container.querySelector('li[data-seq="1"]') as HTMLElement
+    fireEvent.click(within(li1).getByRole('button', { name: zh.liveShowPrompt }))
+    const histMsg = li1.querySelector('[data-full="message"]') as HTMLElement
+    expect(histMsg.style.maxHeight).toBe('min(360px, 45vh)')
+    expect(histMsg.style.overflowY).toBe('auto')
+    expect(histMsg.style.overscrollBehaviorY).toBe('auto')
   })
 
-  it('② auto-opens the live workspace when entering a running chat detail, and stays closed after manual collapse', () => {
-    const opened = vi.fn()
+  it('② auto-opens the live workspace when entering a running chat detail, omits any live toggle button, and aborts on tab hide (1.2.2)', () => {
+    const opened = vi.fn(), stop = vi.fn()
     const follow: FollowTurn = (id, start, fn) => {
       opened(id, start)
       fn({ kind: 'snapshot', seq: 1, text: '实时流内容', truncated: false, blocks: [{ kind: 'text', text: '实时流内容' }] })
-      return () => {}
+      return stop
     }
     let snapshot = detailSnapshot({ entries: [running] })
     const source = { ...fakeSource(snapshot), getSnapshot: () => snapshot }
-    const view = render(<ChatDetail {...detailProps(source, { followTurn: follow }).injected} />)
-    // Open immediately on mount without clicking any expand button.
+    const base = detailProps(source, { followTurn: follow }).injected
+    const renderDetail = (visible: boolean) => <ChatDetail {...base} useTabInfo={() => ({ tab: { ...base.useTabInfo().tab, visible } })} />
+    const view = render(renderDetail(true))
+    // Open immediately on mount without clicking any expand button, and never renders a "实时输出" toggle button.
     expect(opened).toHaveBeenCalledTimes(1)
     expect(view.container.querySelector('[data-live-output]')?.textContent).toContain('实时流内容')
-    // Manual collapse stays collapsed even when a poll delivers a fresh snapshot for the same running turn.
-    fireEvent.click(screen.getByRole('button', { name: zh.runningCollapse }))
-    expect(view.container.querySelector('[data-live-output]')).toBeNull()
+    expect(screen.queryByText(zh.liveOutput)).toBeNull()
+    // Hiding the tab aborts live watch immediately; subsequent poll while hidden does not re-subscribe.
+    view.rerender(renderDetail(false))
+    expect(stop).toHaveBeenCalledTimes(1)
     snapshot = detailSnapshot({ entries: [{ ...running }], fetchedAt: NOW + 1000 })
-    view.rerender(<ChatDetail {...detailProps(source, { followTurn: follow }).injected} />)
-    expect(view.container.querySelector('[data-live-output]')).toBeNull()
+    view.rerender(renderDetail(false))
     expect(opened).toHaveBeenCalledTimes(1)
   })
 
@@ -3409,31 +3582,33 @@ describe('D58 1.0.1 de-boxing & official primitives alignment', () => {
     expect(fullBlocks[0]?.textContent).toBe(lines.join('\n'))
   })
 
-  it('⑤ folds long raw text outputs head/tail (8 + 8 lines) without fixed height and expands all lines on click', () => {
+  it('⑤ renders long raw text outputs inside DSH-aligned 150px scrollable ioCard OUT without double folding (D84)', () => {
     const lines = Array.from({ length: 22 }, (_, i) => `raw-row-${i + 1}`)
     const { container } = render(
       <TurnBlocks blocks={[{ kind: 'tool', toolCallId: 'r1', status: 'completed', title: 'Raw', startedAt: 1, endedAt: 2, rawOutput: lines.join('\n') }]} t={t} />,
     )
     const card = container.querySelector('[data-block="tool"]') as HTMLElement
     fireEvent.click(within(card).getAllByRole('button')[0] as HTMLElement)
-    const headPre = container.querySelector('[data-raw-head]') as HTMLElement
-    const tailPre = container.querySelector('[data-raw-tail]') as HTMLElement
-    expect(headPre.style.maxHeight).toBe('')
-    expect(headPre.textContent).toBe(lines.slice(0, 8).join('\n'))
-    expect(tailPre.textContent).toBe(lines.slice(-8).join('\n'))
-    expect(container.textContent).not.toContain('raw-row-11')
-    fireEvent.click(container.querySelector('[data-fold-toggle]') as HTMLElement)
-    const fullPre = container.querySelector('[data-tool-output] pre') as HTMLElement
-    expect(fullPre.style.maxHeight).toBe('')
-    expect(fullPre.textContent).toBe(lines.join('\n'))
+    const outPane = container.querySelector('[data-tool-output]') as HTMLElement
+    expect(outPane.className).toBe('acp-io-section')
+    expect(outPane.style.maxHeight).toBe('150px')
+    expect(outPane.style.overflowY).toBe('auto')
+    expect(container.querySelector('[data-raw-head]')).toBeNull()
+    expect(outPane.querySelector('[data-tool-io-text]')?.textContent).toBe(lines.join('\n'))
   })
 
-  it('⑥ uses official UserMessageBubble, CommandText, FileTypeIcon, and neutral turnToolTruncated copy', () => {
+  it('⑥ uses neutral PromptBrief (no UserMessageBubble), unified TerminalBlock for execute calls (D84), FileTypeIcon, and neutral turnToolTruncated copy', () => {
     const { container } = render(
       <ChatDetail {...detailProps(fakeSource(detailSnapshot({ entries: [running, turn(1, { message: '你好', output: '答复' })] })), { followTurn: () => () => {} }).injected} />,
     )
-    // Both running prompt and history turn prompt render inside official UserMessageBubble.
-    expect(container.querySelectorAll('[data-user-bubble]').length).toBeGreaterThanOrEqual(2)
+    // Prompt renders in neutral task brief (zero blue UserMessageBubble); collapsed history card stays slim until expanded.
+    expect(container.querySelectorAll('[data-user-bubble]')).toHaveLength(0)
+    expect(container.querySelectorAll('[data-prompt-brief]')).toHaveLength(1)
+    fireEvent.click(within(container.querySelector('[data-earlier]') as HTMLElement).getByRole('button'))
+    expect(container.querySelectorAll('[data-prompt-brief]')).toHaveLength(1)
+    fireEvent.click(screen.getByRole('button', { name: zh.turnToggle.replace('{seq}', '1') }))
+    expect(container.querySelectorAll('[data-prompt-brief]')).toHaveLength(2)
+    expect(container.querySelectorAll('[data-user-bubble]')).toHaveLength(0)
     cleanup()
 
     const blocks: ViewBlock[] = [
@@ -3443,8 +3618,16 @@ describe('D58 1.0.1 de-boxing & official primitives alignment', () => {
       { kind: 'content', source: 'agent', block: { type: 'resource_link', uri: 'file:///w/notes.md', name: 'notes.md' } },
     ]
     const view = render(<TurnBlocks blocks={blocks} t={t} />)
-    expect(view.container.querySelector('[data-command-text]')?.textContent).toBe('pnpm test --reporter=verbose')
+    // Folded header uses ellipsis preview rather than CommandText; expanding mounts unified TerminalBlock (D84).
+    expect(view.container.querySelector('[data-command-text]')).toBeNull()
+    expect(view.container.querySelector('[data-command-preview]')?.textContent).toBe('pnpm test --reporter=verbose')
     fireEvent.click(within(view.container.querySelector('[data-block="tool"]') as HTMLElement).getAllByRole('button')[0] as HTMLElement)
+    const term = view.container.querySelector('[data-tool-body] [data-terminal-block]') as HTMLElement
+    expect(term).not.toBeNull()
+    expect(term.getAttribute('data-terminal-block')).toBe('pnpm test --reporter=verbose')
+    expect(term.className).toBe('acp-terminal-body')
+    expect(view.container.querySelector('[data-tool-command]')).toBeNull()
+    expect(view.container.querySelector('[data-tool-io-card]')).toBeNull()
     const icons = [...view.container.querySelectorAll('[data-file-type-icon]')].map(el => el.getAttribute('data-file-type-icon'))
     expect(icons).toEqual(['/w/app.ts', '/w/notes.md'])
     expect(view.container.querySelector('[data-tool-truncated]')?.textContent).toBe('部分输入或输出已截断')
@@ -3463,7 +3646,7 @@ describe('D58 1.0.1 de-boxing & official primitives alignment', () => {
 describe('live detail body (D46)', () => {
   const running = { kind: 'running', startedAt: NOW - 1200, message: '检查改动' } as const
 
-  it.each([zh, en])('auto-opens a visible running row on entry, and cancels on hide, collapse and unmount', copy => {
+  it.each([zh, en])('auto-opens a visible running row on entry, and cancels on hide and unmount (D46 / 1.2.2)', copy => {
     const opened = vi.fn(), stop = vi.fn()
     const follow: FollowTurn = (id, start, listener) => {
       opened(id, start)
@@ -3476,18 +3659,19 @@ describe('live detail body (D46)', () => {
     expect(opened).not.toHaveBeenCalled()
     view.rerender(renderDetail(true))
     expect(opened).toHaveBeenCalledTimes(1)
-    expect(screen.getByText(copy.liveOutput + ' · ' + copy.liveTail)).toBeTruthy()
+    const truncatedNote = view.container.querySelector('[data-live-truncated]') as HTMLElement
+    expect(truncatedNote).not.toBeNull()
+    expect(truncatedNote.textContent).not.toContain('·')
+    expect(truncatedNote.textContent).toContain(copy.liveOutput)
+    expect(truncatedNote.textContent).toContain(copy.liveTail)
+    expect(truncatedNote.querySelector('[data-live-sep][data-shimmer-decoration]')).not.toBeNull()
     expect(screen.getByText('已读取配置')).toBeTruthy()
     view.rerender(renderDetail(false))
     expect(stop).toHaveBeenCalledTimes(1)
     view.rerender(renderDetail(true))
     expect(opened).toHaveBeenCalledTimes(2)
-    fireEvent.click(screen.getByRole('button', { name: copy.runningCollapse }))
-    expect(stop).toHaveBeenCalledTimes(2)
-    fireEvent.click(screen.getByRole('button', { name: copy.runningExpand }))
-    expect(opened).toHaveBeenCalledTimes(3)
     view.unmount()
-    expect(stop).toHaveBeenCalledTimes(3)
+    expect(stop).toHaveBeenCalledTimes(2)
   })
 
   it('warns only on unexpected stream failure and renders the localized fallback without the raw cause', async () => {
@@ -3501,14 +3685,16 @@ describe('live detail body (D46)', () => {
     }, vi.fn())
     const follow: FollowTurn = (id, start, fn) => live.subscribe(id, TEST_SESSION, start, fn)
     const { injected } = detailProps(fakeSource(detailSnapshot({ entries: [running] })), { followTurn: follow })
-    const { container } = render(<ChatDetail {...injected} />)
-    await act(async () => fireEvent.click(screen.getByRole('button', { name: zh.runningCollapse })))
+    const renderDetail = (visible: boolean) => <ChatDetail {...injected} useTabInfo={() => ({ tab: { ...injected.useTabInfo().tab, visible } })} />
+    const view = render(renderDetail(true))
+    // Clean abort on tab hide never warns; re-showing triggers the second stream which fails and warns once.
+    await act(async () => { view.rerender(renderDetail(false)) })
     expect(warn).not.toHaveBeenCalled()
-    fireEvent.click(screen.getByRole('button', { name: zh.runningExpand }))
+    view.rerender(renderDetail(true))
     expect(await screen.findByText(zh.liveError)).toBeTruthy()
     expect(warn).toHaveBeenCalledTimes(1)
     expect(warn).toHaveBeenCalledWith(`dsh-acp-resume: live output stream failed for chat-${UUID_A}`, cause)
-    expect(container.textContent).not.toContain(cause.message)
+    expect(view.container.textContent).not.toContain(cause.message)
   })
 
   it('pauses following while scrolled up on the main scrollport and replaces the stream with the logged turn on settled', async () => {
@@ -3557,7 +3743,10 @@ describe('live detail body (D46)', () => {
     await act(async () => logReady.resolve())
     expect(container.querySelector('[data-running]')).toBeNull()
     expect(container.querySelector('[data-live-output]')).toBeNull()
-    expect(container.querySelector('li[data-open] [data-full="message"]')?.textContent).toBe('检查改动')
+    // 1.3.1: focal settled turn stays in place with PromptBrief collapsed as before (never auto-explodes open).
+    const focal = container.querySelector('[data-focal-turn]') as HTMLElement
+    expect(focal).not.toBeNull()
+    expect(focal.querySelector('[data-question]')?.textContent).toBe('检查改动')
     expect(screen.getAllByText('配置检查完成')).toHaveLength(1)
   })
 
@@ -3583,16 +3772,19 @@ describe('live detail body (D46)', () => {
     expect(screen.queryByText('末帧')).toBeNull()
   })
 
-  it('keeps the matched history collapsed after the user closes the live viewport', () => {
+  it('aborts live watch when the detail tab becomes hidden and still hands off cleanly when settled (D46 / 1.2.2)', () => {
+    const stop = vi.fn()
     let snapshot = detailSnapshot({ entries: [running] })
     const source = { ...fakeSource(snapshot), getSnapshot: () => snapshot }
-    const { injected } = detailProps(source, { followTurn: () => () => {} })
-    const view = render(<ChatDetail {...injected} />)
-    fireEvent.click(screen.getByRole('button', { name: zh.runningCollapse }))
+    const { injected } = detailProps(source, { followTurn: () => stop })
+    const renderDetail = (visible: boolean) => <ChatDetail {...injected} useTabInfo={() => ({ tab: { ...injected.useTabInfo().tab, visible } })} />
+    const view = render(renderDetail(true))
+    view.rerender(renderDetail(false))
+    expect(stop).toHaveBeenCalledTimes(1)
     snapshot = detailSnapshot({ entries: [turn(8, { startedAt: running.startedAt })] })
-    view.rerender(<ChatDetail {...injected} />)
+    view.rerender(renderDetail(true))
     expect(view.container.querySelector('[data-running]')).toBeNull()
-    expect(view.container.querySelector('[data-seq="8"]')?.hasAttribute('data-open')).toBe(false)
+    expect(view.container.querySelector('[data-seq="8"]')?.hasAttribute('data-open')).toBe(true)
   })
 
   it('shares one stream per viewer session/chat/turn and aborts only on last unsubscribe', async () => {
@@ -3645,45 +3837,20 @@ describe('ChatsPanel header icons and settings drawer (D47 Step 2)', () => {
     })
   }
 
-  it('renders official refresh and settings icon buttons without raw gear unicode and triggers refresh', () => {
+  it('renders official refresh icon button, never renders a settings gear, and never mounts inline ProfileSettings (D63-D / 1.2.1)', () => {
     const refresh = vi.fn()
     const { container } = render(<ChatsPanel {...props(ready([]), { refresh, profileForms: settingsForms() })} />)
+    const header = container.querySelector('[data-section="header"]') as HTMLElement
     const refreshBtn = screen.getByRole('button', { name: zh.refresh })
-    const settingsBtn = screen.getByRole('button', { name: zh.profileSettings })
     expect(refreshBtn.querySelector('[data-icon="refresh"]')).toBeTruthy()
-    expect(settingsBtn.querySelector('[data-icon="settings"]')).toBeTruthy()
+    expect(within(header).getAllByRole('button')).toHaveLength(1)
+    expect(container.querySelector('[data-icon="settings"]')).toBeNull()
+    expect(screen.queryByRole('button', { name: zh.profileSettings })).toBeNull()
+    expect(screen.queryByRole('button', { name: zh.openPluginSettings })).toBeNull()
+    expect(container.querySelector('[data-profile-settings]')).toBeNull()
     expect(container.textContent).not.toContain('⚙')
     fireEvent.click(refreshBtn)
     expect(refresh).toHaveBeenCalledTimes(1)
-  })
-
-  it('toggles the inline settings drawer open and closed from the header settings button', () => {
-    render(<ChatsPanel {...props(ready([]), { profileForms: settingsForms() })} />)
-    const settingsBtn = screen.getByRole('button', { name: zh.profileSettings })
-    expect(settingsBtn.getAttribute('aria-expanded')).toBe('false')
-    expect(screen.queryByText(zh.profileMain)).toBeNull()
-
-    fireEvent.click(settingsBtn)
-    expect(settingsBtn.getAttribute('aria-expanded')).toBe('true')
-    expect(screen.getByText(zh.profileMain)).toBeTruthy()
-    expect(screen.getAllByRole('switch')).toHaveLength(11)
-
-    fireEvent.click(settingsBtn)
-    expect(settingsBtn.getAttribute('aria-expanded')).toBe('false')
-    expect(screen.queryByText(zh.profileMain)).toBeNull()
-  })
-
-  it('resets the settings drawer back to collapsed after unmounting and remounting (tab switch)', () => {
-    const panelProps = props(ready([]), { profileForms: settingsForms() })
-    const first = render(<ChatsPanel {...panelProps} />)
-    fireEvent.click(screen.getByRole('button', { name: zh.profileSettings }))
-    expect(screen.getByText(zh.profileMain)).toBeTruthy()
-
-    first.unmount()
-    render(<ChatsPanel {...panelProps} />)
-    const settingsBtn = screen.getByRole('button', { name: zh.profileSettings })
-    expect(settingsBtn.getAttribute('aria-expanded')).toBe('false')
-    expect(screen.queryByText(zh.profileMain)).toBeNull()
   })
 
   it('keeps zh and en locale dictionaries complete with identical keys and non-empty strings', () => {
@@ -3776,7 +3943,7 @@ describe('list and team card animation pause (D55)', () => {
 
   it('① marks running and released chat cards and the workflow block offscreen while the panel tab is hidden', () => {
     const { container } = render(panel(false, [running('chat-run'), chat({ chatId: 'chat-gone', active: false })]))
-    fireEvent.click(screen.getByRole('button', { name: '已释放 (1) · 展开' }))
+    fireEvent.click(screen.getByRole('button', { name: '已释放 (1) 展开' }))
     expect(container.querySelector('li[data-chat-id="chat-run"] [data-dot="ongoing"]')).not.toBeNull()
     expect(offscreen(container.querySelector('li[data-chat-id="chat-run"]'))).toBe(true)
     expect(offscreen(container.querySelector('li[data-chat-id="chat-gone"]'))).toBe(true)
@@ -3785,7 +3952,7 @@ describe('list and team card animation pause (D55)', () => {
 
   it('② leaves the cards and the workflow block unmarked while the tab is visible or has not reported visibility', () => {
     const view = render(panel(true, [running('chat-run'), chat({ chatId: 'chat-gone', active: false })]))
-    fireEvent.click(screen.getByRole('button', { name: '已释放 (1) · 展开' }))
+    fireEvent.click(screen.getByRole('button', { name: '已释放 (1) 展开' }))
     const marks = (): boolean[] => ['li[data-chat-id="chat-run"]', 'li[data-chat-id="chat-gone"]', '[data-workflows]']
       .map(selector => offscreen(view.container.querySelector(selector)))
     expect(marks()).toEqual([false, false, false])
@@ -3796,7 +3963,9 @@ describe('list and team card animation pause (D55)', () => {
   it('③ marks team role cards while the tab is hidden and clears them when it shows again', () => {
     const chats = [running('chat-role-run', { role: 'coder' }), chat({ chatId: 'chat-role-idle', role: 'planner' })]
     const view = render(panel(false, chats))
-    const role = (name: string): Element | null => view.container.querySelector(`[data-section="team"] li[data-team-role="${name}"]`)
+    const role = (name: string): Element | null => view.container.querySelector(`li[data-team-role="${name}"]`)
+    expect(view.container.querySelector('[data-section="running-pinned"] li[data-team-role="coder"]')).not.toBeNull()
+    expect(view.container.querySelector('[data-section="team"] li[data-team-role="planner"]')).not.toBeNull()
     expect(role('coder')?.querySelector('[data-dot="ongoing"]')).not.toBeNull()
     expect([offscreen(role('coder')), offscreen(role('planner'))]).toEqual([true, true])
     view.rerender(panel(true, chats))
@@ -3851,9 +4020,12 @@ describe('list and team card animation pause (D55)', () => {
   })
 
   it('⑤ injects the pause rule itself, so marked cards stop without a detail tab mounted', () => {
-    const { container } = render(panel(true, [running('chat-run')]))
-    const css = [...container.querySelectorAll('style')].map(el => el.textContent).join('\n')
-    expect(css).toContain('[data-detail-offscreen] *, [data-detail-offscreen] *::before, [data-detail-offscreen] *::after { animation-play-state: paused !important; }')
+    render(panel(true, [running('chat-run')]))
+    const css = [...document.head.querySelectorAll(`style[${COMPACT_STYLE_ATTR}]`)].map(el => el.textContent).join('\n')
+    expect(css).toContain('[data-detail-offscreen] svg[data-state="ongoing"] > g')
+    expect(css).toContain('[data-detail-offscreen] [data-shimmer] > [inert] > span')
+    expect(css).toContain('animation-play-state: paused !important')
+    expect(css).not.toContain('[data-detail-offscreen] *')
   })
 })
 
@@ -3889,7 +4061,7 @@ describe('still running dots outside the detail page (D56)', () => {
 
   it('② stills the running dot of a team role card while the tab is visible and the card is in view', () => {
     const { container } = render(visiblePanel([running('chat-role-run', { role: 'coder' })]))
-    const card = container.querySelector('[data-section="team"] li[data-team-role="coder"]') as HTMLElement
+    const card = container.querySelector('[data-section="running-pinned"] li[data-team-role="coder"]') as HTMLElement
     expect(card.hasAttribute('data-detail-offscreen')).toBe(false)
     expect(card.querySelector('[data-dot="ongoing"] [data-state-dot]')?.getAttribute('data-state')).toBe('ongoing')
     expect(still(card.querySelector('[data-dot="ongoing"]'))).toBe(true)
@@ -3908,7 +4080,7 @@ describe('still running dots outside the detail page (D56)', () => {
       chat({ chatId: 'chat-err', attention: 'error' }),
       chat({ chatId: 'chat-gone', active: false }),
     ]))
-    fireEvent.click(screen.getByRole('button', { name: '已释放 (1) · 展开' }))
+    fireEvent.click(screen.getByRole('button', { name: '已释放 (1) 展开' }))
     const dot = (chatId: string): readonly [string | null | undefined, string | null | undefined] => {
       const outer = container.querySelector(`li[data-chat-id="${chatId}"] [data-dot]`)
       return [outer?.getAttribute('data-dot'), outer?.querySelector('[data-state-dot]')?.getAttribute('data-state')]
@@ -3917,9 +4089,10 @@ describe('still running dots outside the detail page (D56)', () => {
   })
 
   it('⑤ removes the animations instead of pausing them, so the loader stops even though StateDot pins its start time on mount', () => {
-    const { container } = render(visiblePanel([running('chat-run')]))
-    const css = [...container.querySelectorAll('style')].map(el => el.textContent).join('\n')
-    expect(css).toContain('[data-dot-still] * { animation: none !important; }')
+    render(visiblePanel([running('chat-run')]))
+    const css = [...document.head.querySelectorAll(`style[${COMPACT_STYLE_ATTR}]`)].map(el => el.textContent).join('\n')
+    expect(css).toContain('[data-dot-still] svg[data-state="ongoing"] > g, [data-dot-still] svg[data-state="ongoing"] > g > circle { animation: none !important; }')
+    expect(css).not.toContain('[data-dot-still] *')
     expect(css).not.toMatch(/\[data-dot-still\][^{]*\{[^}]*animation-play-state/)
   })
 })
@@ -3984,48 +4157,58 @@ describe('TeamSection & mutual exclusion (D47 Step 5)', () => {
     }),
   ]
 
-  it('shows unconfigured hint when no roles exist, and renders five urgency-ordered states in zh and en', () => {
+  it('shows unconfigured hint when no roles exist, pins running/error roles at top, keeps active roles in team, and moves released roles to bottom released group (1.3.0)', () => {
     const { container, rerender } = render(<ChatsPanel {...props(ready([chat()]))} />)
     expect(container.querySelector('[data-section="team"]')?.getAttribute('data-team-mode')).toBe('unconfigured')
     expect(within(container.querySelector('[data-section="active-chats"]') as HTMLElement).getByRole('heading', { level: 3 }).textContent).toBe(zh.activeChatsHeading)
 
     rerender(<ChatsPanel {...props(ready(fiveStates()))} />)
+    const pinned = container.querySelector('[data-section="running-pinned"]') as HTMLElement
     const section = container.querySelector('[data-section="team"]') as HTMLElement
+    expect(pinned).toBeTruthy()
     expect(section).toBeTruthy()
     expect(within(section).getByRole('heading', { level: 3 }).textContent).toBe(zh.teamHeading)
-    expect(section.textContent).toContain('5 角色')
-    const cards = [...section.querySelectorAll('[data-team-role]')] as HTMLElement[]
-    expect(cards.map(c => [c.getAttribute('data-team-role'), c.getAttribute('data-team-state'), c.querySelector('[data-panel-card]')?.getAttribute('data-state')])).toEqual([
-      ['coder', 'running', 'running'],
+    // Running (`coder`) and active error (`researcher`) are pinned at top; `auditor` (cancelled) & `planner` (idle) remain in team; released `reviewer` moves to bottom "已释放".
+    const pinnedCards = [...pinned.querySelectorAll('[data-team-role]')] as HTMLElement[]
+    const teamCards = [...section.querySelectorAll('[data-team-role]')] as HTMLElement[]
+    expect(pinnedCards.map(c => [c.getAttribute('data-team-role'), c.getAttribute('data-team-state'), c.querySelector('[data-dot]')?.getAttribute('data-dot')])).toEqual([
+      ['coder', 'running', 'ongoing'],
       ['researcher', 'error', 'error'],
-      ['auditor', 'cancelled', 'warn'],
-      ['reviewer', 'completed', 'none'],
-      ['planner', 'idle', 'none'],
     ])
-    // Verify zh rendered copy across all five states (Markdown stripped on task/reply).
-    expect(cards[0]?.querySelector('[data-team-task]')?.textContent).toBe('↗ 修复 超时 用例')
-    expect(cards[0]?.querySelector('[data-team-hint]')?.textContent).toBe(zh.teamRunningHint)
-    expect(within(cards[1]!).getByText(zh.stopError)).toBeTruthy()
-    expect(cards[1]?.querySelector('[data-team-reply]')?.textContent).toBe(zh.noAnswer)
-    expect(within(cards[2]!).getByText(zh.stopAborted)).toBeTruthy()
-    expect(cards[3]?.querySelector('[data-team-task]')?.textContent).toBe('↗ 审核 D47 改动')
-    expect(cards[3]?.querySelector('[data-team-reply]')?.textContent).toBe('结论：3 处边界 已核实无误。')
-    expect(cards[3]?.querySelector('[data-team-released]')?.textContent).toBe(zh.teamRoleReleased)
-    expect(cards[4]?.querySelector('[data-team-hint]')?.textContent).toBe(zh.teamIdleHint)
+    expect(teamCards.map(c => [c.getAttribute('data-team-role'), c.getAttribute('data-team-state'), c.querySelector('[data-dot]')?.getAttribute('data-dot')])).toEqual([
+      ['auditor', 'cancelled', 'warning'],
+      ['planner', 'idle', 'idle'],
+    ])
+    expect([...pinnedCards, ...teamCards].every(c => !(c.querySelector('[data-panel-card]') as HTMLElement).style.borderLeft.includes('3px'))).toBe(true)
+    // Verify zh rendered copy (2-line slimmed cards: no standalone teamRunningHint or teamRoleReleased line).
+    expect(pinnedCards[0]?.querySelector('[data-team-task]')?.textContent).toBe('↗ 修复 超时 用例')
+    expect(pinnedCards[0]?.querySelector('[data-team-hint]')).toBeNull()
+    expect(within(pinnedCards[1]!).getByText(zh.stopError)).toBeTruthy()
+    expect(pinnedCards[1]?.querySelector('[data-team-reply]')?.textContent).toBe(zh.noAnswer)
+    expect(within(teamCards[0]!).getByText(zh.stopAborted)).toBeTruthy()
+    expect(teamCards[1]?.querySelector('[data-team-hint]')?.textContent).toBe(zh.teamIdleHint)
 
-    // Verify en rendered copy across all five states.
+    // Released `reviewer` is folded in bottom "已释放 (1)" with a role badge and no standalone released line.
+    const releasedToggle = screen.getByRole('button', { name: '已释放 (1) 展开' })
+    fireEvent.click(releasedToggle)
+    const reviewerRow = container.querySelector('[data-section="released-chats"] li[data-chat-id="chat-role-done"]') as HTMLElement
+    expect(reviewerRow).toBeTruthy()
+    expect(reviewerRow.querySelector('[data-role-badge="reviewer"]')?.textContent).toBe('reviewer')
+    expect(reviewerRow.querySelector('[data-team-released]')).toBeNull()
+    expect(reviewerRow.querySelector('[data-preview]')?.textContent).toBe('结论：3 处边界 已核实无误。')
+
+    // Verify en rendered copy across pinned, team, and released.
     rerender(<ChatsPanel {...props(ready(fiveStates()), { t: translator(en) })} />)
-    const enCards = [...container.querySelectorAll('[data-team-role]')] as HTMLElement[]
     expect(within(container.querySelector('[data-section="team"]') as HTMLElement).getByRole('heading', { level: 3 }).textContent).toBe(en.teamHeading)
-    expect(enCards[0]?.querySelector('[data-team-hint]')?.textContent).toBe(en.teamRunningHint)
-    expect(within(enCards[1]!).getByText(en.stopError)).toBeTruthy()
-    expect(enCards[1]?.querySelector('[data-team-reply]')?.textContent).toBe(en.noAnswer)
-    expect(within(enCards[2]!).getByText(en.stopAborted)).toBeTruthy()
-    expect(enCards[3]?.querySelector('[data-team-released]')?.textContent).toBe(en.teamRoleReleased)
-    expect(enCards[4]?.querySelector('[data-team-hint]')?.textContent).toBe(en.teamIdleHint)
+    const enPinned = [...container.querySelectorAll('[data-section="running-pinned"] [data-team-role]')] as HTMLElement[]
+    const enTeam = [...container.querySelectorAll('[data-section="team"] [data-team-role]')] as HTMLElement[]
+    expect(within(enPinned[1]!).getByText(en.stopError)).toBeTruthy()
+    expect(enPinned[1]?.querySelector('[data-team-reply]')?.textContent).toBe(en.noAnswer)
+    expect(within(enTeam[0]!).getByText(en.stopAborted)).toBeTruthy()
+    expect(enTeam[1]?.querySelector('[data-team-hint]')?.textContent).toBe(en.teamIdleHint)
   })
 
-  it('mutually excludes team chats from standalone lists, enforces owner isolation, and keeps full 6-section order', () => {
+  it('mutually excludes team chats from standalone lists, enforces owner isolation, unifies released roles at bottom, and keeps 1.3.0 section order', () => {
     const view = { status: 'ready', checking: false, data: backendFixture } as const
     const backendStatus = { getSnapshot: () => view, subscribe: () => () => {}, check: vi.fn(async () => {}) }
     const wfSnapshot: WorkflowsSnapshot = {
@@ -4036,26 +4219,27 @@ describe('TeamSection & mutual exclusion (D47 Step 5)', () => {
     }
     const rows = [
       chat({ chatId: 'chat-role-live', role: 'coder', active: true }),
-      chat({ chatId: 'chat-role-rel', role: 'reviewer', active: false }),
+      chat({ chatId: 'chat-role-rel', role: 'reviewer', active: false, lastActive: NOW - 1_000 }),
       chat({ chatId: 'chat-free-live', active: true, title: '临时会话' }),
-      chat({ chatId: 'chat-free-rel', active: false, title: '旧自由会话' }),
+      chat({ chatId: 'chat-free-rel', active: false, title: '旧自由会话', lastActive: NOW - 2_000 }),
       chat({ chatId: 'chat-other-owner', ownerSessionId: OTHER_SESSION, role: 'alien', active: true }),
     ]
     const { container } = render(<ChatsPanel {...props(ready(rows), {
       backendStatus,
       workflowsFor: () => ({ getSnapshot: () => wfSnapshot, subscribe: () => () => {} }),
     })} />)
-    // Full 6-section authoritative DOM order.
+    // 1.3.0 authoritative DOM order: running-pinned (running workflow) sits above team.
     const order = [...container.querySelectorAll('[data-section]')].map(el => el.getAttribute('data-section'))
-    expect(order).toEqual(['header', 'team', 'workflows', 'active-chats', 'backend', 'released-chats'])
+    expect(order).toEqual(['header', 'running-pinned', 'team', 'active-chats', 'backend', 'released-chats'])
     // Standalone active section title switches to "其他活跃会话".
     expect(within(container.querySelector('[data-section="active-chats"]') as HTMLElement).getByRole('heading', { level: 3 }).textContent).toBe(zh.otherActiveChatsHeading)
 
-    // Expand released standalone chats and assert every chatId appears at most once and cross-owner is absent.
-    fireEvent.click(screen.getByRole('button', { name: '已释放 (1) · 展开' }))
+    // Released team role + released standalone chat both sit under bottom "已释放 (2)"; zero duplicate chatIds and cross-owner absent.
+    fireEvent.click(screen.getByRole('button', { name: '已释放 (2) 展开' }))
     const allRenderedIds = [...container.querySelectorAll('[data-chat-id]')].map(el => el.getAttribute('data-chat-id'))
     expect(new Set(allRenderedIds).size).toBe(allRenderedIds.length)
-    expect(allRenderedIds).toEqual(['chat-role-live', 'chat-role-rel', 'chat-free-live', 'chat-free-rel'])
+    expect(allRenderedIds).toEqual(['chat-role-live', 'chat-free-live', 'chat-role-rel', 'chat-free-rel'])
+    expect(container.querySelector('[data-section="released-chats"] [data-role-badge="reviewer"]')?.textContent).toBe('reviewer')
     expect(container.querySelector('[data-chat-id="chat-other-owner"]')).toBeNull()
   })
 
@@ -4144,8 +4328,7 @@ describe('TeamSection & mutual exclusion (D47 Step 5)', () => {
       ['auditor', 'cancelled'],
     ])
     const quotaCard = cards[0] as HTMLElement
-    expect(quotaCard.querySelector('[data-panel-card]')?.getAttribute('data-state')).toBe('warn')
-    expect((quotaCard.querySelector('[data-panel-card]') as HTMLElement).style.borderLeft).toMatch(/3px solid var\(--dsw-alias-state-warn-primary\)/)
+    expect((quotaCard.querySelector('[data-panel-card]') as HTMLElement).style.borderLeft).not.toMatch(/3px/)
     expect(quotaCard.querySelector('[data-dot]')?.getAttribute('data-dot')).toBe('warning')
     const zhTag = within(quotaCard).getByText(zh.stopQuota).closest('[data-tag]') as HTMLElement
     expect(zhTag.textContent).toBe('额度耗尽')
@@ -4158,7 +4341,7 @@ describe('TeamSection & mutual exclusion (D47 Step 5)', () => {
     expect(enTag.getAttribute('data-tone')).toBe('warning')
   })
 
-  it('groups an upstream-unavailable role under error urgency with orange rail and warning stopUpstream tag in zh and en (D50)', () => {
+  it('groups an upstream-unavailable role under error urgency with warning dot and stopUpstream tag (zero 3px rail) in zh and en (D50 / D84)', () => {
     const rows: PanelChat[] = [
       chat({
         chatId: 'chat-role-upstream',
@@ -4171,8 +4354,7 @@ describe('TeamSection & mutual exclusion (D47 Step 5)', () => {
     const { container, rerender } = render(<ChatsPanel {...props(ready(rows))} />)
     const card = container.querySelector('[data-team-role="lingee"]') as HTMLElement
     expect(card.getAttribute('data-team-state')).toBe('error')
-    expect(card.querySelector('[data-panel-card]')?.getAttribute('data-state')).toBe('warn')
-    expect((card.querySelector('[data-panel-card]') as HTMLElement).style.borderLeft).toMatch(/3px solid var\(--dsw-alias-state-warn-primary\)/)
+    expect((card.querySelector('[data-panel-card]') as HTMLElement).style.borderLeft).not.toMatch(/3px/)
     expect(card.querySelector('[data-dot]')?.getAttribute('data-dot')).toBe('warning')
     const zhTag = within(card).getByText(zh.stopUpstream).closest('[data-tag]') as HTMLElement
     expect(zhTag.textContent).toBe('上游暂不可用')
@@ -4377,15 +4559,18 @@ describe('TeamSection multi-team switcher and host fallback (D57)', () => {
     // Open Menu switcher: shows provisionedCount / runningCount per team; selecting `perf` calls selectTeam('perf').
     fireEvent.click(within(teamSection).getByRole('button', { name: zh.teamSwitchLabel }))
     const items = within(teamSection).getAllByRole('menuitem')
-    expect(items.map(i => i.textContent)).toEqual([
-      '主队 · 2 角色 · 1 已派',
-      '性能专项 · 2 角色 · 1 已派 · 1 进行中',
+    expect(items.every(i => !i.textContent?.includes('·'))).toBe(true)
+    expect(items.map(i => [...i.querySelectorAll('[data-team-menu-part]')].map(p => p.textContent))).toEqual([
+      ['主队', '2 角色', '1 已派'],
+      ['性能专项', '2 角色', '1 已派', '1 进行中'],
     ])
+    expect(items[0]?.querySelectorAll('[data-team-menu-sep][data-shimmer-decoration]')).toHaveLength(2)
+    expect(items[1]?.querySelectorAll('[data-team-menu-sep][data-shimmer-decoration]')).toHaveLength(3)
     expect(items[0]?.hasAttribute('data-selected')).toBe(true)
     await act(async () => { fireEvent.click(items[1]!) })
     expect(selectTeam).toHaveBeenCalledExactlyOnceWith('perf')
 
-    // After switching to `perf`, only `perf`'s cards (`bench` dispatched + `reviewer` unprovisioned) render.
+    // After switching to `perf`, `bench` (running) stays pinned at top with `perf` team hover, and `reviewer` (unprovisioned) appears in `team`.
     const snapPerf: ChatsSnapshot = {
       ...ready([defRev, perfBench, free]),
       teamState: multiState('perf', ['reviewer', 'bench']),
@@ -4393,11 +4578,11 @@ describe('TeamSection multi-team switcher and host fallback (D57)', () => {
     rerender(<ChatsPanel {...props(snapPerf, { currentSessionId: OWNER, selectTeam })} />)
     const perfSection = container.querySelector('[data-section="team"]') as HTMLElement
     expect(perfSection.querySelector('[data-team-active-label]')?.textContent).toBe('性能专项')
-    expect([...perfSection.querySelectorAll('[data-team-role]')].map(el => [el.getAttribute('data-team-role'), el.getAttribute('data-chat-id')])).toEqual([
+    expect([...container.querySelectorAll('[data-team-role]')].map(el => [el.getAttribute('data-team-role'), el.getAttribute('data-chat-id')])).toEqual([
       ['bench', 'chat-perf-bench'],
       ['reviewer', null],
     ])
-    expect((perfSection.querySelector('li[data-chat-id="chat-perf-bench"]') as HTMLElement).getAttribute('title')).toContain('团队 性能专项')
+    expect((container.querySelector('[data-section="running-pinned"] li[data-chat-id="chat-perf-bench"]') as HTMLElement).getAttribute('title')).toContain('团队 性能专项')
   })
 
   it('forces the switcher when no default team exists and >=2 named teams compete (ruling 1)', () => {
@@ -4543,5 +4728,1492 @@ describe('D60 Dispatcher preset fallback banner', () => {
       expect(locked.textContent).toContain(zh.presetFallbackLockedBody)
       expect(within(locked).queryByRole('button', { name: zh.presetFallbackSwitch })).toBeNull()
     })
+  })
+})
+
+describe('D63-B right-sidebar stop turn & D63-D settings migration', () => {
+  it('B1: shows "停止本轮" in ⋯ menu for running standalone and team cards, and keeps "释放进程" for settled chats', () => {
+    const runningStandalone = chat({ chatId: `chat-${UUID_A}`, label: '独立在途', inFlight: { chatId: `chat-${UUID_A}`, message: '运行中', startedAt: NOW - 4_000 } })
+    const idleStandalone = chat({ chatId: `chat-${UUID_B}`, label: '独立空闲' })
+    const runningRole = chat({ chatId: 'chat-33333333-3333-4333-8333-333333333333', role: 'reviewer', label: 'reviewer', inFlight: { chatId: 'chat-33333333-3333-4333-8333-333333333333', message: '审查中', startedAt: NOW - 2_000 } })
+    const { container } = render(<ChatsPanel {...props({
+      ...ready([runningStandalone, idleStandalone, runningRole]),
+      teamRoles: ['reviewer'],
+    })} />)
+
+    const openMenu = (chatId: string) => {
+      const card = container.querySelector(`[data-chat-id="${chatId}"]`) as HTMLElement
+      fireEvent.click(within(card).getByRole('button', { name: zh.moreActions }))
+      return within(card).getByRole('menu')
+    }
+
+    const standaloneRunningMenu = openMenu(runningStandalone.chatId)
+    expect(within(standaloneRunningMenu).getByRole('menuitem', { name: zh.stopTurn })).toBeTruthy()
+    expect(within(standaloneRunningMenu).queryByRole('menuitem', { name: zh.releaseProcess })).toBeNull()
+
+    const standaloneIdleMenu = openMenu(idleStandalone.chatId)
+    expect(within(standaloneIdleMenu).getByRole('menuitem', { name: zh.releaseProcess })).toBeTruthy()
+    expect(within(standaloneIdleMenu).queryByRole('menuitem', { name: zh.stopTurn })).toBeNull()
+
+    const teamRunningMenu = openMenu(runningRole.chatId)
+    expect(within(teamRunningMenu).getByRole('menuitem', { name: zh.stopTurn })).toBeTruthy()
+    expect(within(teamRunningMenu).queryByRole('menuitem', { name: zh.releaseProcess })).toBeNull()
+  })
+
+  it('B2: renders two-step stop button in running ChatDetail header (no modal), arms for 3s, stops on second click, and hides when idle', async () => {
+    vi.useFakeTimers()
+    try {
+      const runningSource = fakeSource(detailSnapshot({ entries: [{ kind: 'running', message: '长任务', startedAt: NOW - 3_000 }] }))
+      const { injected } = detailProps(runningSource)
+      const view = render(<ChatDetail {...injected} />)
+
+      const stopBtn = () => view.container.querySelector('[data-stop-turn]') as HTMLButtonElement
+      expect(stopBtn()).not.toBeNull()
+      expect(stopBtn().getAttribute('data-stop-turn')).toBe('idle')
+      expect(stopBtn().textContent).toBe(zh.stopTurn)
+
+      // First click arms the button without calling close or opening a confirmation modal.
+      fireEvent.click(stopBtn())
+      expect(stopBtn().getAttribute('data-stop-turn')).toBe('armed')
+      expect(stopBtn().textContent).toBe(zh.stopTurnConfirm)
+      expect(injected.close).not.toHaveBeenCalled()
+      expect(screen.queryByRole('dialog')).toBeNull()
+
+      // Auto-disarms after 3 seconds if the user does not confirm.
+      act(() => { vi.advanceTimersByTime(3_000) })
+      expect(stopBtn().getAttribute('data-stop-turn')).toBe('idle')
+      expect(injected.close).not.toHaveBeenCalled()
+
+      // Arm again and press a second time -> calls close directly without any modal.
+      fireEvent.click(stopBtn())
+      expect(stopBtn().getAttribute('data-stop-turn')).toBe('armed')
+      await act(async () => { fireEvent.click(stopBtn()) })
+      expect(injected.close).toHaveBeenCalledTimes(1)
+      expect(injected.close).toHaveBeenCalledWith(`chat-${UUID_A}`)
+      expect(screen.queryByRole('dialog')).toBeNull()
+
+      // Idle detail page hides the header stop button and keeps "释放进程" in ⋯ menu.
+      view.unmount()
+      const idleView = render(<ChatDetail {...detailProps(fakeSource(detailSnapshot())).injected} />)
+      expect(idleView.container.querySelector('[data-stop-turn]')).toBeNull()
+      fireEvent.click(screen.getByRole('button', { name: zh.moreActions }))
+      expect(screen.getByRole('menuitem', { name: zh.releaseProcess })).toBeTruthy()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})
+
+describe('live-focused detail viewport (1.2.1)', () => {
+  const followStub = () => () => {}
+
+  it('① folds prior history into a single row above RunningWorkspace with 0 history cards in DOM while live output is open', () => {
+    const runningAt = NOW - 4_000
+    const source = fakeSource(detailSnapshot({
+      entries: [
+        turn(1, { startedAt: NOW - 20 * 60_000, at: NOW - 19 * 60_000 }),
+        turn(2, { startedAt: NOW - 10 * 60_000, at: NOW - 9 * 60_000 }),
+        { kind: 'running', message: '正在分析', startedAt: runningAt },
+      ],
+      total: 2,
+    }))
+    const { container } = render(<ChatDetail {...detailProps(source, { followTurn: followStub }).injected} />)
+
+    // Zero history cards mounted in DOM while live output is focused and the earlier row is collapsed.
+    expect(container.querySelectorAll('li[data-seq]')).toHaveLength(0)
+
+    const earlier = container.querySelector('[data-earlier]') as HTMLElement
+    const live = container.querySelector('[data-live-section]') as HTMLElement
+    expect(earlier).not.toBeNull()
+    expect(live).not.toBeNull()
+    // Folded history row sits ABOVE RunningWorkspace in DOM order, and nothing sits below RunningWorkspace
+    // so scrollHeight equals the live output bottom.
+    expect(earlier.compareDocumentPosition(live) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(live.nextElementSibling).toBeNull()
+    expect(earlier.textContent).toContain(t('detailEarlier', { count: 2 }))
+    expect(screen.queryByRole('heading', { level: 3, name: zh.turnsHeading })).toBeNull()
+
+    // Expanding the folded row mounts the 2 prior turns on demand, and collapsing unmounts them again.
+    const earlierToggle = earlier.querySelector('[data-disclosure-row]') as HTMLElement
+    fireEvent.click(earlierToggle)
+    expect(container.querySelectorAll('li[data-seq]')).toHaveLength(2)
+    fireEvent.click(earlierToggle)
+    expect(container.querySelectorAll('li[data-seq]')).toHaveLength(0)
+  })
+
+  it('② lets the user expand and re-fold prior history on demand without leaving the live workspace', () => {
+    const runningAt = NOW - 4_000
+    const source = fakeSource(detailSnapshot({
+      entries: [
+        turn(1, { startedAt: NOW - 20 * 60_000, at: NOW - 19 * 60_000 }),
+        turn(2, { startedAt: NOW - 10 * 60_000, at: NOW - 9 * 60_000 }),
+        { kind: 'running', message: '正在分析', startedAt: runningAt },
+      ],
+      total: 2,
+    }))
+    const { container } = render(<ChatDetail {...detailProps(source, { followTurn: followStub }).injected} />)
+
+    expect(container.querySelectorAll('li[data-seq]')).toHaveLength(0)
+    const toggle = container.querySelector('[data-earlier] [data-disclosure-row]') as HTMLElement
+    fireEvent.click(toggle)
+    const seqs = [...container.querySelectorAll('li[data-seq]')].map(el => el.getAttribute('data-seq'))
+    expect(seqs).toEqual(['2', '1'])
+    expect(container.querySelector('[data-live-section]')).not.toBeNull()
+    fireEvent.click(toggle)
+    expect(container.querySelectorAll('li[data-seq]')).toHaveLength(0)
+  })
+
+  it('③ settles the running turn in-place into the focal zone while keeping top EarlierHistory fixed (1.2.1 / 1.3.1)', () => {
+    const runningAt = NOW - 4_000
+    let current = detailSnapshot({
+      entries: [
+        turn(1, { startedAt: NOW - 20 * 60_000, at: NOW - 19 * 60_000 }),
+        { kind: 'running', message: '正在分析', startedAt: runningAt },
+      ],
+      total: 1,
+    })
+    const listeners = new Set<() => void>()
+    const source: DetailSource = {
+      getSnapshot: () => current,
+      subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener) } },
+      refresh: vi.fn(async () => {}),
+      loadMore: vi.fn(async () => {}),
+      loadEntry: vi.fn(async (seq: number): Promise<FullEntry> => ({ seq, kind: 'turn', message: `完整问题${seq}`, output: `完整回答${seq}` })),
+    }
+    const { container } = render(<ChatDetail {...detailProps(source, { followTurn: followStub }).injected} />)
+
+    expect(container.querySelectorAll('li[data-seq]')).toHaveLength(0)
+    expect(container.querySelector('[data-live-section]')).not.toBeNull()
+    expect(container.querySelector('[data-earlier]')).not.toBeNull()
+
+    // Turn settles: EarlierHistory stays collapsed at TOP; focal turn #2 settles in-place below it.
+    current = detailSnapshot({
+      entries: [
+        turn(1, { startedAt: NOW - 20 * 60_000, at: NOW - 19 * 60_000 }),
+        turn(2, { startedAt: runningAt, at: NOW, message: '正在分析', output: '分析完成' }),
+      ],
+      total: 2,
+    })
+    act(() => { for (const listener of listeners) listener() })
+
+    expect(container.querySelector('[data-live-section]')).toBeNull()
+    expect(screen.queryByRole('heading', { level: 3, name: zh.turnsHeading })).toBeNull()
+    const earlier = container.querySelector('[data-earlier]') as HTMLElement
+    const focal = container.querySelector('[data-focal-turn][data-seq="2"]') as HTMLElement
+    expect(earlier).not.toBeNull()
+    expect(focal).not.toBeNull()
+    expect(earlier.compareDocumentPosition(focal) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(container.querySelectorAll('li[data-seq]')).toHaveLength(0)
+    expect(focal.hasAttribute('data-open')).toBe(true)
+    expect(focal.querySelector('[data-full="output"]')?.textContent).toBe('分析完成')
+  })
+
+  it('⑤ folded execute tool card uses tail ellipsis, and expanded body mounts ONE unified TerminalBlock without bare CommandText or duplicate ioCard (D84)', () => {
+    const fullCmd = 'grep -on "runSubagentEventsPeer\\|validateACPFrames\\|tc" src/client/turn-blocks.tsx'
+    const blocks: ViewBlock[] = [{
+      kind: 'tool',
+      toolCallId: 'cmd-ellipsis',
+      status: 'completed',
+      toolKind: 'execute',
+      title: fullCmd,
+      startedAt: 1,
+      endedAt: 2,
+      rawInput: { command: fullCmd },
+    }]
+    const { container } = render(<TurnBlocks blocks={blocks} t={t} />)
+    const card = container.querySelector('[data-block="tool"]') as HTMLElement
+
+    // Folded header: NO CommandText (no inline horizontal scrollbar), single-line tail ellipsis + full command in title tooltip.
+    expect(card.querySelector('[data-command-text]')).toBeNull()
+    const preview = card.querySelector('[data-command-preview]') as HTMLElement
+    expect(preview).not.toBeNull()
+    expect(preview.textContent).toBe(fullCmd)
+    expect(preview.getAttribute('title')).toBe(fullCmd)
+    expect(preview.style.overflow).toBe('hidden')
+    expect(preview.style.overflowX).not.toBe('auto')
+    expect(preview.style.textOverflow).toBe('ellipsis')
+    expect(preview.style.whiteSpace).toBe('nowrap')
+
+    // Expanded body: ONE unified TerminalBlock (`acp-terminal-body`), zero bare CommandText, zero duplicate ioCard.
+    fireEvent.click(within(card).getAllByRole('button')[0] as HTMLElement)
+    const term = card.querySelector('[data-tool-body] [data-terminal-block]') as HTMLElement
+    expect(term).not.toBeNull()
+    expect(term.getAttribute('data-terminal-block')).toBe(fullCmd)
+    expect(term.className).toBe('acp-terminal-body')
+    expect(card.querySelector('[data-tool-command]')).toBeNull()
+    expect(card.querySelector('[data-command-text]')).toBeNull()
+    expect(card.querySelector('[data-tool-io-card]')).toBeNull()
+  })
+})
+
+describe('1.2.2 settings direct link, task brief, live toggle removal & DSH TurnBlocks parity', () => {
+  it('① renders low-weight outbound link 「前往插件设置 ↗」 at the bottom of Backend status (no header gear) and calls openSettingsLink', () => {
+    const openSettingsLink = vi.fn()
+    const backendView = { status: 'ready' as const, checking: false, data: backendFixture }
+    const backendStatus = {
+      getSnapshot: () => backendView,
+      subscribe: () => () => {},
+      check: vi.fn(async () => {}),
+    }
+    const { container } = render(<ChatsPanel {...props(ready([]), { backendStatus, openSettingsLink })} />)
+    // Header still has zero settings gear button.
+    const header = container.querySelector('[data-section="header"]') as HTMLElement
+    expect(within(header).getAllByRole('button')).toHaveLength(1)
+    expect(header.querySelector('[data-icon="settings"]')).toBeNull()
+
+    // Outbound link sits inside the Backend status section footer with ↗ copy and borderless ghost link styling (D86).
+    const backendSection = container.querySelector('[data-section="backend"]') as HTMLElement
+    expect(backendSection.querySelector('[data-backend-sep][data-shimmer-decoration]')).not.toBeNull()
+    const link = backendSection.querySelector('[data-backend-settings-link]') as HTMLElement
+    expect(link).not.toBeNull()
+    expect(link.textContent).toBe(zh.openPluginSettingsLink)
+    expect(link.style.borderStyle).toBe('none')
+    expect(link.style.boxShadow).toBe('none')
+    fireEvent.click(link)
+    expect(openSettingsLink).toHaveBeenCalledTimes(1)
+  })
+
+  it('② renders PromptBrief neutrally (no UserMessageBubble), strips grey pill bg on inline code via CSS, and shows full long brief in a bounded viewport without 展开全文 (D80)', () => {
+    const longLines = Array.from({ length: 14 }, (_, i) => `步骤 ${i + 1}: 核对 \`commit-${i + 1}\` 变更`).join('\n')
+    const { container } = render(
+      <div>
+        <MarkdownCompactStyle />
+        <PromptBrief text={longLines} open={true} copyable mode="running" t={t} />
+        <div className={PROMPT_BRIEF_CLASS}>
+          <p><code data-inline-code-sample="">54b6084</code></p>
+          <pre><code data-fenced-code-sample="">git status</code></pre>
+        </div>
+      </div>,
+    )
+    expect(container.querySelector('[data-user-bubble]')).toBeNull()
+    expect(container.querySelector('[data-prompt-brief]')).not.toBeNull()
+    const body = container.querySelector(`[data-brief-body].${PROMPT_BRIEF_CLASS}`) as HTMLElement
+    expect(body).not.toBeNull()
+
+    // Scoped stylesheet clears grey pill background on `:not(pre) > code` inside `.acp-prompt-brief` without touching `<pre><code>`.
+    const styleCss = [...document.head.querySelectorAll(`style[${COMPACT_STYLE_ATTR}]`)].map(s => s.textContent).join('\n')
+    expect(styleCss).toContain(`.${PROMPT_BRIEF_CLASS} :not(pre) > code`)
+    expect(styleCss).toContain('background: transparent !important')
+    const inlineCode = container.querySelector('[data-inline-code-sample]') as HTMLElement
+    const bg = window.getComputedStyle(inlineCode).backgroundColor
+    expect(bg === 'transparent' || bg === 'rgba(0, 0, 0, 0)').toBe(true)
+
+    // D80: expanding reveals every line immediately inside a bounded scroll viewport with no second fold button.
+    expect(container.textContent).toContain('commit-14')
+    expect(container.querySelector('[data-brief-expand-full]')).toBeNull()
+    expect(container.querySelector('[data-brief-collapse-full]')).toBeNull()
+    expect(container.textContent).not.toContain(zh.briefExpandFull)
+    expect(body.style.maxHeight).toBe('min(360px, 45vh)')
+    expect(body.style.overflowY).toBe('auto')
+  })
+
+  it('③ parses Dispatcher key-colon briefs into a field list without misclassifying one-liners, and clips summaries at token boundaries', () => {
+    const brief = [
+      '合入 1.2.1 改动并提 MR',
+      '对象: `dsh-acp-resume`',
+      '基线: `main` (`54b6084a1b2c3d4e`)',
+      '分支: `fix/1.2.2-ux`',
+      '门禁: `pnpm test` 全绿',
+      'MR 到: `main`',
+      '回执: 提交号 + 变异结果',
+    ].join('\n')
+    const parsed = parsePromptBrief(brief)
+    expect(parsed.structured).toBe(true)
+    expect(parsed.fields.map(f => f.key)).toEqual(['对象', '基线', '分支', '门禁', 'MR 到', '回执'])
+
+    const structuredView = render(<PromptBrief text={brief} open={true} mode="history" t={t} />)
+    const dl = structuredView.container.querySelector('dl[data-brief-fields]') as HTMLElement
+    expect(dl).not.toBeNull()
+    expect(dl.querySelectorAll('[data-brief-field]')).toHaveLength(6)
+    expect(dl.querySelector('[data-brief-field="MR 到"]')?.textContent).toContain('main')
+    structuredView.unmount()
+
+    // One-line prompts (even with a path:line or a single colon) never trigger structured field list.
+    for (const oneLiner of ['请检查 src/client/ChatDetail.tsx:326 并修复。', '修复: 右侧栏按钮点击无效']) {
+      expect(parsePromptBrief(oneLiner).structured).toBe(false)
+      const plainView = render(<PromptBrief text={oneLiner} open={true} mode="history" t={t} />)
+      expect(plainView.container.querySelector('dl[data-brief-fields]')).toBeNull()
+      expect(plainView.container.querySelector('[data-prompt-brief]')?.hasAttribute('data-structured')).toBe(false)
+      expect(plainView.container.textContent).toContain(oneLiner)
+      plainView.unmount()
+    }
+
+    // Boundary clipping never chops a commit hash in half.
+    const clipped = clipAtBoundary('trace commit 448278a722abcdef0123456789 descending from main', 22)
+    expect(clipped.clipped).toBe(true)
+    expect(clipped.text).toBe('trace commit…')
+    expect(clipped.text).not.toContain('448278')
+  })
+
+  it('④ removes the 「实时输出」 button completely and still aborts watch immediately when tab.visible turns false (D46)', () => {
+    const runningAt = NOW - 2_000
+    const signals: AbortSignal[] = []
+    const live = new LiveSource(async function* (_, __, signal) {
+      signals.push(signal)
+      yield { kind: 'snapshot', seq: 1, text: '实时内容', truncated: false }
+      await new Promise<void>(resolve => { signal.addEventListener('abort', () => resolve(), { once: true }) })
+    }, vi.fn())
+    const follow: FollowTurn = (id, start, fn) => live.subscribe(id, TEST_SESSION, start, fn)
+    const { injected } = detailProps(
+      fakeSource(detailSnapshot({ entries: [{ kind: 'running', message: '执行中', startedAt: runningAt }] })),
+      { followTurn: follow },
+    )
+    const renderDetail = (visible: boolean) => <ChatDetail {...injected} useTabInfo={() => ({ tab: { ...injected.useTabInfo().tab, visible } })} />
+    const view = render(renderDetail(true))
+
+    // Zero "实时输出" button text or runningCollapse button exists anywhere.
+    expect(screen.queryByText(zh.liveOutput)).toBeNull()
+    expect(screen.queryByRole('button', { name: zh.runningCollapse })).toBeNull()
+    expect(signals).toHaveLength(1)
+    expect(signals[0]!.aborted).toBe(false)
+
+    // Hiding the detail tab immediately aborts the underlying watch AbortSignal.
+    view.rerender(renderDetail(false))
+    expect(signals[0]!.aborted).toBe(true)
+    live.dispose()
+  })
+
+  it('⑤ aligns TurnBlocks with DSH main conversation: silent completed tools, cwd/~ path shortening, compact thoughts, 2x2 dot sep, and 12px prose breathing gap', () => {
+    const longThought = 'I am tracing the overlay commit chain and see that 448278a722 descends from the main branch with over eighty characters in this first line'
+    const cwd = '/Users/Tulane/Developer/active-projects/dsh-acp-resume'
+    const blocks: ViewBlock[] = [
+      { kind: 'thought', text: longThought, startedAt: 1_000, endedAt: 3_000 },
+      { kind: 'tool', toolCallId: 't-ok', status: 'completed', toolKind: 'execute', title: 'Run', startedAt: 3_000, endedAt: 4_000,
+        rawInput: { command: `git diff ${cwd}/src/client/turn-blocks.tsx /Users/Tulane/notes.md` } },
+      { kind: 'tool', toolCallId: 't-fail', status: 'failed', toolKind: 'execute', title: 'Run fail', startedAt: 4_000, endedAt: 5_000,
+        rawInput: { command: 'pnpm test' } },
+      { kind: 'text', text: '最终结论正文' },
+    ]
+    const { container } = render(<TurnBlocks blocks={blocks} cwd={cwd} t={t} />)
+    // 3 process steps collapse into a secondary ProcessGroupRow; open it to inspect the inner rows.
+    fireEvent.click(container.querySelector('[data-process-group] [data-disclosure-row]') as HTMLElement)
+
+    // Thought summary uses 2x2 dot sep and does not hard-chop at 80 characters; expanded body uses official `compact` Markdown variant.
+    const thoughtEl = container.querySelector('[data-block="thought"]') as HTMLElement
+    expect(thoughtEl.querySelector('[data-row-sep]')).not.toBeNull()
+    expect(thoughtEl.querySelector('[data-thought-summary]')?.textContent).toBe(longThought)
+    fireEvent.click(within(thoughtEl).getAllByRole('button')[0] as HTMLElement)
+    expect(thoughtEl.querySelector('[data-thought-body] [data-md]')?.getAttribute('data-md')).toBe('compact')
+
+    // Completed tool card: zero <Tag>, 2x2 dot sep, workspace cwd relativized and home abbreviated to ~/ while full command stays in title.
+    const okTool = container.querySelector('[data-tool-id="t-ok"]') as HTMLElement
+    expect(okTool.querySelector('[data-tag]')).toBeNull()
+    expect(okTool.querySelector('[data-row-sep]')).not.toBeNull()
+    const preview = okTool.querySelector('[data-command-preview]') as HTMLElement
+    expect(preview.textContent).toBe('git diff src/client/turn-blocks.tsx ~/notes.md')
+    expect(preview.getAttribute('title')).toBe(`git diff ${cwd}/src/client/turn-blocks.tsx /Users/Tulane/notes.md`)
+    expect(shortenDisplayPath(`${cwd}/a/b.ts`, cwd)).toBe('a/b.ts')
+
+    // Failed tool card keeps danger tag and error-colored preview.
+    const failTool = container.querySelector('[data-tool-id="t-fail"]') as HTMLElement
+    expect(failTool.querySelector('[data-tag]')?.textContent).toBe(zh.turnToolFailed)
+    expect((failTool.querySelector('[data-command-preview]') as HTMLElement).style.color).toContain('state-error')
+
+    // Prose text block following process blocks receives 8px top margin (+4px flex gap = 12px breathing space).
+    const textBlock = container.querySelector('[data-block="text"]') as HTMLElement
+    expect(textBlock.style.marginTop).toBe('8px')
+  })
+})
+
+describe('1.3.0 list & monitor IA overhaul', () => {
+  it('① pins running chats and running workflows above all released team roles and folded recent workflows', () => {
+    const releasedRoles = ['architect', 'coder', 'reviewer', 'tester', 'ops'].map((role, i) =>
+      chat({
+        chatId: `chat-rel-role-${i}`,
+        role,
+        active: false,
+        lastActive: NOW - (3 * 86_400_000 + i * 1_000),
+        latestTurn: { seq: 1, startedAt: NOW - 3 * 86_400_000, at: NOW - 3 * 86_400_000, message: `任务 ${i}`, output: `结论 ${i}`, stopReason: 'completed', freshSession: false },
+      }),
+    )
+    const liveFree = chat({
+      chatId: 'chat-live-now',
+      active: true,
+      label: '实时修复',
+      inFlight: { chatId: 'chat-live-now', message: '跑完测试并提交', startedAt: NOW - 12_000 },
+    })
+    const wfSnapshot: WorkflowsSnapshot = {
+      status: 'ready',
+      fetchedAt: NOW,
+      running: [{ runId: 'wf-live', template: 'dual_review', startedAt: NOW - 20_000, currentStep: 'review', steps: [] }],
+      recent: [
+        { runId: 'wf-old-1', template: 'chain', startedAt: NOW - 3 * 86_400_000, endedAt: NOW - 3 * 86_400_000 + 5_000, status: 'completed', steps: [] },
+        { runId: 'wf-old-2', template: 'chain', startedAt: NOW - 4 * 86_400_000, endedAt: NOW - 4 * 86_400_000 + 5_000, status: 'completed', steps: [] },
+        { runId: 'wf-old-3', template: 'chain', startedAt: NOW - 5 * 86_400_000, endedAt: NOW - 5 * 86_400_000 + 5_000, status: 'completed', steps: [] },
+      ],
+    }
+    const activeRole = chat({ chatId: 'chat-idle-role', role: 'planner', active: true, lastActive: NOW - 60_000 })
+    const { container } = render(<ChatsPanel {...props(ready([...releasedRoles, activeRole, liveFree]), {
+      workflowsFor: () => ({ getSnapshot: () => wfSnapshot, subscribe: () => () => {} }),
+    })} />)
+
+    const sections = [...container.querySelectorAll('[data-section]')].map(el => el.getAttribute('data-section'))
+    expect(sections[0]).toBe('header')
+    expect(sections[1]).toBe('running-pinned')
+    expect(sections.indexOf('running-pinned')).toBeLessThan(sections.indexOf('team'))
+    expect(sections.indexOf('running-pinned')).toBeLessThan(sections.indexOf('workflows'))
+    expect(sections.indexOf('running-pinned')).toBeLessThan(sections.indexOf('released-chats'))
+
+    const pinned = container.querySelector('[data-section="running-pinned"]') as HTMLElement
+    expect(pinned.querySelector('[data-workflow="wf-live"]')).not.toBeNull()
+    expect(pinned.querySelector('li[data-chat-id="chat-live-now"]')).not.toBeNull()
+    // Old released team roles and old finished workflows stay collapsed (zero cards mounted until expanded).
+    expect(container.querySelectorAll('[data-section="released-chats"] li[data-chat-id]')).toHaveLength(0)
+    expect(container.querySelectorAll('[data-section="workflows"] [data-workflow]')).toHaveLength(0)
+    expect(screen.getByRole('button', { name: /近期工作流 \(3\)/ })).toBeTruthy()
+    expect(screen.getByRole('button', { name: '已释放 (5) 展开' })).toBeTruthy()
+  })
+
+  it('② moves released team roles into bottom "已释放" with role badges and drops standalone released line & list ChatSettings', () => {
+    const releasedRole = chat({
+      chatId: 'chat-role-gone',
+      role: 'reviewer',
+      active: false,
+      lastActive: NOW - 60_000,
+      latestTurn: { seq: 1, startedAt: NOW - 80_000, at: NOW - 60_000, message: '审 PR', output: '全部通过', stopReason: 'completed', freshSession: false },
+    })
+    const activeRole = chat({ chatId: 'chat-role-idle', role: 'coder', active: true, lastActive: NOW - 10_000 })
+    const { container } = render(<ChatsPanel {...props(ready([releasedRole, activeRole]), {
+      settings: { read: vi.fn(), change: vi.fn() },
+    })} />)
+
+    // Active role stays in team section; released role is absent from team section and folded in bottom released-chats.
+    const teamSection = container.querySelector('[data-section="team"]') as HTMLElement
+    expect(teamSection.querySelector('li[data-chat-id="chat-role-idle"]')).not.toBeNull()
+    expect(teamSection.querySelector('li[data-chat-id="chat-role-gone"]')).toBeNull()
+
+    fireEvent.click(screen.getByRole('button', { name: '已释放 (1) 展开' }))
+    const releasedCard = container.querySelector('[data-section="released-chats"] li[data-chat-id="chat-role-gone"]') as HTMLElement
+    expect(releasedCard).not.toBeNull()
+    expect(releasedCard.querySelector('[data-role-badge="reviewer"]')?.textContent).toBe('reviewer')
+    expect(releasedCard.querySelector('[data-team-released]')).toBeNull()
+    expect(container.querySelector('[data-chat-settings]')).toBeNull()
+  })
+
+  it('③ renders single-line zero-omitting header stats with total session count in title tooltip', () => {
+    const released = Array.from({ length: 107 }, (_, i) => chat({ chatId: `chat-r-${i}`, active: false, lastActive: NOW - (i + 1) * 1_000 }))
+    const foreign = Array.from({ length: 280 }, (_, i) => chat({ chatId: `chat-f-${i}`, ownerSessionId: OTHER_SESSION, active: false }))
+    const running = chat({ chatId: 'chat-run-1', active: true, inFlight: { chatId: 'chat-run-1', message: '工作中', startedAt: NOW - 5_000 } })
+
+    const { container } = render(<ChatsPanel {...props(ready([running, ...released, ...foreign]))} />)
+    expect(container.querySelector('[data-count="mine"]')).toBeNull()
+    const states = container.querySelector('[data-count="states"]') as HTMLElement
+    expect(states.textContent).not.toContain('·')
+    expect([...states.querySelectorAll('[data-count-part]')].map(el => el.textContent)).toEqual(['1 进行中', '107 已释放'])
+    expect(states.querySelectorAll('[data-stat-sep][data-shimmer-decoration]')).toHaveLength(1)
+    expect(states.style.fontSize).toBe('var(--dsh-content-font-size-secondary, 13px)')
+    expect(states.textContent).not.toContain('0 空闲')
+    expect(states.getAttribute('title')).toBe('本会话 108 条 / 共 388 条')
+  })
+
+  it('④ mounts ChatSettings inside ChatDetail header while keeping ChatsPanel list cards free of it', async () => {
+    const read = vi.fn(async () => ({ backend: 'agy', supported: true, canChange: true, ...readSessionChoices({ configOptions: configOptions(neon) }) }))
+    const change = vi.fn(async () => {})
+    const settings = { read, change }
+
+    const listView = render(<ChatsPanel {...props(ready([chat()]), { settings })} />)
+    expect(listView.container.querySelector('[data-chat-settings]')).toBeNull()
+    listView.unmount()
+
+    const { injected } = detailProps(fakeSource(detailSnapshot({ chat: chat() })), { settings })
+    const detailView = render(<ChatDetail {...injected} />)
+    const header = detailView.container.querySelector('header') as HTMLElement
+    expect(header.querySelector('[data-chat-settings]')).not.toBeNull()
+    fireEvent.click(within(header).getByRole('button', { name: new RegExp(zh.sessionSettings) }))
+    expect(await screen.findByRole('combobox', { name: zh.sessionModel })).toBeTruthy()
+    expect(read).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('1.3.1 focal turn continuity, DSH process fold & slim history', () => {
+  it('① preserves promptOpen and last live frame blocks/plan/usage across running → settled handoff with zero plain-text flash', async () => {
+    const runningAt = NOW - 6_000
+    let push!: (frame: LiveFrame) => void
+    const follow: FollowTurn = (_id, _at, listener) => { push = listener; return () => {} }
+    let current = detailSnapshot({
+      entries: [
+        turn(1, { startedAt: NOW - 20 * 60_000, at: NOW - 19 * 60_000 }),
+        { kind: 'running', message: '请核实 dev 栈启动状态\n第二行详细要求', startedAt: runningAt },
+      ],
+      total: 1,
+    })
+    const listeners = new Set<() => void>()
+    let resolveLoad!: (entry: FullEntry) => void
+    const source: DetailSource = {
+      getSnapshot: () => current,
+      subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener) } },
+      refresh: vi.fn(async () => {}),
+      loadMore: vi.fn(async () => {}),
+      loadEntry: vi.fn(() => new Promise<FullEntry>(resolve => { resolveLoad = resolve })),
+    }
+    const { container } = render(<ChatDetail {...detailProps(source, { followTurn: follow }).injected} />)
+
+    // Push live blocks + plan + usage while running; keep prompt collapsed (default).
+    const liveBlocks = [
+      { kind: 'thought' as const, text: '先查端口占用', startedAt: 1, endedAt: 2 },
+      { kind: 'tool' as const, toolCallId: 't-live', status: 'completed' as const, toolKind: 'execute' as const, title: 'Check', rawInput: { command: 'lsof -i :3000' }, startedAt: 2, endedAt: 3 },
+      { kind: 'text' as const, text: '本地 dev 栈已重新拉起。' },
+    ]
+    act(() => {
+      push({
+        kind: 'snapshot',
+        seq: 1,
+        text: '本地 dev 栈已重新拉起。',
+        truncated: false,
+        blocks: liveBlocks,
+        plan: { type: 'items', entries: [{ content: '检查端口', status: 'completed' }] },
+        usage: { used: 20_000, size: 100_000 },
+      })
+    })
+    // Prompt starts collapsed; user does NOT open it.
+    expect(container.querySelector('[data-running-full]')).toBeNull()
+
+    // Turn settles while loadEntry is STILL pending:
+    current = detailSnapshot({
+      entries: [
+        turn(1, { startedAt: NOW - 20 * 60_000, at: NOW - 19 * 60_000 }),
+        turn(2, { startedAt: runningAt, at: NOW, message: '请核实 dev 栈启动状态\n第二行详细要求', output: '本地 dev 栈已重新拉起。', blockCount: 3, hasMeta: true }),
+      ],
+      total: 2,
+    })
+    act(() => { for (const listener of listeners) listener() })
+
+    const focal = container.querySelector('[data-focal-turn][data-seq="2"]') as HTMLElement
+    expect(focal).not.toBeNull()
+    // 1) Prompt stays collapsed (NEVER auto-explodes open on settle!).
+    expect(focal.querySelector('[data-full="message"]')).toBeNull()
+    // 2) Last live frame holds blocks/plan/usage in-place BEFORE loadEntry resolves (zero plain-text flash).
+    expect(focal.querySelector('[data-full="blocks"]')).not.toBeNull()
+    expect(focal.querySelector('[data-turn-process-toggle]')?.textContent).toContain(zh.turnProcessTools)
+    expect(focal.querySelector('[data-block="text"]')?.textContent).toBe('本地 dev 栈已重新拉起。')
+    expect(focal.querySelector('[data-turn-plan]')).not.toBeNull()
+    expect(focal.querySelector('[data-turn-usage]')).not.toBeNull()
+    // 3) No redundant "答复" label or bottom collapse button.
+    expect(focal.textContent).not.toContain(zh.detailReply)
+    expect(focal.textContent).not.toContain(zh.collapseFull)
+    // 4) EarlierHistory stays ABOVE focal turn in invariant DOM order.
+    const earlier = container.querySelector('[data-earlier]') as HTMLElement
+    expect(earlier.compareDocumentPosition(focal) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+
+    // Persisted full entry arrives: seamlessly takes over without flicker.
+    await act(async () => {
+      resolveLoad({
+        seq: 2, kind: 'turn', message: '请核实 dev 栈启动状态\n第二行详细要求', output: '本地 dev 栈已重新拉起。',
+        blocks: liveBlocks,
+        plan: { type: 'items', entries: [{ content: '检查端口', status: 'completed' }] },
+        usage: { used: 20_000, size: 100_000 },
+      })
+    })
+    expect(focal.querySelector('[data-block="text"]')?.textContent).toBe('本地 dev 栈已重新拉起。')
+  })
+
+  it('② preserves user-expanded prompt AND user-expanded tool card across running → settled handoff (DSH TurnProcess rule)', () => {
+    const runningAt = NOW - 5_000
+    let push!: (frame: LiveFrame) => void
+    const follow: FollowTurn = (_id, _at, listener) => { push = listener; return () => {} }
+    let current = detailSnapshot({
+      entries: [{ kind: 'running', message: '详细排查指令\n第二行', startedAt: runningAt }],
+      total: 0,
+    })
+    const listeners = new Set<() => void>()
+    const source: DetailSource = {
+      getSnapshot: () => current,
+      subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener) } },
+      refresh: vi.fn(async () => {}),
+      loadMore: vi.fn(async () => {}),
+      loadEntry: vi.fn(async () => ({
+        seq: 1, kind: 'turn' as const, message: '详细排查指令\n第二行', output: '已修复',
+        blocks: [
+          { kind: 'tool' as const, toolCallId: 't-inspect', status: 'completed' as const, toolKind: 'execute' as const, title: 'Run', rawInput: { command: 'pnpm test' }, startedAt: 1, endedAt: 2 },
+          { kind: 'text' as const, text: '已修复' },
+        ],
+      })),
+    }
+    const { container } = render(<ChatDetail {...detailProps(source, { followTurn: follow }).injected} />)
+
+    act(() => {
+      push({
+        kind: 'snapshot', seq: 1, text: '已修复', truncated: false,
+        blocks: [
+          { kind: 'tool', toolCallId: 't-inspect', status: 'completed', toolKind: 'execute', title: 'Run', rawInput: { command: 'pnpm test' }, startedAt: 1, endedAt: 2 },
+          { kind: 'text', text: '已修复' },
+        ],
+      })
+    })
+    // User explicitly opens both the prompt AND tool card `t-inspect` while running.
+    fireEvent.click(screen.getByRole('button', { name: zh.liveShowPrompt }))
+    expect(container.querySelector('[data-running-full]')).not.toBeNull()
+    const liveToolBtn = container.querySelector('[data-tool-id="t-inspect"] [data-disclosure-row]') as HTMLElement
+    fireEvent.click(liveToolBtn)
+    expect(container.querySelector('[data-tool-id="t-inspect"]')?.hasAttribute('data-open')).toBe(true)
+
+    // Turn settles: user's open prompt AND user's open tool card stay open (process is NOT collapsed away from under them).
+    current = detailSnapshot({
+      entries: [turn(1, { startedAt: runningAt, at: NOW, message: '详细排查指令\n第二行', output: '已修复', blockCount: 2 })],
+      total: 1,
+    })
+    act(() => { for (const listener of listeners) listener() })
+
+    const focal = container.querySelector('[data-focal-turn][data-seq="1"]') as HTMLElement
+    expect(focal.querySelector('[data-full="message"]')).not.toBeNull()
+    expect(focal.querySelector('[data-turn-process]')?.hasAttribute('data-open')).toBe(true)
+    expect(focal.querySelector('[data-tool-id="t-inspect"]')?.hasAttribute('data-open')).toBe(true)
+  })
+
+  it('③ auto-folds completed process into 「✦ 已调用工具」/「已思考」 above visible answer, while keeping failed/aborted turns open', async () => {
+    const thoughtOnlyEntry: FullEntry = {
+      seq: 1, kind: 'turn', message: '解释原理', output: '结论正文',
+      blocks: [{ kind: 'thought', text: '内部推导', startedAt: 1, endedAt: 2 }, { kind: 'text', text: '结论正文' }],
+    }
+    const source1 = {
+      ...fakeSource(detailSnapshot({ entries: [turn(1, { output: '结论正文', blockCount: 2 })] })),
+      loadEntry: vi.fn(async () => thoughtOnlyEntry),
+    }
+    const view1 = render(<ChatDetail {...detailProps(source1).injected} />)
+    await vi.waitFor(() => expect(view1.container.querySelector('[data-turn-process-toggle]')).not.toBeNull())
+    expect(view1.container.querySelector('[data-turn-process-toggle]')?.textContent).toBe(zh.turnProcessThought)
+    expect(view1.container.querySelector('[data-turn-process]')?.hasAttribute('data-open')).toBe(false)
+    expect(view1.container.querySelector('[data-block="text"]')?.textContent).toBe('结论正文')
+    view1.unmount()
+
+    // Error turn stays open (matches DSH turnProcessAlwaysOpen: never hide failure process).
+    const failedEntry: FullEntry = {
+      seq: 2, kind: 'turn', message: '跑构建', output: '构建失败',
+      blocks: [
+        { kind: 'tool', toolCallId: 't-err', status: 'failed', toolKind: 'execute', title: 'Build', startedAt: 1, endedAt: 2 },
+        { kind: 'text', text: '构建失败' },
+      ],
+    }
+    const source2 = {
+      ...fakeSource(detailSnapshot({ entries: [turn(2, { stopReason: 'error', output: '构建失败', blockCount: 2 })] })),
+      loadEntry: vi.fn(async () => failedEntry),
+    }
+    const view2 = render(<ChatDetail {...detailProps(source2).injected} />)
+    await vi.waitFor(() => expect(view2.container.querySelector('[data-tool-id="t-err"]')).not.toBeNull())
+    expect(view2.container.querySelector('[data-turn-process]')).toBeNull()
+    view2.unmount()
+  })
+
+  it('④ renders slim collapsed history cards without nested PromptBrief or full-hint, and opens into the same unified skeleton', () => {
+    const { container } = render(<ChatDetail {...detailProps(fakeSource(detailSnapshot({
+      entries: [
+        turn(1, { message: '第一轮指令\n详细内容', output: '第一轮结论\n第二行' }),
+        turn(2, { message: '第二轮指令', output: '第二轮结论' }),
+      ],
+    }))).injected} />)
+
+    fireEvent.click(within(container.querySelector('[data-earlier]') as HTMLElement).getByRole('button', { name: /更早的 1 条记录/ }))
+    const row1 = container.querySelector('li[data-seq="1"]') as HTMLElement
+    // Slim collapsed card: zero nested PromptBrief, zero full-hint.
+    expect(row1.querySelector('[data-prompt-brief]')).toBeNull()
+    expect(row1.querySelector('[data-full-hint]')).toBeNull()
+    expect(row1.querySelector('[data-question]')?.textContent).toBe('↗ 第一轮指令…')
+    expect(row1.querySelector('[data-answer]')?.textContent).toBe('第一轮结论…')
+
+    // Expanding mounts the same unified skeleton (PromptBrief collapsed by default, no Reply bar, no bottom collapse button).
+    fireEvent.click(screen.getByRole('button', { name: zh.turnToggle.replace('{seq}', '1') }))
+    expect(row1.querySelector('[data-prompt-brief]')).not.toBeNull()
+    expect(row1.querySelector('[data-full="message"]')).toBeNull()
+    expect(row1.querySelector('[data-full="output"]')?.textContent).toContain('第一轮结论')
+    expect(row1.textContent).not.toContain(zh.detailReply)
+    expect(row1.textContent).not.toContain(zh.collapseFull)
+  })
+})
+
+describe('1.3.3 PromptBrief font-size continuity & inline code alignment', () => {
+  it('① keeps PromptBrief on the exact same secondary font-size axis across collapsed and expanded states (never jumps to body variant)', () => {
+    const plain = '用 `launchctl kickstart -k gui/$UID/test` 验证 `--version` 是 `0.2.1`'
+    const structured = '核对版本并回报\n对象: `dsh-acp-resume`\n基线: `main`'
+
+    const collapsedPlain = render(<PromptBrief text={plain} open={false} collapsible onToggle={() => {}} mode="history" t={t} />)
+    const preview = collapsedPlain.container.querySelector('[data-question]') as HTMLElement
+    expect(preview.style.fontSize).toBe('var(--dsh-content-font-size-secondary, 13px)')
+    collapsedPlain.unmount()
+
+    const expandedPlain = render(<PromptBrief text={plain} open={true} collapsible onToggle={() => {}} mode="history" t={t} />)
+    const plainMd = expandedPlain.container.querySelector('[data-brief-body] [data-md]') as HTMLElement
+    expect(plainMd.getAttribute('data-md')).toBe('compact')
+    expect(expandedPlain.container.querySelector('[data-brief-body] [data-md="body"]')).toBeNull()
+    expandedPlain.unmount()
+
+    const collapsedStructured = render(<PromptBrief text={structured} open={false} collapsible onToggle={() => {}} mode="history" t={t} />)
+    const summaryWrap = collapsedStructured.container.querySelector('[data-question]') as HTMLElement
+    const lead = summaryWrap.querySelector('p') as HTMLElement
+    const summaryRow = summaryWrap.querySelector('dl > div') as HTMLElement
+    expect(lead.style.fontSize).toBe('var(--dsh-content-font-size-secondary, 13px)')
+    expect(summaryRow.style.fontSize).toBe('var(--dsh-content-font-size-secondary, 13px)')
+    collapsedStructured.unmount()
+
+    const expandedStructured = render(<PromptBrief text={structured} open={true} collapsible onToggle={() => {}} mode="history" t={t} />)
+    const fieldMds = [...expandedStructured.container.querySelectorAll('[data-brief-body] [data-md]')]
+    expect(fieldMds.length).toBeGreaterThanOrEqual(2)
+    expect(fieldMds.every(el => el.getAttribute('data-md') === 'compact')).toBe(true)
+    const fieldVal = expandedStructured.container.querySelector('[data-brief-field] dd') as HTMLElement
+    expect(fieldVal.style.fontSize).toBe('var(--dsh-content-font-size-secondary, 13px)')
+    expandedStructured.unmount()
+  })
+
+  it('② keeps expanded compact Markdown primary-colored and hardens inline-code pill stripping with display:inline and !important font-size', () => {
+    const { container } = render(
+      <div>
+        <MarkdownCompactStyle />
+        <div className={PROMPT_BRIEF_CLASS}>
+          <div className="acp-detail-md">
+            <p><code data-inline-code-hardened="">launchctl kickstart -k gui/$UID/svc</code></p>
+            <pre><code data-fenced-code-hardened="">echo ok</code></pre>
+          </div>
+        </div>
+      </div>,
+    )
+    const css = [...document.head.querySelectorAll(`style[${COMPACT_STYLE_ATTR}]`)].map(s => s.textContent).join('\n')
+    expect(css).toContain(`.${PROMPT_BRIEF_CLASS} .acp-detail-md > * { color: var(--dsw-alias-label-primary); }`)
+    expect(css).toContain(`.${PROMPT_BRIEF_CLASS} .acp-detail-md :not(pre) > code`)
+    expect(css).toContain('display: inline !important')
+    expect(css).toContain('background-color: transparent !important')
+    expect(css).toContain('font-size: 0.94em !important')
+    const inlineCode = container.querySelector('[data-inline-code-hardened]') as HTMLElement
+    expect(window.getComputedStyle(inlineCode).display).toBe('inline')
+    const bg = window.getComputedStyle(inlineCode).backgroundColor
+    expect(bg === 'transparent' || bg === 'rgba(0, 0, 0, 0)').toBe(true)
+  })
+})
+
+describe('1.3.4 live thought inline summary & bounded live viewport', () => {
+  const rowBtn = (container: HTMLElement): HTMLElement =>
+    within(container.querySelector('[data-block="thought"]') as HTMLElement).getAllByRole('button')[0] as HTMLElement
+
+  function mockScrollBox(el: HTMLElement, dims: { scrollHeight: number; clientHeight: number; scrollTop?: number }): {
+    setScrollHeight: (h: number) => void
+  } {
+    let sh = dims.scrollHeight
+    let ch = dims.clientHeight
+    let st = dims.scrollTop ?? 0
+    Object.defineProperty(el, 'scrollHeight', { configurable: true, get: () => sh })
+    Object.defineProperty(el, 'clientHeight', { configurable: true, get: () => ch })
+    Object.defineProperty(el, 'scrollTop', {
+      configurable: true,
+      get: () => st,
+      set: (value: number) => { st = Math.max(0, Math.min(value, Math.max(0, sh - ch))) },
+    })
+    return { setScrollHeight: (next: number) => { sh = next } }
+  }
+
+  it('① keeps live tail thought collapsed by default (no [data-thought-body]) and streams the latest completed paragraph first line inline', () => {
+    const p1 = '**第一段分析**\n检查了现有日志和状态机\n\n第二段刚开始'
+    const view = render(<TurnBlocks blocks={[{ kind: 'thought', text: p1, startedAt: 1_000 }]} live active t={t} />)
+    expect(view.container.querySelector('[data-thought-body]')).toBeNull()
+    const summary = view.container.querySelector('[data-thought-summary]') as HTMLElement
+    expect(summary.textContent).toBe('第一段分析')
+    expect(summary.style.maskImage).toContain('linear-gradient(to right')
+    expect(view.container.textContent).toContain(zh.turnThinking)
+    expect(view.container.querySelector('[data-shimmer="true"]')).not.toBeNull()
+
+    // When paragraph 2 completes its first line, the inline summary advances automatically.
+    const p2 = `${p1}\n第二段正文继续\n\n第三段开头`
+    view.rerender(<TurnBlocks blocks={[{ kind: 'thought', text: p2, startedAt: 1_000 }]} live active t={t} />)
+    expect(view.container.querySelector('[data-thought-body]')).toBeNull()
+    expect(view.container.querySelector('[data-thought-summary]')?.textContent).toBe('第二段刚开始')
+
+    // Offscreen / inactive tab gates header shimmer off (D55/D56) while keeping collapsed summary.
+    view.rerender(<TurnBlocks blocks={[{ kind: 'thought', text: p2, startedAt: 1_000 }]} live active={false} t={t} />)
+    expect(view.container.querySelector('[data-shimmer="true"]')).toBeNull()
+    expect(view.container.querySelector('[data-thought-body]')).toBeNull()
+  })
+
+  it('② opens live tail thought into a borderless viewport-bounded scroll window that follows new chunks to bottom with top fade and zero sticky', () => {
+    const view = render(<TurnBlocks blocks={[{ kind: 'thought', text: '段落一\n\n段落二', startedAt: 1_000 }]} live active t={t} />)
+    fireEvent.click(rowBtn(view.container))
+
+    const body = view.container.querySelector('[data-thought-body]') as HTMLElement
+    expect(body).not.toBeNull()
+    expect(body.hasAttribute('data-thought-live-viewport')).toBe(true)
+    expect(body.style.maxHeight).toBe('min(360px, 45vh)')
+    expect(body.style.overflowY).toBe('auto')
+    expect(body.style.overscrollBehaviorY).toBe('auto')
+    expect(body.style.position).not.toBe('sticky')
+    expect(rowBtn(view.container).style.position).not.toBe('sticky')
+
+    const box = mockScrollBox(body, { scrollHeight: 900, clientHeight: 300 })
+    view.rerender(<TurnBlocks blocks={[{ kind: 'thought', text: '段落一\n\n段落二\n\n段落三', startedAt: 1_000 }]} live active t={t} />)
+    expect(body.scrollTop).toBe(600)
+    expect(body.hasAttribute('data-scroll-up')).toBe(true)
+    expect(body.hasAttribute('data-scroll-down')).toBe(false)
+    expect(body.style.maskImage).toMatch(/linear-gradient\(.*transparent 0.*24px/)
+
+    // Next chunk grows scrollHeight; auto-follow keeps pinned to bottom.
+    box.setScrollHeight(1200)
+    view.rerender(<TurnBlocks blocks={[{ kind: 'thought', text: '段落一\n\n段落二\n\n段落三\n\n段落四', startedAt: 1_000 }]} live active t={t} />)
+    expect(body.scrollTop).toBe(900)
+  })
+
+  it('③ pauses live thought auto-follow when the reader scrolls up and resumes when scrolled back to bottom', () => {
+    const view = render(<TurnBlocks blocks={[{ kind: 'thought', text: '第 1 段', startedAt: 1_000 }]} live active t={t} />)
+    fireEvent.click(rowBtn(view.container))
+    const body = view.container.querySelector('[data-thought-body]') as HTMLElement
+    const box = mockScrollBox(body, { scrollHeight: 800, clientHeight: 300 })
+
+    view.rerender(<TurnBlocks blocks={[{ kind: 'thought', text: '第 1 段\n\n第 2 段', startedAt: 1_000 }]} live active t={t} />)
+    expect(body.scrollTop).toBe(500)
+
+    // User scrolls up to read earlier thinking -> follow pauses.
+    body.scrollTop = 120
+    fireEvent.scroll(body)
+    expect(body.hasAttribute('data-scroll-up')).toBe(true)
+    expect(body.hasAttribute('data-scroll-down')).toBe(true)
+
+    box.setScrollHeight(1100)
+    view.rerender(<TurnBlocks blocks={[{ kind: 'thought', text: '第 1 段\n\n第 2 段\n\n第 3 段', startedAt: 1_000 }]} live active t={t} />)
+    expect(body.scrollTop).toBe(120)
+
+    // User scrolls back to bottom -> follow resumes on next chunk.
+    body.scrollTop = 800
+    fireEvent.scroll(body)
+    box.setScrollHeight(1400)
+    view.rerender(<TurnBlocks blocks={[{ kind: 'thought', text: '第 1 段\n\n第 2 段\n\n第 3 段\n\n第 4 段', startedAt: 1_000 }]} live active t={t} />)
+    expect(body.scrollTop).toBe(1100)
+  })
+
+  it('④ collapses an open live thought back to one row with settled duration once the turn settles or another block follows', () => {
+    const view = render(<TurnBlocks blocks={[{ kind: 'thought', text: '长时间思考内容', startedAt: 1_000 }]} live active t={t} />)
+    fireEvent.click(rowBtn(view.container))
+    expect(view.container.querySelector('[data-thought-body]')).not.toBeNull()
+
+    // Turn settles with endedAt -> thought collapses to 1 row + settled duration.
+    view.rerender(<TurnBlocks blocks={[{ kind: 'thought', text: '长时间思考内容', startedAt: 1_000, endedAt: 19_000 }]} live={false} t={t} />)
+    expect(view.container.querySelector('[data-thought-body]')).toBeNull()
+    expect(view.container.querySelector('[data-thought-duration]')?.textContent).toBe(formatSettledDuration(t, 18_000))
+    expect(view.container.textContent).toContain(zh.turnThought)
+  })
+
+  it('⑤ opens settled and historical thoughts uncapped in the 1.0.1 single-scroll document flow (no maxHeight / no inner scroll)', () => {
+    const view = render(<TurnBlocks blocks={[
+      { kind: 'thought', text: '历史十段思考\n\n第二段', startedAt: 1_000, endedAt: 9_000 },
+      { kind: 'text', text: '最终答复' },
+    ]} t={t} />)
+    expect(view.container.querySelector('[data-thought-body]')).toBeNull()
+
+    fireEvent.click(rowBtn(view.container))
+    const body = view.container.querySelector('[data-thought-body]') as HTMLElement
+    expect(body).not.toBeNull()
+    expect(body.hasAttribute('data-thought-live-viewport')).toBe(false)
+    expect(body.style.maxHeight).toBe('')
+    expect(body.style.overflowY).toBe('')
+  })
+})
+
+describe('1.4.0 Commit 1: process groups & visible stage replies', () => {
+  const mkTool = (id: string, kind: 'read' | 'search' | 'edit' | 'execute' | 'fetch' | 'other', opts: {
+    status?: 'in_progress' | 'completed' | 'failed'
+    startedAt?: number
+    endedAt?: number
+    title?: string
+    name?: string
+    rawInput?: unknown
+  } = {}) => ({
+    kind: 'tool' as const,
+    toolCallId: id,
+    toolKind: kind,
+    status: opts.status ?? ('completed' as const),
+    startedAt: opts.startedAt ?? 1_000,
+    ...(opts.endedAt === undefined ? {} : { endedAt: opts.endedAt }),
+    ...(opts.title === undefined ? {} : { title: opts.title }),
+    ...(opts.name === undefined ? {} : { name: opts.name }),
+    ...(opts.rawInput === undefined ? {} : { rawInput: opts.rawInput }),
+  })
+
+  it('① collapses >=2 contiguous in-flight steps into one live group header (most recent running tool + detail, or latest thinking), leaves single step ungrouped, and dwells title changes >=150ms', () => {
+    // Single step: never wrapped in a ProcessGroupRow.
+    const single = render(<TurnBlocks blocks={[mkTool('t1', 'read', { status: 'in_progress', rawInput: { file_path: '/repo/src/app.ts' } })]} live active cwd="/repo" t={t} />)
+    expect(single.container.querySelector('[data-process-group]')).toBeNull()
+    expect(single.container.querySelector('[data-tool-id="t1"]')).not.toBeNull()
+    single.unmount()
+
+    vi.useFakeTimers()
+    try {
+      const blocks1: ViewBlock[] = [
+        mkTool('t1', 'read', { status: 'completed', startedAt: 1_000, endedAt: 1_500, rawInput: { file_path: '/repo/a.ts' } }),
+        mkTool('t2', 'read', { status: 'in_progress', startedAt: 2_000, rawInput: { file_path: '/repo/src/app.ts' } }),
+      ]
+      const view = render(<TurnBlocks blocks={blocks1} live active cwd="/repo" t={t} />)
+      const group = view.container.querySelector('[data-process-group]') as HTMLElement
+      expect(group).not.toBeNull()
+      expect(group.textContent).not.toContain('·')
+      expect(group.querySelector('[data-disclosure-title]')?.textContent).toBe(zh.turnGroupRunningRead)
+      expect(group.querySelector('[data-process-group-detail]')?.textContent).toBe('src/app.ts')
+      expect(group.querySelector('[data-row-sep][data-shimmer-decoration]')).not.toBeNull()
+      expect(group.querySelector('[data-shimmer="true"]')).not.toBeNull()
+      // Collapsed by default: inner tool cards are not mounted.
+      expect(view.container.querySelector('[data-tool-id]')).toBeNull()
+
+      // Rapid switch within <150ms holds previous live title until dwell expires.
+      const blocks2: ViewBlock[] = [
+        ...blocks1,
+        mkTool('t3', 'execute', { status: 'in_progress', startedAt: 2_050, rawInput: { command: 'pnpm test' } }),
+      ]
+      view.rerender(<TurnBlocks blocks={blocks2} live active cwd="/repo" t={t} />)
+      expect(group.querySelector('[data-disclosure-title]')?.textContent).toBe(zh.turnGroupRunningRead)
+      expect(group.querySelector('[data-process-group-detail]')?.textContent).toBe('src/app.ts')
+      act(() => { vi.advanceTimersByTime(160) })
+      expect(group.querySelector('[data-disclosure-title]')?.textContent).toBe(zh.turnGroupRunningCommands)
+      expect(group.querySelector('[data-process-group-detail]')?.textContent).toBe('pnpm test')
+
+      // When all tools finish in-flight and thinking continues, falls back to live thinking summary.
+      const blocks3: ViewBlock[] = [
+        mkTool('t1', 'read', { status: 'completed', startedAt: 1_000, endedAt: 1_500 }),
+        mkTool('t2', 'read', { status: 'completed', startedAt: 2_000, endedAt: 2_100 }),
+        { kind: 'thought', text: '**核对边界条件**\n细节如下', startedAt: 2_200 },
+      ]
+      view.rerender(<TurnBlocks blocks={blocks3} live active cwd="/repo" t={t} />)
+      act(() => { vi.advanceTimersByTime(160) })
+      expect(group.querySelector('[data-disclosure-title]')?.textContent).toBe(zh.turnGroupRunningThinking)
+      expect(group.querySelector('[data-process-group-detail]')?.textContent).toBe('核对边界条件')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('② aggregates closed groups by top-3 categories without counts, counts failed calls without splitting groups, and splits only on narrative breaks', () => {
+    // 2 categories: read (2, incl. 1 failed) + commands (1) -> `已读取文件并执行了命令` (no counts, failed does not split).
+    const twoCats: ViewBlock[] = [
+      mkTool('r1', 'read', { status: 'completed' }),
+      mkTool('r2', 'read', { status: 'failed' }),
+      mkTool('c1', 'execute', { status: 'completed' }),
+    ]
+    expect(segmentTurnBlocks(twoCats, false)).toHaveLength(1)
+    const sum2 = summarizeProcessGroup(twoCats as never, true, undefined, t)
+    expect(sum2.title).toBe('已读取文件并执行了命令')
+    expect(sum2.title).not.toMatch(/\d/)
+
+    // 4 categories: top 3 joined with comma + 等, no counts.
+    const fourCats: ViewBlock[] = [
+      mkTool('r1', 'read'), mkTool('r2', 'read'),
+      mkTool('s1', 'search'), mkTool('s2', 'search'),
+      mkTool('e1', 'edit'),
+      mkTool('w1', 'fetch'),
+    ]
+    const sum4 = summarizeProcessGroup(fourCats as never, true, undefined, t)
+    expect(sum4.title).toBe('已读取文件，已搜索代码，修改了文件等')
+    expect(sum4.title).not.toMatch(/\d/)
+
+    // Stage reply text splits process into two groups; tool category switches alone do not.
+    const split = segmentTurnBlocks([
+      mkTool('r1', 'read'), mkTool('c1', 'execute'),
+      { kind: 'text', text: '阶段汇报' },
+      mkTool('e1', 'edit'), mkTool('c2', 'execute'),
+    ], false)
+    expect(split.map(s => s.kind)).toEqual(['group', 'single', 'group'])
+  })
+
+  it('③ expands process group into a borderless bounded viewport (min(400px, 50vh), zero sticky) with live bottom-follow & scroll-up pause, while closed groups open at top', () => {
+    const blocks: ViewBlock[] = [
+      mkTool('t1', 'read', { status: 'completed', startedAt: 1_000, endedAt: 1_100 }),
+      mkTool('t2', 'execute', { status: 'in_progress', startedAt: 1_200, rawInput: { command: 'pnpm build' } }),
+    ]
+    const view = render(<TurnBlocks blocks={blocks} live active t={t} />)
+    fireEvent.click(view.container.querySelector('[data-process-group] [data-disclosure-row]') as HTMLElement)
+    const body = view.container.querySelector('[data-process-group-body]') as HTMLElement
+    expect(body).not.toBeNull()
+    expect(body.style.maxHeight).toBe('min(400px, 50vh)')
+    expect(body.style.overflowY).toBe('auto')
+    expect(body.style.overscrollBehaviorY).toBe('auto')
+    expect(body.style.position).not.toBe('sticky')
+
+    let sh = 900
+    let st = 0
+    Object.defineProperty(body, 'scrollHeight', { configurable: true, get: () => sh })
+    Object.defineProperty(body, 'clientHeight', { configurable: true, get: () => 300 })
+    Object.defineProperty(body, 'scrollTop', {
+      configurable: true,
+      get: () => st,
+      set: (v: number) => { st = Math.max(0, Math.min(v, Math.max(0, sh - 300))) },
+    })
+    view.rerender(<TurnBlocks blocks={[...blocks, mkTool('t3', 'search', { status: 'in_progress', startedAt: 1_300 })]} live active t={t} />)
+    expect(body.scrollTop).toBe(600)
+    expect(body.hasAttribute('data-scroll-up')).toBe(true)
+
+    // Scroll up pauses follow.
+    body.scrollTop = 100
+    fireEvent.scroll(body)
+    sh = 1200
+    view.rerender(<TurnBlocks blocks={[...blocks, mkTool('t3', 'search', { status: 'completed', startedAt: 1_300, endedAt: 1_400 }), mkTool('t4', 'edit', { status: 'in_progress', startedAt: 1_500 })]} live active t={t} />)
+    expect(body.scrollTop).toBe(100)
+  })
+
+  it('④ keeps intermediate stage replies visible outside whole-turn TurnProcessFold, and reveals per-segment process groups in-place on expand', async () => {
+    const staged = {
+      seq: 1,
+      kind: 'turn' as const,
+      message: '分两步核对并修复',
+      output: '第一阶段已完成排查\n最终修复完毕',
+      blocks: [
+        { kind: 'thought' as const, text: '先看配置', startedAt: 1, endedAt: 2 },
+        mkTool('r1', 'read', { startedAt: 2, endedAt: 3, rawInput: { file_path: 'a.ts' } }),
+        { kind: 'text' as const, text: '第一阶段已完成排查' },
+        mkTool('e1', 'edit', { startedAt: 4, endedAt: 5 }),
+        mkTool('c1', 'execute', { startedAt: 5, endedAt: 6, rawInput: { command: 'pnpm test' } }),
+        { kind: 'text' as const, text: '最终修复完毕' },
+      ],
+    } satisfies Extract<FullEntry, { kind: 'turn' }>
+    const source = {
+      ...fakeSource(detailSnapshot({ entries: [turn(1, { output: staged.output, blockCount: 6 })] })),
+      loadEntry: vi.fn(async () => staged),
+    }
+    const { container } = render(<ChatDetail {...detailProps(source).injected} />)
+    await vi.waitFor(() => expect(container.querySelector('[data-turn-process-toggle]')).not.toBeNull())
+
+    // Folded whole-turn state: BOTH intermediate stage reply and final answer stay visible; process steps stay folded.
+    expect(container.textContent).toContain('第一阶段已完成排查')
+    expect(container.textContent).toContain('最终修复完毕')
+    expect(container.querySelector('[data-process-group]')).toBeNull()
+    expect(container.querySelector('[data-tool-id]')).toBeNull()
+
+    // Expanding whole-turn process reveals two secondary process groups around the stage reply.
+    fireEvent.click(container.querySelector('[data-turn-process-toggle]') as HTMLElement)
+    const groups = [...container.querySelectorAll('[data-process-group]')] as HTMLElement[]
+    expect(groups).toHaveLength(2)
+    expect(groups[0]!.textContent).toContain('已读取文件')
+    expect(groups[1]!.textContent).toContain('修改了文件并执行了命令')
+    // Narrative order preserved: group 1 -> stage reply -> group 2 -> final answer.
+    const replies = [...container.querySelectorAll('[data-stage-reply]')] as HTMLElement[]
+    expect(replies).toHaveLength(2)
+    expect(groups[0]!.compareDocumentPosition(replies[0]!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(replies[0]!.compareDocumentPosition(groups[1]!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(groups[1]!.compareDocumentPosition(replies[1]!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  })
+
+  it('⑤ keeps unchanged sibling ProcessGroupRow memoized (D62) when a later group updates', () => {
+    const makeFrame = (n: number): ViewBlock[] => JSON.parse(JSON.stringify([
+      mkTool('g1a', 'read', { startedAt: 1, endedAt: 2 }),
+      mkTool('g1b', 'search', { startedAt: 2, endedAt: 3 }),
+      { kind: 'text', text: '中场进展' },
+      mkTool('g2a', 'execute', { status: 'in_progress', startedAt: 4, rawInput: { command: `step ${n}` } }),
+      mkTool('g2b', 'edit', { status: 'completed', startedAt: 5, endedAt: 6 }),
+    ])) as ViewBlock[]
+    let g1Renders = 0
+    disclosureSpy.calls = ({ title }) => {
+      if (title === '已读取文件并搜索代码') g1Renders += 1
+    }
+    try {
+      const view = render(<TurnBlocks blocks={makeFrame(0)} live active t={t} />)
+      expect(g1Renders).toBe(1)
+      for (let n = 1; n <= 5; n += 1) view.rerender(<TurnBlocks blocks={makeFrame(n)} live active t={t} />)
+      expect(g1Renders).toBe(1)
+    } finally { disclosureSpy.calls = undefined }
+  })
+})
+
+describe('1.4.0 Commit 2: tool-card IN/OUT caps, suffix slot & turn error/stopped states', () => {
+  it('① renders IN/OUT in independent 150px scroll panes with hairline divider and places error OUT above IN on failed calls', () => {
+    const okTool: ViewBlock = {
+      kind: 'tool', toolCallId: 'io-ok', status: 'completed', title: 'Call API',
+      startedAt: 1_000, endedAt: 1_500,
+      rawInput: { payload: 'a'.repeat(500) },
+      rawOutput: { result: 'ok' },
+    }
+    const okView = render(<TurnBlocks blocks={[okTool]} t={t} />)
+    fireEvent.click(okView.container.querySelector('[data-tool-id="io-ok"] [data-disclosure-row]') as HTMLElement)
+    const okCard = okView.container.querySelector('[data-tool-io-card]') as HTMLElement
+    const okIn = okCard.querySelector('[data-tool-input]') as HTMLElement
+    const okOut = okCard.querySelector('[data-tool-output]') as HTMLElement
+    expect(okCard.querySelector('[data-tool-io-divider]')).not.toBeNull()
+    expect(okIn.style.maxHeight).toBe('150px')
+    expect(okIn.style.overflowY).toBe('auto')
+    expect(okOut.style.maxHeight).toBe('150px')
+    expect(okOut.style.overflowY).toBe('auto')
+    expect(okIn.compareDocumentPosition(okOut) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    okView.unmount()
+
+    // Failed tool: OUT (error-colored) is placed FIRST above IN so huge input never buries the error.
+    const failTool: ViewBlock = {
+      kind: 'tool', toolCallId: 'io-fail', status: 'failed', title: 'Call API',
+      startedAt: 1_000, endedAt: 1_500,
+      rawInput: { payload: 'x'.repeat(800) },
+      rawOutput: 'ENOENT: missing config',
+    }
+    const failView = render(<TurnBlocks blocks={[failTool]} t={t} />)
+    fireEvent.click(failView.container.querySelector('[data-tool-id="io-fail"] [data-disclosure-row]') as HTMLElement)
+    const failIn = failView.container.querySelector('[data-tool-input]') as HTMLElement
+    const failOut = failView.container.querySelector('[data-tool-output]') as HTMLElement
+    expect(failOut.hasAttribute('data-error')).toBe(true)
+    expect(failOut.compareDocumentPosition(failIn) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    failView.unmount()
+  })
+
+  it('② places non-zero exit code and muted +N/-M diff counts outside the ellipsized summary in [data-tool-suffix], coloring diff stats only on hover/open via CSS', () => {
+    const exitTool: ViewBlock = {
+      kind: 'tool', toolCallId: 't-exit', status: 'completed', toolKind: 'execute', title: 'Run',
+      startedAt: 1_000, endedAt: 2_000,
+      rawInput: { command: 'pnpm test --very-long-argument-that-gets-clipped-on-narrow-sidebar' },
+      rawOutput: { exitCode: 2 },
+    }
+    const diffTool: ViewBlock = {
+      kind: 'tool', toolCallId: 't-diff', status: 'completed', toolKind: 'edit', title: 'Edit a.ts',
+      startedAt: 2_000, endedAt: 2_500,
+      content: [{ type: 'diff', path: 'src/a.ts', oldText: 'line1\nold2\nline3', newText: 'line1\nnew2a\nnew2b\nline3' }],
+    }
+    const { container } = render(
+      <div>
+        <MarkdownCompactStyle />
+        <TurnBlocks blocks={[exitTool]} t={t} />
+        <TurnBlocks blocks={[diffTool]} t={t} />
+      </div>,
+    )
+    const exitSuffix = container.querySelector('[data-tool-id="t-exit"] [data-tool-suffix]') as HTMLElement
+    expect(exitSuffix).not.toBeNull()
+    expect(['none', '0 0 auto']).toContain(exitSuffix.style.flex)
+    expect(exitSuffix.style.whiteSpace).toBe('nowrap')
+    // Suffix is a sibling AFTER the ellipsized command preview, never inside it.
+    const preview = container.querySelector('[data-tool-id="t-exit"] [data-command-preview]') as HTMLElement
+    expect(preview.contains(exitSuffix)).toBe(false)
+    expect(exitSuffix.querySelector('[data-tool-exit-code="2"]')?.textContent).toBe('退出码 2')
+
+    const diffStat = container.querySelector('[data-tool-id="t-diff"] [data-tool-diff-stat]') as HTMLElement
+    expect(diffStat.textContent).toBe('+2 -1')
+    // Muted grey at rest; hover/open rules live in MARKDOWN_COMPACT_CSS.
+    expect(diffStat.style.color).toContain('label-tertiary')
+    const css = [...document.head.querySelectorAll(`style[${COMPACT_STYLE_ATTR}]`)].map(s => s.textContent).join('\n')
+    expect(css).toContain('.acp-tool-row:hover .acp-diff-added, .acp-tool-row[data-open] .acp-diff-added')
+    expect(css).toContain('.acp-tool-row:hover .acp-diff-removed, .acp-tool-row[data-open] .acp-diff-removed')
+  })
+
+  it('③ renders DSH-aligned TurnErrorRow (static dot + title + reason + mono code) for error/max-tokens turns', () => {
+    const errTurn = turn(1, { stopReason: 'error', failureKind: 'quota', output: '', diagnostic: 'quota exceeded for model' })
+    const errView = render(<ChatDetail {...detailProps(fakeSource(detailSnapshot({ entries: [errTurn] }))).injected} />)
+    const errRow = errView.container.querySelector('[data-turn-error-row]') as HTMLElement
+    expect(errRow).not.toBeNull()
+    expect(errRow.getAttribute('data-error-tone')).toBe('warning')
+    expect(errRow.querySelector('[data-dot-still] [data-state-dot]')?.getAttribute('data-state')).toBe('warning')
+    expect(errRow.querySelector('[data-turn-error-title]')?.textContent).toBe(zh.stopQuota)
+    expect(errRow.querySelector('[data-turn-error-message]')?.textContent).toContain('quota exceeded')
+    expect(errRow.querySelector('[data-turn-error-code]')?.textContent).toBe('quota')
+    errView.unmount()
+
+    const maxTurn = turn(2, { stopReason: 'max-tokens', output: '截断的输出' })
+    const maxView = render(<ChatDetail {...detailProps(fakeSource(detailSnapshot({ entries: [maxTurn] }))).injected} />)
+    const maxRow = maxView.container.querySelector('[data-turn-error-row]') as HTMLElement
+    expect(maxRow.querySelector('[data-turn-error-title]')?.textContent).toBe(zh.turnMaxTokensTitle)
+    expect(maxRow.querySelector('[data-turn-error-message]')?.textContent).toBe(zh.turnMaxTokensHint)
+    expect(maxRow.querySelector('[data-turn-error-code]')?.textContent).toBe('max-tokens')
+    maxView.unmount()
+  })
+
+  it('④ renders a quiet 11px 「已停止」 inline tag below partial prose on aborted turns, never on completed turns', () => {
+    const aborted = turn(1, { stopReason: 'aborted', output: '已输出了一半内容' })
+    const abortedView = render(<ChatDetail {...detailProps(fakeSource(detailSnapshot({ entries: [aborted] }))).injected} />)
+    const tag = abortedView.container.querySelector('[data-turn-stopped-tag]') as HTMLElement
+    expect(tag).not.toBeNull()
+    expect(tag.textContent).toBe(zh.turnStoppedTag)
+    expect(tag.style.fontSize).toBe('calc(var(--dsh-content-font-size-secondary, 13px) - 2px)')
+    expect(abortedView.container.querySelector('[data-turn-error-row]')).toBeNull()
+    abortedView.unmount()
+
+    const ok = turn(2, { stopReason: 'completed', output: '已完成' })
+    const okView = render(<ChatDetail {...detailProps(fakeSource(detailSnapshot({ entries: [ok] }))).injected} />)
+    expect(okView.container.querySelector('[data-turn-stopped-tag]')).toBeNull()
+    expect(okView.container.querySelector('[data-turn-error-row]')).toBeNull()
+    okView.unmount()
+  })
+})
+
+describe('D76: detail header three-line typography and empty-window thinking state', () => {
+  it('① renders empty-window running state as a process-tier thinking row with active-gated shimmer (D55/D56)', () => {
+    const running: RunningItem = { kind: 'running', startedAt: NOW - 9_000, message: '核查性能基线' }
+    const followTurn: FollowTurn = vi.fn(() => () => {})
+    const source = fakeSource(detailSnapshot({ entries: [running] }))
+    const visibleView = render(<ChatDetail {...detailProps(source, { followTurn }).injected} />)
+    const row = visibleView.container.querySelector('[data-live-waiting]') as HTMLElement
+    expect(row).not.toBeNull()
+    expect(row.style.fontSize).toContain('--dsh-content-font-size-secondary')
+    expect(row.style.color).toContain('label-tertiary')
+    expect(row.querySelector('[data-icon="think"]')).not.toBeNull()
+    expect(row.querySelector('[data-shimmer="true"]')?.textContent).toBe('正在思考…')
+    expect(row.textContent).not.toContain('等待会话输出')
+    visibleView.unmount()
+
+    // Hidden tab disables shimmer (D55/D56).
+    const hiddenTab: TabInfoHook = () => ({ tab: { contentId: chatAddress(`chat-${UUID_A}`), visible: false, actions: { openResource: vi.fn(), close: vi.fn() } } })
+    const hiddenView = render(<ChatDetail {...detailProps(source, { followTurn, useTabInfo: hiddenTab }).injected} />)
+    expect(hiddenView.container.querySelector('[data-shimmer="true"]')).toBeNull()
+    hiddenView.unmount()
+  })
+
+  it('② styles live stream error in secondary muted tier without stale collapse/expand copy', async () => {
+    const running: RunningItem = { kind: 'running', startedAt: NOW - 5_000, message: '运行测试' }
+    const followTurn: FollowTurn = vi.fn((_chatId, _startedAt, listener) => {
+      queueMicrotask(() => { listener({ kind: 'error' }) })
+      return () => {}
+    })
+    const { container } = render(<ChatDetail {...detailProps(fakeSource(detailSnapshot({ entries: [running] })), { followTurn }).injected} />)
+    const err = await vi.waitFor(() => {
+      const node = container.querySelector('[data-live-error]') as HTMLElement | null
+      expect(node).not.toBeNull()
+      return node!
+    })
+    expect(err.style.fontSize).toContain('--dsh-content-font-size-secondary')
+    expect(err.style.color).toContain('label-tertiary')
+    expect(err.textContent).toBe(zh.liveError)
+    expect(err.textContent).not.toContain('折叠')
+    expect(en.liveWaiting).toBe('Thinking…')
+    expect(en.liveError).not.toMatch(/collapse/i)
+  })
+
+  it('③ renders ChatSettings summary values on one secondary tier joined by 2x2 circular dots, zero middle-dot glyphs', () => {
+    const settings = {
+      read: vi.fn(async () => ({ backend: 'agy', supported: true, canChange: true })),
+      change: vi.fn(async () => {}),
+    }
+    const { container } = render(
+      <ChatDetail {...detailProps(fakeSource(detailSnapshot({ chat: chat({ currentModel: 'claude-opus-5.5', currentEffort: 'xhigh' }) })), { settings }).injected} />,
+    )
+    const row = container.querySelector('[data-chat-settings]') as HTMLElement
+    expect(row).not.toBeNull()
+    expect(row.textContent).not.toContain('·')
+    const seps = [...row.querySelectorAll('[data-settings-sep]')] as HTMLElement[]
+    expect(seps).toHaveLength(2)
+    for (const sep of seps) {
+      expect(sep.style.width).toBe('2px')
+      expect(sep.style.height).toBe('2px')
+      expect(sep.getAttribute('aria-hidden')).toBe('true')
+    }
+    const vals = [...row.querySelectorAll('[data-settings-value]')] as HTMLElement[]
+    expect(vals.map(v => v.textContent)).toEqual(['claude-opus-5.5', 'xhigh'])
+    for (const val of vals) {
+      expect(val.style.fontSize).toContain('--dsh-content-font-size-secondary')
+      expect(val.style.color).toContain('label-secondary')
+    }
+  })
+
+  it('④ aligns detail header meta row to secondary tier and 2x2 circular dots in both idle and running states', () => {
+    const idleView = render(
+      <ChatDetail {...detailProps(fakeSource(detailSnapshot({ chat: chat({ backend: 'kiro', backendDisplay: 'kiro', backendCount: 2, turnCount: 5 }) }))).injected} />,
+    )
+    const meta = idleView.container.querySelector('[data-meta]') as HTMLElement
+    expect(meta.style.fontSize).toContain('--dsh-content-font-size-secondary')
+    expect(meta.textContent).not.toContain('·')
+    const seps = [...meta.querySelectorAll('[data-meta-sep]')] as HTMLElement[]
+    expect(seps).toHaveLength(3)
+    for (const sep of seps) {
+      expect(sep.style.width).toBe('2px')
+      expect(sep.style.height).toBe('2px')
+    }
+    expect([...meta.querySelectorAll('[data-meta-item]')].map(n => n.textContent)).toEqual([
+      'kiro',
+      '5 轮',
+      formatTurnTime(t, { at: chat().lastActive }, NOW),
+      'tmp',
+    ])
+    idleView.unmount()
+
+    const running: RunningItem = { kind: 'running', startedAt: NOW - 15_000, message: 'work' }
+    const runView = render(<ChatDetail {...detailProps(fakeSource(detailSnapshot({ entries: [running] }))).injected} />)
+    const runMeta = runView.container.querySelector('[data-meta]') as HTMLElement
+    expect(runMeta.textContent).not.toContain('·')
+    expect(runMeta.querySelectorAll('[data-meta-sep]')).toHaveLength(1)
+    expect([...runMeta.querySelectorAll('[data-meta-item]')].map(n => n.textContent)).toEqual(['进行中 15秒', 'tmp'])
+    runView.unmount()
+  })
+})
+
+describe('D80: PromptBrief single-level expand with bounded viewport', () => {
+  it('① reveals all fields and trailing requirements in one click with zero second-level 展开全文/收起全文 fold', () => {
+    const structuredLong = [
+      '把顶栏三行与指令块收口',
+      '目标: 统一字阶',
+      '范围: prompt-brief.tsx',
+      '对象: dsh-acp-resume',
+      '分支: main',
+      '基线: e51530d',
+      '验证: 单次 spec',
+      '变异: 加回第二层必红',
+      '边界: 不碰 ChatDetail.tsx',
+      '',
+      '其余要求不变，完成后本地提交不推送。',
+    ].join('\n')
+    const { container } = render(
+      <PromptBrief text={structuredLong} open={true} collapsible onToggle={() => {}} copyable mode="history" t={t} />,
+    )
+    expect(container.querySelector('[data-brief-expand-full]')).toBeNull()
+    expect(container.querySelector('[data-brief-collapse-full]')).toBeNull()
+    expect(container.textContent).not.toContain(zh.briefExpandFull)
+    expect(container.textContent).not.toContain(zh.briefCollapseFull)
+    expect(container.querySelectorAll('[data-brief-field]')).toHaveLength(8)
+    expect(container.textContent).toContain('其余要求不变，完成后本地提交不推送。')
+    expect(screen.getByRole('button', { name: zh.liveHidePrompt })).toBeTruthy()
+  })
+
+  it('② caps expanded brief inside a borderless bounded viewport with static edge-fade masks and zero sticky (D49)', () => {
+    const longText = Array.from({ length: 24 }, (_, i) => `第 ${i + 1} 行：验证超长指令在有界视窗内滚动`).join('\n')
+    const { container } = render(
+      <PromptBrief text={longText} open={true} collapsible onToggle={() => {}} mode="running" t={t} />,
+    )
+    const viewport = container.querySelector('[data-brief-viewport]') as HTMLElement
+    expect(viewport).not.toBeNull()
+    expect(viewport.style.maxHeight).toBe('min(360px, 45vh)')
+    expect(viewport.style.overflowY).toBe('auto')
+    expect(viewport.style.overscrollBehaviorY).toBe('auto')
+    expect(viewport.style.position).not.toBe('sticky')
+
+    // Simulate vertical overflow: top shows bottom fade only, mid shows both fades, bottom shows top fade only.
+    Object.defineProperty(viewport, 'clientHeight', { value: 240, configurable: true })
+    Object.defineProperty(viewport, 'scrollHeight', { value: 720, configurable: true })
+    Object.defineProperty(viewport, 'scrollTop', { value: 0, writable: true, configurable: true })
+    fireEvent.scroll(viewport)
+    expect(viewport.hasAttribute('data-scroll-down')).toBe(true)
+    expect(viewport.hasAttribute('data-scroll-up')).toBe(false)
+    expect(viewport.style.maskImage).toContain('transparent 100%')
+
+    viewport.scrollTop = 180
+    fireEvent.scroll(viewport)
+    expect(viewport.hasAttribute('data-scroll-up')).toBe(true)
+    expect(viewport.hasAttribute('data-scroll-down')).toBe(true)
+
+    viewport.scrollTop = 480
+    fireEvent.scroll(viewport)
+    expect(viewport.hasAttribute('data-scroll-up')).toBe(true)
+    expect(viewport.hasAttribute('data-scroll-down')).toBe(false)
+  })
+})
+
+describe('D84: expanded tool card alignment with DSH ToolRow', () => {
+  it('① renders execute call as ONE unified TerminalBlock, strips redundant 输出: heading, shortens display paths while keeping raw copyText, and drops bare CommandText/ioCard/JsonTree/Markdown', () => {
+    const cwd = '/Users/Tulane/Developer/active-projects/kwork-infra-deploy'
+    const cmd = `grep -rl -i "kwork-sbx" ${cwd}/envs /Users/Tulane/notes`
+    const textOut = `输出:\n${cwd}/envs/kwork-sbx/values.yaml\n/Users/Tulane/notes/ref.md`
+    const block: ViewBlock = {
+      kind: 'tool',
+      toolCallId: 'exec-grep',
+      status: 'completed',
+      toolKind: 'execute',
+      title: 'Find files mentioning kwork-sbx',
+      startedAt: 1_000,
+      endedAt: 4_000,
+      rawInput: { command: cmd, cwd },
+      content: [{ type: 'content', block: { type: 'text', text: textOut } }],
+    }
+    const { container } = render(<TurnBlocks blocks={[block]} cwd={cwd} t={t} />)
+    fireEvent.click(container.querySelector('[data-tool-id="exec-grep"] [data-disclosure-row]') as HTMLElement)
+
+    const body = container.querySelector('[data-tool-body]') as HTMLElement
+    expect(body.style.borderLeft).toBe('')
+    const terms = body.querySelectorAll('[data-terminal-block]')
+    expect(terms).toHaveLength(1)
+    const term = terms[0] as HTMLElement
+    expect(term.className).toBe('acp-terminal-body')
+    expect(term.getAttribute('data-terminal-block')).toBe('grep -rl -i "kwork-sbx" envs ~/notes')
+    expect(term.getAttribute('data-cwd')).toBe(cwd)
+    expect(term.textContent).toBe('envs/kwork-sbx/values.yaml\n~/notes/ref.md')
+    expect(term.getAttribute('data-copy-text')).toBe(textOut)
+    expect(body.querySelector('[data-tool-command]')).toBeNull()
+    expect(body.querySelector('[data-command-text]')).toBeNull()
+    expect(body.querySelector('[data-tool-io-card]')).toBeNull()
+    expect(body.querySelector('[data-json-tree]')).toBeNull()
+    expect(body.querySelector('[data-md]')).toBeNull()
+  })
+
+  it('② keeps banner-only TerminalBlock for elided execute calls without output and surfaces non-shell extra rawInput keys separately', () => {
+    const elidedExec: ViewBlock = {
+      kind: 'tool',
+      toolCallId: 'exec-elided',
+      status: 'completed',
+      toolKind: 'execute',
+      title: 'Run build',
+      startedAt: 1_000,
+      endedAt: 2_000,
+      rawInput: { command: 'pnpm build', envProfile: 'ci' },
+      elided: true,
+    }
+    const { container } = render(<TurnBlocks blocks={[elidedExec]} t={t} />)
+    fireEvent.click(container.querySelector('[data-tool-id="exec-elided"] [data-disclosure-row]') as HTMLElement)
+
+    expect(container.querySelector('[data-tool-elided]')?.textContent).toBe(zh.turnToolElided)
+    const term = container.querySelector('[data-terminal-block]') as HTMLElement
+    expect(term.getAttribute('data-background')).toBe('true')
+    const extraIn = container.querySelector('[data-tool-input] [data-tool-io-text]') as HTMLElement
+    expect(extraIn.textContent).toBe(JSON.stringify({ envProfile: 'ci' }, null, 2))
+    expect(extraIn.textContent).not.toContain('pnpm build')
+  })
+
+  it('③ renders non-execute tool IN/OUT stacked cleanly (colon-less label above full-width body), shortens JSON paths for display with raw hover title, zero JsonTree, and zero sticky (D49)', () => {
+    const cwd = '/Users/Tulane/Developer/active-projects/kwork-infra-deploy'
+    const rawInput = { path: `${cwd}/envs/a.yaml`, line: 10 }
+    const block: ViewBlock = {
+      kind: 'tool',
+      toolCallId: 'mcp-read',
+      status: 'completed',
+      toolKind: 'read',
+      title: 'Read config',
+      startedAt: 1_000,
+      endedAt: 1_200,
+      rawInput,
+      content: [{ type: 'content', block: { type: 'text', text: '{"ok":true,"count":3}' } }],
+    }
+    const { container } = render(<TurnBlocks blocks={[block]} cwd={cwd} t={t} />)
+    fireEvent.click(container.querySelector('[data-tool-id="mcp-read"] [data-disclosure-row]') as HTMLElement)
+
+    const card = container.querySelector('[data-tool-io-card]') as HTMLElement
+    expect(card).not.toBeNull()
+    expect(card.querySelector('[data-json-tree]')).toBeNull()
+    expect(card.querySelector('[data-md]')).toBeNull()
+    const inPane = card.querySelector('[data-tool-input]') as HTMLElement
+    const outPane = card.querySelector('[data-tool-output]') as HTMLElement
+    expect(inPane.className).toBe('acp-io-section')
+    expect(outPane.className).toBe('acp-io-section')
+    expect(inPane.style.display).toBe('flex')
+    expect(inPane.style.flexDirection).toBe('column')
+    expect(outPane.style.display).toBe('flex')
+    expect(outPane.style.flexDirection).toBe('column')
+    expect(inPane.firstElementChild?.textContent).toBe('输入')
+    expect(outPane.firstElementChild?.textContent).toBe('输出')
+    expect(inPane.style.position).not.toBe('sticky')
+    expect((inPane.firstElementChild as HTMLElement).style.position).not.toBe('sticky')
+    const inText = inPane.querySelector('[data-tool-io-text]') as HTMLElement
+    expect(inText.textContent).toBe(JSON.stringify({ path: 'envs/a.yaml', line: 10 }, null, 2))
+    expect(inText.getAttribute('title')).toBe(JSON.stringify(rawInput, null, 2))
+    expect(outPane.querySelector('[data-tool-io-text]')?.textContent).toBe(JSON.stringify({ ok: true, count: 3 }, null, 2))
+  })
+
+  it('④ injects inset scrollbar and wrapping TerminalBlock rules in singleton MarkdownCompactStyle without universal selectors (D77)', () => {
+    render(<MarkdownCompactStyle />)
+    const styleEl = document.head.querySelector(`style[${COMPACT_STYLE_ATTR}]`) as HTMLStyleElement
+    expect(styleEl).not.toBeNull()
+    const cssText = styleEl.textContent ?? ''
+    expect(cssText).toContain('.acp-io-section::-webkit-scrollbar-thumb')
+    expect(cssText).toContain('.acp-io-section::-webkit-scrollbar-track')
+    expect(cssText).toContain('.acp-terminal-body')
+    expect(cssText).toContain('--dsl-terminal-command-whitespace: pre-wrap')
+    expect(cssText).toContain('--dsl-terminal-line-whitespace: pre-wrap')
+    expect(cssText).toContain('--dsl-terminal-output-max-height: 224px')
+    expect(cssText).not.toMatch(/\.acp-(?:io-section|terminal-body)[^}]*\*/)
+  })
+
+  it('⑤ removes all 3px colored status rails across ChatDetail (running/focal/history/event) and sidebar PanelCards, relying on StateDot and tags', () => {
+    const runningItem: RunningItem = { kind: 'running', startedAt: NOW - 5_000, message: '审计中' }
+    const detailEntries: (RunningItem | TurnItem | EventItem)[] = [
+      runningItem,
+      turn(1, { stopReason: 'error', at: NOW - 30_000 }),
+      lostEvent(2),
+      turn(3, { stopReason: 'aborted', at: NOW - 10_000 }),
+    ]
+    const detailView = render(<ChatDetail {...detailProps(fakeSource(detailSnapshot({ entries: detailEntries }))).injected} />)
+    fireEvent.click(within(detailView.container.querySelector('[data-earlier]') as HTMLElement).getByRole('button', { name: /更早的 3 条记录/ }))
+    expect(detailView.container.querySelector('[data-rail]')).toBeNull()
+    for (const el of detailView.container.querySelectorAll('[data-live-body], [data-focal-body], [data-history-row], [data-event-row]')) {
+      expect((el as HTMLElement).style.borderLeft).toBe('')
+    }
+    expect(detailView.container.querySelector('[data-live-section] [data-dot="ongoing"]')).not.toBeNull()
+    expect(detailView.container.querySelector('li[data-seq="1"] [data-dot="error"]')).not.toBeNull()
+    expect(detailView.container.querySelector('li[data-event="session-lost"] [data-dot="warning"]')).not.toBeNull()
+    expect(detailView.container.querySelector('li[data-seq="3"] [data-dot="warning"]')).not.toBeNull()
+    detailView.unmount()
+
+    const runningChat = chat({ chatId: 'chat-run', inFlight: { chatId: 'chat-run', message: 'working', startedAt: NOW - 2_000 } })
+    const failedChat = chat({ chatId: 'chat-err', attention: 'error', latestTurn: { seq: 1, startedAt: NOW - 5_000, at: NOW - 3_000, message: 'q', output: '', stopReason: 'error', freshSession: false } })
+    const listView = render(<ChatsPanel {...props(ready([runningChat, failedChat]))} />)
+    expect(listView.container.querySelector('[data-rail]')).toBeNull()
+    const cards = [...listView.container.querySelectorAll('[data-panel-card]')] as HTMLElement[]
+    expect(cards.length).toBeGreaterThanOrEqual(2)
+    expect(cards.every(card => !card.style.borderLeft.includes('3px'))).toBe(true)
+    expect(listView.container.querySelector('[data-chat-id="chat-run"] [data-dot="ongoing"]')).not.toBeNull()
+    expect(listView.container.querySelector('[data-chat-id="chat-err"] [data-dot="error"]')).not.toBeNull()
   })
 })

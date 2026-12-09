@@ -16,18 +16,22 @@
  * @module dsh-acp-resume/panel
  */
 
+import { homedir } from 'node:os'
 import type { Context } from '@deepseek-ai/cordis'
 import { Remote, RemoteError, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import type { BackendStatusService, BackendStatusSnapshot } from './backend-status.js'
+import { AcpSteerUnsupportedError } from './connection.js'
 import type { FailureKind } from './failure-class.js'
 import type { LiveFrame } from './live-buffer.js'
 import type { ChatOptions } from './chat-options.js'
+import type { PermissionRequestResolver } from './permission-request.js'
 import type { AcpSessionPool, PooledChatInfo, SessionWorkflows } from './pool.js'
 import type { PanelFeatures } from './panel-features.js'
 import { readSessionPresetFallback, restoreSessionDispatcherPreset, type SessionPresetFallback } from './preset-fallback.js'
 import { entryTeam } from './roster.js'
 import { DEFAULT_TEAM_ID, readWorkspaceTeams, type NamedTeamConfig, type Step, type Template } from './team-config.js'
 import { definedRoleNames } from './team-view.js'
+import { jobLabel, runTurnAsJob, type ChatJobsFace } from './tools.js'
 import type { LogEntry } from './turn-log.js'
 import type { BackendUsage, UsageService } from './usage.js'
 import type { AcpEvent } from './event-bus.js'
@@ -44,6 +48,28 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
     'acp-resume/unknown-chat': { readonly chatId: string }
     /** The chat exists but its turn log holds no entry with this seq (never written, or trimmed away). */
     'acp-resume/unknown-turn': { readonly chatId: string; readonly seq: number }
+    /** The owning DSH session has no live Agent, so a background job cannot be mounted on it (D85). */
+    'acp-resume/owner-not-live': { readonly chatId: string; readonly ownerSessionId: string }
+    /** Background jobs service or controller is unavailable for the owning session (D85). */
+    'acp-resume/job-unavailable': Record<string, never>
+    /** The owning session has reached its concurrent background job limit (D85). */
+    'acp-resume/job-limit': Record<string, never>
+    /** A turn is already in flight on this chat, or a role is already provisioning (D6/D85/D89). */
+    'acp-resume/chat-busy': { readonly chatId?: string }
+    /** The chat's backend does not support mid-turn steering (D85). */
+    'acp-resume/steer-unsupported': { readonly chatId: string }
+    /** No turn is currently in flight on this chat; send a new message instead (D85). */
+    'acp-resume/no-in-flight': { readonly chatId: string }
+    /** Direct chat start requested a backend that is not configured (D89). */
+    'acp-resume/unknown-backend': Record<string, never>
+    /** Direct chat start failed because the backend CLI requires sign-in (D89). */
+    'acp-resume/login-required': Record<string, never>
+    /** Direct chat start failed because the backend executable is unavailable (D89). */
+    'acp-resume/backend-unavailable': Record<string, never>
+    /** Direct role start requires a session workspace directory (D89). */
+    'acp-resume/workspace-required': Record<string, never>
+    /** Direct chat start failed for an unclassified reason (D31/D89). */
+    'acp-resume/start-failed': Record<string, never>
   }
 }
 
@@ -241,6 +267,58 @@ function preview(text: string): { text: string; more: boolean } {
 
 /** Characters of a chat title the panel shows: the registry's first-turn title cap, applied to agent-reported titles too (D58 review #16). */
 export const PANEL_TITLE_MAX_CHARS = 40
+/** Maximum code points of the user's sidebar prompt kept in the leading job output notice (D85/D94). */
+export const PANEL_SEND_EXCERPT_MAX = 200
+
+/** Dedicated job kind for user-initiated sidebar sends synced to the owning session (D94). */
+export const PANEL_SYNC_JOB_KIND = 'acp-user-chat' as const
+
+/** Job label prefix surfacing user-initiated sync semantics even when output is not inlined (D94). */
+export const PANEL_SYNC_LABEL_PREFIX = '[用户主动对话·仅同步]'
+
+/**
+ * Leading context notice written into the background job output when the user
+ * explicitly opts in to syncing a sidebar turn to the owning main session (D85/D94).
+ * States clearly that this was a user-initiated conversation synced for context
+ * rather than a model-dispatched task to continue scheduling.
+ */
+export function formatPanelSendNotice(message: string): string {
+  const collapsed = message.trim().replace(/\s+/g, ' ')
+  const chars = Array.from(collapsed)
+  const excerpt = chars.length > PANEL_SEND_EXCERPT_MAX
+    ? `${chars.slice(0, PANEL_SEND_EXCERPT_MAX).join('')}…`
+    : collapsed
+  return `[用户从右侧栏主动发起对话，非你的派工任务；仅同步结果作背景参考，除非用户在指令中明确要求，否则不要自行继续派工或展开下一步调度]\n指令：${excerpt}\n`
+}
+
+/** Optional host dependencies enabling sidebar direct send / steer (D85/D89). */
+export interface PanelChatDeps {
+  /** Live getter for `ctx.jobs` so service reloads take effect without recreating the panel service. */
+  readonly jobs?: () => ChatJobsFace | undefined
+  /** Resolve a `permission: ask` bridge for the owning DSH session's live Agent. */
+  readonly permissionResolverFor?: (ownerSessionId: string) => PermissionRequestResolver | undefined
+}
+
+/** Options for opening a direct ACP chat from the right sidebar (D89). */
+export interface PanelStartOptions {
+  readonly backend?: string
+  readonly role?: string
+}
+
+/** Result returned by `acpResume/start` (D89). */
+export interface PanelStartResult {
+  readonly chatId: string
+  readonly backend: string
+  readonly backendDisplay: string
+  readonly role?: string
+  readonly fallbackNotice?: string
+}
+
+/** Result returned by `acpResume/send` (D85/D89). */
+export interface PanelSendResult {
+  readonly jobId?: string
+  readonly direct?: true
+}
 
 /** The row with its title cut to {@link PANEL_TITLE_MAX_CHARS} code points; the same object when it already fits. */
 function shownTitle(chat: PooledChatInfo): PooledChatInfo {
@@ -292,6 +370,9 @@ export class AcpResumeInfoService extends TypertRemoteService {
 
 /** Panel Remote surface over one session pool. */
 export class AcpResumePanelService extends TypertRemoteService {
+  /** Abort controllers for in-flight direct turns so service teardown cancels cleanly. */
+  private readonly directControllers = new Set<AbortController>()
+
   /**
    * Register under {@link PANEL_SERVICE_KEY}; the registration follows `ctx`'s fiber.
    * @param ctx - owning Cordis context.
@@ -313,10 +394,20 @@ export class AcpResumePanelService extends TypertRemoteService {
       read: sessionId => readSessionPresetFallback(ctx, sessionId),
       restore: sessionId => restoreSessionDispatcherPreset(ctx, sessionId),
     },
+    private readonly panelChat?: PanelChatDeps,
     private readonly workflowRuntime?: WorkflowRuntime,
     private readonly eventSinks?: EventSinkDispatcher,
   ) {
     super(ctx, PANEL_SERVICE_KEY)
+    ctx.effect(() => () => {
+      for (const controller of this.directControllers) controller.abort(new Error('acp-resume: panel service disposed'))
+      this.directControllers.clear()
+    }, 'dsh-acp-resume.panel-direct-turns')
+  }
+
+  /** The panel row; `direct` comes from the registry through the pool (D93). */
+  private projectChat(chat: PooledChatInfo): PooledChatInfo {
+    return shownTitle(chat)
   }
 
   /** Read the current readiness snapshot without starting discovery or any process. */
@@ -544,7 +635,74 @@ export class AcpResumePanelService extends TypertRemoteService {
   /** Every durable chat, live or released, as the pool reports it. */
   @Remote
   list(): readonly PooledChatInfo[] {
-    return this.pool.listChats().map(shownTitle)
+    return this.pool.listChats().map(chat => this.projectChat(chat))
+  }
+
+  /**
+   * Open a new direct ACP chat from the right sidebar without going through the main model (D89).
+   * Enforces D44 `requireSessionId`, resolves the owning session's workspace directory, starts either
+   * a standalone backend chat or an unbound team role, and records new chats as direct in the
+   * registry (D93) so sidebar sends default to `notifyOwner: false` (no main-session background
+   * job) across restarts. Without a known workspace the chat opens in the user's home directory,
+   * never the host process directory (the DSH profile directory in the desktop app).
+   */
+  @Remote
+  async start(sessionId?: string, options?: PanelStartOptions): Promise<PanelStartResult> {
+    const owner = this.requireSessionId(sessionId)
+    if (options !== undefined && (typeof options !== 'object' || options === null || Array.isArray(options))) {
+      throw new RemoteError('gateway/bad-request', 'acp-resume: start options must be an object', {})
+    }
+    const rawBackend = options?.backend
+    const rawRole = options?.role
+    if (rawBackend !== undefined && typeof rawBackend !== 'string') {
+      throw new RemoteError('gateway/bad-request', 'acp-resume: backend must be a string', {})
+    }
+    if (rawRole !== undefined && typeof rawRole !== 'string') {
+      throw new RemoteError('gateway/bad-request', 'acp-resume: role must be a string', {})
+    }
+    const backend = rawBackend?.trim() || undefined
+    const role = rawRole?.trim() || undefined
+    if (backend !== undefined && role !== undefined) {
+      throw new RemoteError('gateway/bad-request', 'acp-resume: specify either backend or role, not both', {})
+    }
+    const dir = await this.workspaceDir(owner)
+    try {
+      if (role !== undefined) {
+        if (!this.rolesEnabled()) {
+          throw new RemoteError('gateway/bad-request', 'acp-resume: roles feature is disabled', {})
+        }
+        if (dir === undefined) {
+          throw new RemoteError('acp-resume/workspace-required', 'workspace directory is unavailable for this session', {})
+        }
+        const route = this.pool.roleRoute(role, { ownerSessionId: owner, workspaceDir: dir })
+        const alreadyBound = route.chatId !== undefined
+        const permissionResolver = this.panelChat?.permissionResolverFor?.(owner)
+        const chat = await this.pool.startForRole(role, { ownerSessionId: owner, workspaceDir: dir }, undefined, permissionResolver)
+        if (!alreadyBound) this.pool.markDirect(chat.chatId)
+        return {
+          chatId: chat.chatId,
+          backend: chat.backend,
+          backendDisplay: chat.backendDisplay,
+          role: chat.role ?? role,
+          ...(chat.fallbackNotice === undefined ? {} : { fallbackNotice: chat.fallbackNotice }),
+        }
+      }
+      // D93: the host process directory is the DSH profile directory in the desktop app; never start an agent there.
+      const cwd = dir ?? homedir()
+      const chat = await this.pool.start(cwd, undefined, {
+        ownerSessionId: owner,
+        ...(backend === undefined ? {} : { backend }),
+        direct: true,
+      })
+      return {
+        chatId: chat.chatId,
+        backend: chat.backend,
+        backendDisplay: chat.backendDisplay,
+        ...(chat.fallbackNotice === undefined ? {} : { fallbackNotice: chat.fallbackNotice }),
+      }
+    } catch (error: unknown) {
+      throw this.mapStartError(error)
+    }
   }
 
   /**
@@ -697,7 +855,8 @@ export class AcpResumePanelService extends TypertRemoteService {
    */
   @Remote
   async purge(chatId: string, sessionId?: string, remote?: boolean): Promise<{ readonly remote?: 'deleted' | 'already-gone' }> {
-    return await this.pool.remove(this.ownedChat(chatId, sessionId), remote === true ? { remote: true } : {})
+    const id = this.ownedChat(chatId, sessionId)
+    return await this.pool.remove(id, remote === true ? { remote: true } : {})
   }
 
   /**
@@ -713,7 +872,7 @@ export class AcpResumePanelService extends TypertRemoteService {
       throw new RemoteError('gateway/bad-request', `acp-resume: limit must be an integer from 1 to ${MAX_TURNS_LIMIT}`, {})
     }
     const all = this.pool.turnEntries(id)
-    const chat = shownTitle(this.pool.chatInfo(id) as PooledChatInfo)
+    const chat = this.projectChat(this.pool.chatInfo(id) as PooledChatInfo)
     return {
       chat,
       entries: [
@@ -774,6 +933,145 @@ export class AcpResumePanelService extends TypertRemoteService {
   async setChatEffort(chatId: string, effort: string, sessionId?: string): Promise<null> {
     const id = this.ownedChat(chatId, sessionId)
     return this.settingResult(this.pool.setChatEffort(id, effort))
+  }
+
+  /**
+   * Send a new message to an idle or released chat directly from the right sidebar (D85/D89/D94).
+   * Enforces D44 seat ownership and D6 single-flight.
+   * - Default (`notifyOwner` omitted or `false`, D94): run `pool.send` directly without mounting a
+   *   host job so both dispatched and direct chats stay quiet on idle/cold main sessions without
+   *   waking the main model. `permission: ask` bridges when the owning Agent is live and fails closed when cold.
+   * - Explicit opt-in (`notifyOwner: true`): mount an `acp-user-chat` sync job on the owning DSH
+   *   session with explicit non-dispatch label/notice semantics; cold owners are rejected honestly
+   *   with `acp-resume/owner-not-live` without silently degrading.
+   */
+  @Remote
+  async send(chatId: string, message: string, sessionId?: string, notifyOwner?: boolean): Promise<PanelSendResult> {
+    const id = this.ownedChat(chatId, sessionId)
+    const owner = this.requireSessionId(sessionId)
+    if (typeof message !== 'string' || message.trim() === '') {
+      throw new RemoteError('gateway/bad-request', 'acp-resume: message must be a non-empty string', {})
+    }
+    if (notifyOwner !== undefined && typeof notifyOwner !== 'boolean') {
+      throw new RemoteError('gateway/bad-request', 'acp-resume: notifyOwner must be a boolean', {})
+    }
+    const shouldNotify = notifyOwner === true
+    if (shouldNotify) {
+      const jobs = this.panelChat?.jobs?.()
+      if (jobs === undefined) {
+        throw new RemoteError('acp-resume/job-unavailable', 'background jobs are unavailable for this session', {})
+      }
+      try {
+        this.pool.assertSendable(id)
+      } catch (error: unknown) {
+        if (this.pool.chatInfo(id)?.inFlight !== undefined
+          || (error instanceof Error && error.message.includes('already has a prompt in flight'))) {
+          throw new RemoteError('acp-resume/chat-busy', 'chat already has a turn in flight', { chatId: id })
+        }
+        throw new RemoteError('gateway/bad-request', 'chat cannot accept a new message right now', {})
+      }
+      const info = this.pool.chatInfo(id)
+      const chatDisplay = info?.role ?? info?.label ?? id
+      const label = jobLabel(`${PANEL_SYNC_LABEL_PREFIX} ${chatDisplay}`, message)
+      const leadingNotice = formatPanelSendNotice(message)
+      const permissionResolver = this.panelChat?.permissionResolverFor?.(owner)
+      const controller = new AbortController()
+      const ownerId = owner as NonNullable<Parameters<ChatJobsFace['start']>[0]['owner']>
+      try {
+        const jobId = jobs.start({
+          kind: PANEL_SYNC_JOB_KIND,
+          label,
+          owner: ownerId,
+          run: job => ({
+            done: runTurnAsJob(
+              hooks => this.pool.send(id, message, controller.signal, hooks),
+              controller.signal,
+              job,
+              permissionResolver,
+              leadingNotice,
+            ),
+            cancel: (reason) => { controller.abort(new Error(reason ?? 'acp-resume: chat job killed')) },
+          }),
+        })
+        return { jobId }
+      } catch (error: unknown) {
+        const code = error !== null && typeof error === 'object' ? Reflect.get(error, 'code') : undefined
+        if (code === 'JOB_OWNER_NOT_LIVE') {
+          throw new RemoteError('acp-resume/owner-not-live', 'owner session is not live', { chatId: id, ownerSessionId: owner })
+        }
+        if (code === 'JOB_CONTROLLER_UNAVAILABLE' || code === 'JOB_OWNER_REGISTRY_UNAVAILABLE') {
+          throw new RemoteError('acp-resume/job-unavailable', 'background jobs are unavailable for this session', {})
+        }
+        if (code === 'JOB_LIMIT_REACHED') {
+          throw new RemoteError('acp-resume/job-limit', 'background job limit reached for this session', {})
+        }
+        throw new RemoteError('gateway/bad-request', 'could not start background turn', {})
+      }
+    }
+
+    // D89/D94 quiet direct send path: single-flight guard + direct pool.send without mounting a host job.
+    try {
+      this.pool.assertSendable(id)
+    } catch (error: unknown) {
+      if (this.pool.chatInfo(id)?.inFlight !== undefined
+        || (error instanceof Error && error.message.includes('already has a prompt in flight'))) {
+        throw new RemoteError('acp-resume/chat-busy', 'chat already has a turn in flight', { chatId: id })
+      }
+      throw new RemoteError('gateway/bad-request', 'chat cannot accept a new message right now', {})
+    }
+    const permissionResolver = this.panelChat?.permissionResolverFor?.(owner)
+    const controller = new AbortController()
+    this.directControllers.add(controller)
+    const pending = this.pool.send(id, message, controller.signal, { permissionResolver })
+    void pending.catch(() => undefined).finally(() => {
+      this.directControllers.delete(controller)
+    })
+    return { direct: true }
+  }
+
+  /**
+   * Queue a mid-turn steering instruction into a running chat from the right sidebar (D85).
+   * Enforces D44 seat ownership, bypasses the main model, and reuses the running turn's job.
+   */
+  @Remote
+  async steer(chatId: string, message: string, sessionId?: string): Promise<{ readonly queued: boolean; readonly messageId?: string }> {
+    const id = this.ownedChat(chatId, sessionId)
+    if (typeof message !== 'string' || message.trim() === '') {
+      throw new RemoteError('gateway/bad-request', 'acp-resume: message must be a non-empty string', {})
+    }
+    if (this.pool.chatInfo(id)?.inFlight === undefined) {
+      throw new RemoteError('acp-resume/no-in-flight', 'chat has no turn in flight', { chatId: id })
+    }
+    try {
+      const result = await this.pool.steer(id, message)
+      return { queued: result.queued, ...(result.messageId === undefined ? {} : { messageId: result.messageId }) }
+    } catch (error: unknown) {
+      if (error instanceof AcpSteerUnsupportedError) {
+        throw new RemoteError('acp-resume/steer-unsupported', 'backend does not support mid-turn steering', { chatId: id })
+      }
+      if (error instanceof Error && error.message.includes('has no turn in flight')) {
+        throw new RemoteError('acp-resume/no-in-flight', 'chat has no turn in flight', { chatId: id })
+      }
+      throw new RemoteError('gateway/bad-request', 'could not steer running turn', {})
+    }
+  }
+
+  private mapStartError(error: unknown): RemoteError {
+    if (error instanceof RemoteError) return error
+    const text = error instanceof Error ? error.message : ''
+    if (text.includes('unknown backend')) {
+      return new RemoteError('acp-resume/unknown-backend', 'requested backend is not configured', {})
+    }
+    if (text.includes('Sign in') || text.includes('login-required') || text.includes('-32000')) {
+      return new RemoteError('acp-resume/login-required', 'backend requires login before opening a chat', {})
+    }
+    if (text.includes('not found') || text.includes('ENOENT')) {
+      return new RemoteError('acp-resume/backend-unavailable', 'backend executable is unavailable', {})
+    }
+    if (text.includes('in flight') || text.includes('already being provisioned')) {
+      return new RemoteError('acp-resume/chat-busy', 'role is already starting a chat', {})
+    }
+    return new RemoteError('acp-resume/start-failed', 'could not start direct ACP chat', {})
   }
 
   private async settingResult(operation: Promise<void>): Promise<null> {

@@ -30,6 +30,7 @@ export default defineConfig({
   format: 'cjs',
   platform: 'browser',
   target: 'es2024',
+  minify: { compress: false, mangle: false },
   dts: false,
   sourcemap: false,
   clean: false,

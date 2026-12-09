@@ -66,6 +66,8 @@ export interface TeamChatLike {
   readonly role?: string
   /** Bound team id in the owner's roster (D57); absent normalizes to `'default'`. */
   readonly team?: string
+  /** Bound instance id for parallel instances of the same role (D90); absent for the default instance. */
+  readonly instance?: string
   /** Display name; matched against a defined role's name to spot a chat started with the role's name as a mere label (D54). */
   readonly label?: string
   readonly attention?: 'error' | 'warning'
@@ -126,16 +128,18 @@ export function latestTurnOf(entries: readonly TurnLogEntryLike[], maxChars = LA
 export function projectChatTeamView(
   chatId: string,
   ownerSessionId: string | undefined,
-  lookup: (chatId: string, ownerSessionId: string) => string | { readonly role: string; readonly team?: string } | undefined,
+  lookup: (chatId: string, ownerSessionId: string) => string | { readonly role: string; readonly team?: string; readonly instance?: string } | undefined,
   entries: readonly TurnLogEntryLike[],
-): { readonly role?: string; readonly team?: string; readonly latestTurn?: LatestTurnSummary } {
+): { readonly role?: string; readonly team?: string; readonly instance?: string; readonly latestTurn?: LatestTurnSummary } {
   const found = ownerSessionId !== undefined && ownerSessionId !== '' ? lookup(chatId, ownerSessionId) : undefined
   const role = typeof found === 'string' ? found : found?.role
   const team = typeof found === 'string' ? undefined : found?.team
+  const instance = typeof found === 'string' ? undefined : found?.instance
   const latestTurn = latestTurnOf(entries)
   return {
     ...(role === undefined || role === '' ? {} : { role }),
     ...(role === undefined || role === '' || team === undefined || team === '' ? {} : { team }),
+    ...(role === undefined || role === '' || instance === undefined || instance === '' ? {} : { instance }),
     ...(latestTurn === undefined ? {} : { latestTurn }),
   }
 }
@@ -282,6 +286,8 @@ export function buildTeamSectionView<T extends TeamChatLike>(
   const entries: TeamSectionEntry<T>[] = []
   for (const chat of visibleTeamChats) {
     const role = chat.role?.trim() ?? ''
+    // D90 rule 3: any bound instance of a role (default or named) marks that role provisioned,
+    // suppressing its unprovisioned idle card so a role with named instances never duplicates.
     if (role !== '') provisioned.add(role)
     entries.push({ kind: 'chat', role: role || chat.chatId, state: teamCardState(chat), chat })
   }

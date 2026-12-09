@@ -386,7 +386,7 @@ function backendSpecs(ctx: Context, config: ResolvedConfig): ReadonlyMap<string,
       command: 'codex', args: ['app-server'], protocol: 'codex', agentEngine: 'none', permission: 'reject', env: {},
     }
     // Discovery is not consent to reuse another backend's credentials or elevate permissions.
-    entries.push(['codex', { name: 'codex', description: 'Codex (auto-discovered, read-only)', automatic: true,
+    entries.push(['codex', { name: 'codex', description: 'Codex (auto-discovered, read-only, approvalPolicy: never; Computer Use / MCP approval requires a named Codex backend with approvalPolicy: on-request and permission: ask)', automatic: true,
       ...staticMeta(auto),
       specBase: { ...base(auto), env: backendPathEnv(config.env) }, protocol: 'codex',
       codex: { sandbox: 'read-only', approvalPolicy: 'never' },
@@ -715,6 +715,12 @@ export function apply(ctx: Context, config: LiveConfig): void {
         sessionId => sessionWorkingDirectoryById(ctx, sessionId),
         () => resolved.roles.get(),
         undefined,
+        {
+          jobs: () => scope.get('jobs') as ChatJobsFace | undefined,
+          permissionResolverFor: owner => permissionResolverFor(
+            (ctx.get('agents') as { get(id: string): Agent | undefined } | undefined)?.get(owner),
+          ),
+        },
         workflowRuntime,
         eventSinks,
       )

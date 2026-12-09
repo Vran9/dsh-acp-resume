@@ -49,7 +49,10 @@ export function chatEqual(a: PanelChat, b: PanelChat): boolean {
     && a.backendCount === b.backendCount
     && a.role === b.role
     && a.team === b.team
+    && a.instance === b.instance
     && a.remoteDelete === b.remoteDelete
+    && a.steer === b.steer
+    && a.direct === b.direct
     && latestTurnEqual(a.latestTurn, b.latestTurn)
 }
 

@@ -27,7 +27,21 @@ export const TEAMS_DIR = join('.agents', 'acp-teams')
 export const TEAM_CONFIG_SEARCH_LEVELS = 3
 
 /** Role and team file stem names: Unicode letters and digits (any script, e.g. 调研员), `_` and `-`; 1–32 code points. */
-const NAME_PATTERN = /^[\p{L}\p{N}_-]{1,32}$/u
+/** Valid character/length rule for role, team, template, and instance names (D27 / D57 / D90). */
+export const NAME_PATTERN = /^[\p{L}\p{N}_-]{1,32}$/u
+
+/**
+ * Normalize and validate an optional role instance name (D90).
+ * Empty or omitted means the role's default instance; any non-empty value must
+ * match {@link NAME_PATTERN} verbatim (no surrounding whitespace).
+ */
+export function normalizeInstanceName(instance: string | undefined): string | undefined {
+  if (instance === undefined || instance === '') return undefined
+  if (!NAME_PATTERN.test(instance)) {
+    throw new Error(`acp-resume: invalid instance name "${instance}" (must be 1-32 letters, digits, "_" or "-")`)
+  }
+  return instance
+}
 /** Maximum display-label length for a team's optional top-level `name`. */
 const TEAM_LABEL_MAX_CHARS = 32
 /** Template params and step ids: the names a `{name}` placeholder can use. */

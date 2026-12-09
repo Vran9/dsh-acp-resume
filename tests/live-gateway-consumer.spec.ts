@@ -33,6 +33,7 @@ vi.mock('@deepseek-ai/dsh-client-ui-primitives', () => {
     IconRefreshOutlineRegular: noop,
     IconSettingsOutlineRegular: noop,
     IconSlidersTwoOutlineRegular: noop,
+    IconStopFillRegular: noop,
     IconWarningOutlineRegular: noop,
     DisclosureRow: noop,
     MarkdownText: noop,

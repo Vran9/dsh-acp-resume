@@ -11,12 +11,13 @@
  * @module dsh-acp-resume/live-buffer
  */
 
-import type { TurnBlock, TurnPlan, TurnTimeline, TurnUsage } from './turn-events.js'
+import type { BlocksOmitted, TurnBlock, TurnPlan, TurnTimeline, TurnUsage } from './turn-events.js'
 
 /**
  * A live frame. `blocks` is absent only from hosts older than D58, so a
  * consumer falls back to `text`; `truncated` keeps its old meaning (the
- * compatibility text lost its head), `blocksTruncated` reports drops inside `blocks`.
+ * compatibility text lost its head), `blocksTruncated` reports drops inside `blocks`,
+ * and `blocksOmitted` counts what was dropped or elided (D75).
  */
 export type LiveFrame =
   | {
@@ -26,6 +27,8 @@ export type LiveFrame =
     truncated: boolean
     blocks?: readonly TurnBlock[]
     blocksTruncated?: true
+    /** With `blocksTruncated` (D75): blocks the turn's memory bounds dropped, and tool calls kept without outputs. */
+    blocksOmitted?: BlocksOmitted
     plan?: TurnPlan
     usage?: TurnUsage
   }
@@ -77,7 +80,7 @@ export class LiveBuffer {
 
   private snapshot(): LiveFrame {
     if (this.cached) return this.cached
-    const { blocks, truncated, plan, usage } = this.timeline.snapshot()
+    const { blocks, truncated, omitted, plan, usage } = this.timeline.snapshot()
     let joined = ''
     let textCut = false
     for (const block of blocks) {
@@ -89,6 +92,8 @@ export class LiveBuffer {
     return this.cached = {
       kind: 'snapshot', seq: this.seq, text: compat.text, truncated: textCut || compat.cut, blocks,
       ...(truncated ? { blocksTruncated: true as const } : {}),
+      // D75: counts ride along whenever the flag does (zeros: only text was cut), so a reader can tell new hosts from old.
+      ...(truncated ? { blocksOmitted: omitted ?? { dropped: 0, elided: 0 } } : {}),
       ...(plan === undefined ? {} : { plan }),
       ...(usage === undefined ? {} : { usage }),
     }

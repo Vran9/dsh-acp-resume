@@ -14,18 +14,24 @@
  * @module dsh-acp-resume/client/TeamSection
  */
 
-import { useState, type CSSProperties, type MouseEvent, type ReactNode } from 'react'
+import { Fragment, useCallback, useState, type CSSProperties, type MouseEvent, type ReactNode } from 'react'
 import type { FailureKind } from '../failure-class.ts'
 import { buildTeamSectionView, teamCardState, type TeamCardState } from '../team-view.ts'
-import { ChatSettings } from './ChatSettings.tsx'
-import type { ChatsPanelInjected, PanelChat, PanelTeamOption, PanelTeamState } from './face.ts'
+import type { PanelChat, PanelTeamOption, PanelTeamState } from './face.ts'
 import type { PanelCopyKey, PanelTranslate } from './locales.ts'
 import {
   Button,
+  DISCLOSURE_TITLE_CLASS,
+  DisclosureRow,
+  FONT_SIZE_MICRO,
+  FONT_SIZE_SECONDARY,
+  FONT_SIZE_SMALL,
   IconChevronDownOutlineRegular,
   IconEllipsisOutlineRegular,
   LiveElapsed,
+  META_DOT_COMPACT_STYLE,
   Menu,
+  MetaDot,
   PanelCard,
   SectionHeading,
   StateDot,
@@ -34,7 +40,6 @@ import {
   shortOwner,
   useInView,
   type MenuEntry,
-  type RailState,
   type StateDotState,
   type TagTone,
 } from './panel-chrome.tsx'
@@ -42,9 +47,11 @@ import { formatHybridTime, formatTurnTime, formatTurnTimeTitle } from './panel-t
 
 /** Displayed path for the workspace team file inside the unconfigured hint. */
 const TEAM_CONFIG_DISPLAY_PATH = '.agents/acp-team.yml'
+/** Secondary contrast for the instance segment in `role · instance` (D90). */
+const instanceNameStyle: CSSProperties = { fontWeight: 400, color: 'var(--dsw-alias-label-secondary)' }
 
 export interface TeamSectionProps {
-  /** Role-bound chats for the current owner session, already sorted by urgency. */
+  /** Active non-pinned role-bound chats for the current owner session, already sorted by urgency. */
   readonly chats: readonly PanelChat[]
   /** Defined role names from the viewing session's workspace `.agents/acp-team.yml`. */
   readonly definedRoles?: readonly string[]
@@ -58,7 +65,12 @@ export interface TeamSectionProps {
   readonly rolesEnabled?: boolean
   /** Standalone chats of the same owner (D54): lets an idle role card say when a same-labelled chat exists outside the team. */
   readonly standaloneChats?: readonly PanelChat[]
-  readonly settings?: ChatsPanelInjected['settings']
+  /** Role names already displayed in the top pinned section so they are not duplicated as idle cards (1.3.0). */
+  readonly pinnedRoles?: ReadonlySet<string>
+  /** True when the owner session has any role-bound chat (even if pinned/released), avoiding a false unconfigured hint (1.3.0). */
+  readonly hasAnyTeamChats?: boolean
+  /** Fold unprovisioned idle role cards into a 1-line disclosure while live work is running (1.3.0). */
+  readonly collapseUnprovisioned?: boolean
   readonly now: number
   readonly pending: ReadonlySet<string>
   readonly onOpen: (chat: PanelChat) => void
@@ -80,27 +92,27 @@ const styles = {
   head: { display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 },
   dot: { display: 'inline-flex', alignItems: 'center', justifyContent: 'center', width: 14, flex: 'none' },
   nameButton: { flex: 1, minWidth: 0, padding: 0, border: 0, background: 'transparent', textAlign: 'left', font: 'inherit', cursor: 'pointer' },
-  name: { flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 13, fontWeight: 600, color: 'var(--dsw-alias-label-primary)' },
-  time: { flex: 'none', fontSize: 12, color: 'var(--dsw-alias-label-tertiary)', fontVariantNumeric: 'tabular-nums' },
+  name: { flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: FONT_SIZE_SECONDARY, fontWeight: 600, color: 'var(--dsw-alias-label-primary)' },
+  time: { flex: 'none', fontSize: FONT_SIZE_SMALL, color: 'var(--dsw-alias-label-tertiary)', fontVariantNumeric: 'tabular-nums' },
   menuWrap: { flex: 'none', display: 'inline-flex', alignItems: 'center' },
   taskLine: {
-    fontSize: 12, lineHeight: 1.4, color: 'var(--dsw-alias-label-primary)',
+    fontSize: FONT_SIZE_SMALL, lineHeight: 1.4, color: 'var(--dsw-alias-label-secondary)',
     overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
   },
   replyLine: {
-    fontSize: 12, lineHeight: 1.4, color: 'var(--dsw-alias-label-secondary)',
-    overflow: 'hidden', display: '-webkit-box', WebkitBoxOrient: 'vertical', WebkitLineClamp: 2,
-    overflowWrap: 'anywhere',
+    fontSize: FONT_SIZE_SMALL, lineHeight: 1.4, color: 'var(--dsw-alias-label-secondary)',
+    overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
   },
-  hintLine: { fontSize: 11, lineHeight: 1.4, color: 'var(--dsw-alias-label-tertiary)', display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' },
-  unconfigured: { margin: 0, fontSize: 12, lineHeight: 1.5, color: 'var(--dsw-alias-label-tertiary)' },
-  invalidNotice: { margin: 0, fontSize: 11, lineHeight: 1.4, color: 'var(--dsw-alias-state-warn-primary)' },
+  hintLine: { fontSize: FONT_SIZE_MICRO, lineHeight: 1.4, color: 'var(--dsw-alias-label-tertiary)', display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' },
+  unconfigured: { margin: 0, fontSize: FONT_SIZE_SMALL, lineHeight: 1.5, color: 'var(--dsw-alias-label-tertiary)' },
+  invalidNotice: { margin: 0, fontSize: FONT_SIZE_MICRO, lineHeight: 1.4, color: 'var(--dsw-alias-state-warn-primary)' },
   switcherWrap: { display: 'inline-flex', alignItems: 'center', gap: 6 },
-  switcherLabel: { maxWidth: 110, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 11 },
-  otherRunning: { fontSize: 11, color: 'var(--dsw-alias-label-tertiary)', fontVariantNumeric: 'tabular-nums' },
+  switcherLabel: { maxWidth: 110, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: FONT_SIZE_MICRO },
+  otherRunning: { fontSize: FONT_SIZE_MICRO, color: 'var(--dsw-alias-label-tertiary)', fontVariantNumeric: 'tabular-nums' },
+  teamMenuItem: { display: 'inline-flex', alignItems: 'center', minWidth: 0 },
   codePath: {
     fontFamily: 'var(--dsw-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace)',
-    fontSize: 11,
+    fontSize: FONT_SIZE_MICRO,
     padding: '1px 4px',
     borderRadius: 4,
     background: 'var(--dsw-alias-bg-subtle, rgba(127, 127, 127, 0.12))',
@@ -128,16 +140,6 @@ function teamDot(state: TeamCardState, active: boolean, failureKind?: FailureKin
   }
 }
 
-function teamRail(state: TeamCardState, freshSession: boolean, failureKind?: FailureKind): RailState {
-  switch (state) {
-    case 'running': return 'running'
-    case 'error': return failureKind === 'quota' || failureKind === 'upstream-unavailable' ? 'warn' : 'error'
-    case 'cancelled': return 'warn'
-    case 'completed': return freshSession ? 'warn' : 'none'
-    case 'idle': return 'none'
-  }
-}
-
 function teamTag(state: TeamCardState, stopReason: string | undefined, freshSession: boolean, failureKind?: FailureKind): { readonly key: PanelCopyKey; readonly tone: TagTone } | undefined {
   if (state === 'error') {
     if (failureKind === 'quota') return { key: 'stopQuota', tone: 'warning' }
@@ -153,10 +155,15 @@ function teamTag(state: TeamCardState, stopReason: string | undefined, freshSess
   return undefined
 }
 
-function TeamRoleCard({ chat, teamName, settings, now, pending, onOpen, onRelease, onDelete, onDeleteRemote, animationsOn, t }: {
+/**
+ * Slim 2-line team role card (1.3.0): line 1 = static dot, role name, status/backend
+ * tags, live elapsed or settled time, `⋯` menu; line 2 = single-line task preview
+ * (when running) or single-line conclusion/idle hint (when settled/idle). No
+ * standalone "已释放" line and no inline ChatSettings (moved to ChatDetail).
+ */
+export function TeamRoleCard({ chat, teamName, now, pending, onOpen, onRelease, onDelete, onDeleteRemote, animationsOn, t }: {
   readonly chat: PanelChat
   readonly teamName: string
-  readonly settings?: ChatsPanelInjected['settings']
   readonly now: number
   readonly pending: boolean
   readonly onOpen: (chat: PanelChat) => void
@@ -173,26 +180,29 @@ function TeamRoleCard({ chat, teamName, settings, now, pending, onOpen, onReleas
   const turn = chat.latestTurn
   const fresh = turn?.freshSession === true
   const dotInfo = teamDot(state, chat.active, turn?.failureKind)
-  const rail = teamRail(state, fresh, turn?.failureKind)
   const tag = teamTag(state, turn?.stopReason, fresh, turn?.failureKind)
   const short = shortId(chat.chatId)
   const roleName = chat.role ?? chat.label ?? short
   const owner = shortOwner(chat.ownerSessionId)
   const menuItems: MenuEntry[] = [
-    { id: 'release', label: t('releaseProcess'), disabled: pending || !chat.active },
+    { id: 'release', label: t(chat.inFlight !== undefined ? 'stopTurn' : 'releaseProcess'), disabled: pending || !chat.active },
     { type: 'separator', id: 'sep' },
     { id: 'delete', label: t('deleteRecord'), disabled: pending, danger: true },
     ...(chat.remoteDelete === 'supported' ? [{ id: 'delete-remote', label: t('remoteDeleteMenu'), disabled: pending, danger: true }] : []),
   ]
   const taskRaw = state === 'running' ? chat.inFlight?.message : turn?.message
-  const taskText = taskRaw === undefined ? '' : cleanPreview(taskRaw, { maxLines: state === 'running' ? 2 : 1, maxChars: 160 })
+  const taskText = taskRaw === undefined ? '' : cleanPreview(taskRaw, { maxLines: 1, maxChars: 140 })
   const replyRaw = state === 'running' || state === 'idle' ? undefined : turn?.output
-  const replyClean = replyRaw === undefined ? '' : cleanPreview(replyRaw, { maxLines: state === 'completed' ? 2 : 1, maxChars: 160 })
+  const replyClean = replyRaw === undefined ? '' : cleanPreview(replyRaw, { maxLines: 1, maxChars: 140 })
   const replyText = state === 'error' && turn !== undefined
     ? (replyClean || t('noAnswer'))
     : replyClean
+  const instanceName = chat.instance !== undefined && chat.instance !== '' ? chat.instance : undefined
+  const cardHeadingText = instanceName === undefined
+    ? roleName
+    : `${roleName} · ${instanceName}` // lint-allow: plain-text-dot (native HTML title tooltip)
   const cardTitle = [
-    roleName,
+    cardHeadingText,
     t('teamHoverName', { name: teamName }),
     chat.chatId,
     owner === undefined ? undefined : t('owner', { id: owner }),
@@ -201,15 +211,33 @@ function TeamRoleCard({ chat, teamName, settings, now, pending, onOpen, onReleas
   ].filter(Boolean).join('\n')
 
   return (
-    <li ref={cardRef} style={styles.item} data-chat-id={chat.chatId} data-team-role={roleName} data-team-state={state} data-detail-offscreen={animationsOn && inView ? undefined : ''} title={cardTitle} onClick={() => { onOpen(chat) }}>
-      <PanelCard rail={rail} style={styles.card}>
+    <li
+      ref={cardRef}
+      style={styles.item}
+      data-chat-id={chat.chatId}
+      data-team-role={roleName}
+      data-team-instance={instanceName}
+      data-team-state={state}
+      data-detail-offscreen={animationsOn && inView ? undefined : ''}
+      title={cardTitle}
+      onClick={() => { onOpen(chat) }}
+    >
+      <PanelCard style={styles.card}>
         <div style={styles.head}>
           {/* Still even while visible (D56), like the list cards' ChatStateDot. */}
           <span data-dot={dotInfo.key} data-dot-still="" style={styles.dot}>
             <StateDot state={dotInfo.dot} {...(dotInfo.step ? { appearance: 'step' as const } : {})} />
           </span>
           <button type="button" style={styles.nameButton} aria-label={t('viewDetail', { chatId: short })}>
-            <span style={styles.name} data-name="">{roleName}</span>
+            <span style={styles.name} data-name="">
+              {roleName}
+              {instanceName === undefined ? null : (
+                <>
+                  <MetaDot style={META_DOT_COMPACT_STYLE} data-team-instance-sep="" />
+                  <span style={instanceNameStyle} data-team-instance-label="">{instanceName}</span>
+                </>
+              )}
+            </span>
           </button>
           {tag === undefined ? null : <Tag tone={tag.tone}>{t(tag.key)}</Tag>}
           {(chat.backendCount ?? 1) > 1 && chat.backend !== undefined ? <Tag tone="neutral">{t('backendBadge', { name: chat.backendDisplay ?? chat.backend })}</Tag> : null}
@@ -253,22 +281,14 @@ function TeamRoleCard({ chat, teamName, settings, now, pending, onOpen, onReleas
         {state === 'idle' ? (
           <div style={styles.hintLine} data-team-hint="">
             <span>{t('teamIdleHint')}</span>
-            {!chat.active ? <span>· {t('teamRoleReleased')}</span> : null}
           </div>
-        ) : (
-          <>
-            {taskText !== '' ? <div style={styles.taskLine} data-team-task="">↗ {taskText}</div> : null}
-            {state === 'running' ? (
-              <div style={styles.hintLine} data-team-hint="">{t('teamRunningHint')}</div>
-            ) : (
-              <>
-                {replyText !== '' ? <div style={styles.replyLine} data-team-reply="">{replyText}</div> : null}
-                {!chat.active ? <div style={styles.hintLine} data-team-released="">{t('teamRoleReleased')}</div> : null}
-              </>
-            )}
-          </>
-        )}
-        {settings ? <ChatSettings key={chat.connectionId ?? 'released'} chat={chat} actions={settings} t={t} /> : null}
+        ) : state === 'running' ? (
+          taskText !== '' ? <div style={styles.taskLine} data-team-task="">↗ {taskText}</div> : null
+        ) : replyText !== '' ? (
+          <div style={styles.replyLine} data-team-reply="">{replyText}</div>
+        ) : taskText !== '' ? (
+          <div style={styles.taskLine} data-team-task="">↗ {taskText}</div>
+        ) : null}
       </PanelCard>
     </li>
   )
@@ -279,7 +299,7 @@ function UnprovisionedRoleCard({ role, shadowed, t }: { readonly role: string; r
   const hint = shadowed ? t('teamShadowedHint') : t('teamUnprovisionedHint')
   return (
     <li style={styles.item} data-team-role={role} data-team-state="idle" data-team-unprovisioned="" {...(shadowed ? { 'data-team-shadowed': '' } : {})} title={`${role}\n${hint}`}>
-      <PanelCard rail="none" style={styles.unprovisionedCard}>
+      <PanelCard style={styles.unprovisionedCard}>
         <div style={styles.head}>
           <span data-dot="idle" style={styles.dot}>
             <StateDot state="idle" />
@@ -304,8 +324,10 @@ export function TeamSection({
   switchingTeam = false,
   onSelectTeam,
   standaloneChats = [],
+  pinnedRoles,
+  hasAnyTeamChats = false,
+  collapseUnprovisioned = false,
   rolesEnabled = true,
-  settings,
   now,
   pending,
   onOpen,
@@ -316,6 +338,8 @@ export function TeamSection({
   t,
 }: TeamSectionProps): ReactNode {
   const [teamMenuOpen, setTeamMenuOpen] = useState(false)
+  const [idleOpen, setIdleOpen] = useState(false)
+  const toggleIdle = useCallback(() => { setIdleOpen(open => !open) }, [])
   if (!rolesEnabled) return null
 
   const teams = teamState?.teams ?? []
@@ -335,12 +359,23 @@ export function TeamSection({
     const otherRunning = teams.filter(opt => opt.id !== activeTeam).reduce((sum, opt) => sum + opt.runningCount, 0)
     const teamMenuItems: MenuEntry[] = teams.map((opt) => {
       const name = opt.label ?? (opt.id === 'default' ? t('teamDefaultName') : opt.id)
-      const meta = [
+      const parts = [
+        name,
         t('teamMenuRoles', { count: opt.roleCount }),
         ...(opt.provisionedCount > 0 ? [t('teamMenuProvisioned', { count: opt.provisionedCount })] : []),
         ...(opt.runningCount > 0 ? [t('teamMenuRunning', { count: opt.runningCount })] : []),
-      ].join(' · ')
-      return { id: opt.id, label: `${name} · ${meta}`, disabled: switchingTeam }
+      ]
+      const label = (
+        <span style={styles.teamMenuItem}>
+          {parts.map((part, idx) => (
+            <Fragment key={idx}>
+              {idx > 0 && <MetaDot data-team-menu-sep="" />}
+              <span data-team-menu-part="">{part}</span>
+            </Fragment>
+          ))}
+        </span>
+      )
+      return { id: opt.id, label, disabled: switchingTeam }
     })
     return (
       <span style={styles.switcherWrap} data-team-switcher="">
@@ -385,9 +420,23 @@ export function TeamSection({
     )
   }
 
-  const view = buildTeamSectionView(chats, effectiveDefinedRoles, rolesEnabled, standaloneChats, filterTeam)
+  // Omit roles already pinned at top so they never duplicate as idle cards (1.3.0).
+  const remainingDefined = effectiveDefinedRoles === undefined || pinnedRoles === undefined || pinnedRoles.size === 0
+    ? effectiveDefinedRoles
+    : effectiveDefinedRoles.filter(role => !pinnedRoles.has(role.trim()))
+  const view = buildTeamSectionView(chats, remainingDefined, rolesEnabled, standaloneChats, filterTeam)
   if (view.mode === 'hidden') return null
   if (view.mode === 'unconfigured') {
+    // If all team roles are currently shown in the top running zone or bottom released group, keep only the D57 switcher when present.
+    if (hasAnyTeamChats) {
+      if (!showSwitcher && invalidNotice === null) return null
+      return (
+        <section style={styles.section} data-section="team" data-team="" data-team-mode="roles">
+          <SectionHeading title={t('teamHeading')} aside={switcherAside} />
+          {invalidNotice}
+        </section>
+      )
+    }
     const [before, after = ''] = t('teamUnconfiguredHint', { path: '\0' }).split('\0')
     return (
       <section style={styles.section} data-section="team" data-team="" data-team-mode="unconfigured">
@@ -399,17 +448,21 @@ export function TeamSection({
       </section>
     )
   }
+
+  const chatEntries = view.entries.filter((e): e is Extract<typeof e, { kind: 'chat' }> => e.kind === 'chat')
+  const unprovisionedEntries = view.entries.filter((e): e is Extract<typeof e, { kind: 'unprovisioned' }> => e.kind === 'unprovisioned')
+  const foldUnprovisioned = collapseUnprovisioned && unprovisionedEntries.length > 2
+
   return (
     <section style={styles.section} data-section="team" data-team="" data-team-mode="roles">
       <SectionHeading title={t('teamHeading')} aside={switcherAside ?? t('teamRoleCount', { count: view.entries.length })} />
-      <ul style={styles.list}>
-        {view.entries.map(entry => (
-          entry.kind === 'chat' ? (
+      {chatEntries.length > 0 || !foldUnprovisioned ? (
+        <ul style={styles.list}>
+          {chatEntries.map(entry => (
             <TeamRoleCard
               key={entry.chat.chatId}
               chat={entry.chat}
               teamName={teamDisplayName(entry.chat.team ?? 'default', teams, t)}
-              settings={settings}
               now={now}
               pending={pending.has(entry.chat.chatId)}
               onOpen={onOpen}
@@ -419,11 +472,33 @@ export function TeamSection({
               animationsOn={animationsOn}
               t={t}
             />
-          ) : (
+          ))}
+          {!foldUnprovisioned && unprovisionedEntries.map(entry => (
             <UnprovisionedRoleCard key={`role:${entry.role}`} role={entry.role} shadowed={entry.shadowedBy === 'standalone-label'} t={t} />
-          )
-        ))}
-      </ul>
+          ))}
+        </ul>
+      ) : null}
+      {foldUnprovisioned ? (
+        <div data-team-idle-group="">
+          <DisclosureRow
+            icon={<IconChevronDownOutlineRegular size={12} />}
+            title={t('teamIdleRolesGroup', { count: unprovisionedEntries.length })}
+            titleClassName={DISCLOSURE_TITLE_CLASS}
+            open={idleOpen}
+            expandable
+            expandOnRowClick
+            onToggle={toggleIdle}
+          >
+            {idleOpen ? (
+              <ul style={styles.list}>
+                {unprovisionedEntries.map(entry => (
+                  <UnprovisionedRoleCard key={`role:${entry.role}`} role={entry.role} shadowed={entry.shadowedBy === 'standalone-label'} t={t} />
+                ))}
+              </ul>
+            ) : null}
+          </DisclosureRow>
+        </div>
+      ) : null}
       {invalidNotice}
     </section>
   )

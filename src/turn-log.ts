@@ -3,8 +3,9 @@
  * holding what the side panel's detail page shows. One line per settled turn
  * (message, answer text, stop reason, timestamps, fresh-session flag) and one
  * per reconnect event (`session-lost`, `session-reset-after-errors`,
- * `reconnect-failed`). Steers are not
- * turns and are never logged. The log is a diagnostic mirror, not state: a
+ * `reconnect-failed`). Accepted mid-turn steers (both panel and tool paths) are
+ * logged inside their turn's `blocks` as `steer` narrative blocks (D18 2026-12-08
+ * revision, D85). The log is a diagnostic mirror, not state: a
  * write that fails is reported through `onWarn` and never throws, so it can
  * never change a turn's outcome; the registry stays the source of truth for
  * the chat itself. Text fields are capped per record, the file is trimmed to
@@ -17,10 +18,13 @@
  * never written — images, audio and resource blobs become `*-ref` items
  * holding only MIME type, decoded size and URI. The turn's last `text`
  * block (its final answer) gets up to {@link FINAL_TEXT_RESERVE_BYTES} held
- * back first; the other blocks are then admitted front to back while the
- * serialized line stays within {@link RECORD_MAX_BYTES}, and the final block
- * takes what is left, cut to its tail when it does not fit. Anything left out
- * or cut, or already dropped in memory, sets `blocksTruncated`.
+ * back first. When the rest does not fit in {@link RECORD_MAX_BYTES}, the
+ * oldest bodies give way first (D75): tool calls keep their header without
+ * outputs, then without input; content blocks go. Only then are blocks
+ * admitted front to back while the line fits, and the final block takes
+ * what is left, cut to its head when it does not fit. Anything left out or
+ * cut, or already dropped in memory, sets `blocksTruncated`, and
+ * `blocksOmitted` counts the dropped blocks and the elided calls.
  * A turn whose blocks are text only and add up to its `output` stores no
  * `blocks` (the answer is already there); older records have none either,
  * and readers fall back to `output` in both cases.
@@ -31,7 +35,7 @@
 import { appendFileSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { FailureKind } from './failure-class.js'
-import { base64Size, ERROR_NOTE_MAX, head, stripRawBinary, type ToolContent, type TurnBlock, type TurnContentBlock, type TurnPlan, type TurnUsage } from './turn-events.js'
+import { base64Size, elidedTool, ERROR_NOTE_MAX, hasElidableBody, head, stripRawBinary, type BlocksOmitted, type ToolContent, type TurnBlock, type TurnContentBlock, type TurnPlan, type TurnUsage } from './turn-events.js'
 
 /** Entries kept after a trim; reads never return more than the file holds. */
 export const RETAINED_ENTRIES = 200
@@ -87,6 +91,12 @@ export interface TurnRecord {
   readonly blocks?: readonly LoggedBlock[]
   /** Some blocks were dropped: in memory during the turn, or to keep the line within {@link RECORD_MAX_BYTES}. */
   readonly blocksTruncated?: true
+  /**
+   * Written with `blocksTruncated` since D75: blocks dropped in memory or for
+   * the line's size, and tool calls in `blocks` kept without outputs. Zeros
+   * when only text was cut; absent on older records.
+   */
+  readonly blocksOmitted?: BlocksOmitted
   /** The agent's plan as last reported in this turn. */
   readonly plan?: TurnPlan
   /** Context usage as last reported in this turn. */
@@ -159,9 +169,16 @@ export function logBlock(block: TurnBlock): LoggedBlock {
       return block.error !== undefined && block.error.length > ERROR_NOTE_MAX
         ? { ...block, error: head(block.error, ERROR_NOTE_MAX) }
         : block
+    case 'steer':
+      return block.text.length > MESSAGE_MAX_CHARS
+        ? { ...block, text: head(block.text, MESSAGE_MAX_CHARS), truncated: 'head' }
+        : block
     default: return block
   }
 }
+
+/** The widest `blocksOmitted` a line can carry, for measuring the line before the counts are known. */
+const OMITTED_PLACEHOLDER: BlocksOmitted = { dropped: 99_999, elided: 99_999 }
 
 /** Serialized UTF-8 size of a block as it sits in the `blocks` array. */
 function blockBytes(block: LoggedBlock): number {
@@ -327,7 +344,43 @@ export class TurnLog {
     }
     const blocks = input.blocks
     if (blocks === undefined || (input.blocksTruncated !== true && redundantBlocks(blocks, input.output))) return record
-    return this.fitBlocks(record, blocks.map(logBlock), input.blocksTruncated === true)
+    return this.fitBlocks(record, blocks.map(logBlock), input.blocksTruncated === true, input.blocksOmitted?.dropped ?? 0)
+  }
+
+  /**
+   * D75: make room before anything is dropped. While the non-final blocks
+   * exceed the room the final answer leaves, walk them oldest first: a tool
+   * call loses its outputs ({@link elidedTool}), a content block goes; if that
+   * is not enough, a second pass removes the elided calls' input too.
+   */
+  private elideToFit(record: TurnRecord, blocks: readonly LoggedBlock[]): { blocks: LoggedBlock[]; dropped: number } {
+    const base = Buffer.byteLength(JSON.stringify({ ...record, blocks: [], blocksTruncated: true, blocksOmitted: OMITTED_PLACEHOLDER }))
+    const finalIndex = blocks.findLastIndex(block => block.kind === 'text')
+    const reserve = finalIndex < 0 ? 0 : Math.min(blockBytes(blocks[finalIndex]!) + 1, FINAL_TEXT_RESERVE_BYTES)
+    const room = RECORD_MAX_BYTES - base - reserve
+    const working: (LoggedBlock | undefined)[] = [...blocks]
+    const sizes = working.map(block => (block === undefined ? 0 : blockBytes(block) + 1))
+    let total = sizes.reduce((sum, size, index) => (index === finalIndex ? sum : sum + size), 0)
+    let dropped = 0
+    const replace = (index: number, next: LoggedBlock | undefined): void => {
+      const size = next === undefined ? 0 : blockBytes(next) + 1
+      total += size - sizes[index]!
+      sizes[index] = size
+      working[index] = next
+    }
+    for (let index = 0; index < working.length && total > room; index += 1) {
+      const block = working[index]
+      if (index === finalIndex || block === undefined) continue
+      if (block.kind === 'tool' && hasElidableBody(block)) replace(index, elidedTool(block))
+      else if (block.kind === 'content') { replace(index, undefined); dropped += 1 }
+    }
+    for (let index = 0; index < working.length && total > room; index += 1) {
+      const block = working[index]
+      if (block?.kind !== 'tool' || block.elided !== true || block.rawInput === undefined) continue
+      const { rawInput: _rawInput, ...header } = block
+      replace(index, header)
+    }
+    return { blocks: working.filter((block): block is LoggedBlock => block !== undefined), dropped }
   }
 
   /**
@@ -338,9 +391,10 @@ export class TurnLog {
    * it fits, else its head. Order is preserved; anything dropped or cut is
    * flagged.
    */
-  private fitBlocks(record: TurnRecord, blocks: readonly LoggedBlock[], alreadyTruncated: boolean): TurnRecord {
-    // Measured with the flag present, so the budget holds whether or not it is set.
-    let used = Buffer.byteLength(JSON.stringify({ ...record, blocks: [], blocksTruncated: true }))
+  private fitBlocks(record: TurnRecord, input: readonly LoggedBlock[], alreadyTruncated: boolean, droppedInMemory: number): TurnRecord {
+    const { blocks, dropped: elisionDropped } = this.elideToFit(record, input)
+    // Measured with both flags present, so the budget holds whether or not they are set.
+    let used = Buffer.byteLength(JSON.stringify({ ...record, blocks: [], blocksTruncated: true, blocksOmitted: OMITTED_PLACEHOLDER }))
     const finalIndex = blocks.findLastIndex(block => block.kind === 'text')
     const finalBlock = finalIndex < 0 ? undefined : blocks[finalIndex] as Extract<LoggedBlock, { kind: 'text' }>
     // One comma byte for the final block is part of its reservation.
@@ -362,8 +416,11 @@ export class TurnLog {
       if (placed !== undefined) kept.set(finalIndex, placed)
     }
     const ordered = [...kept].sort(([a], [b]) => a - b).map(([, block]) => block)
-    const truncated = alreadyTruncated || cut || ordered.length < blocks.length
-    return { ...record, blocks: ordered, ...(truncated ? { blocksTruncated: true as const } : {}) }
+    const dropped = droppedInMemory + elisionDropped + (blocks.length - ordered.length)
+    let elided = 0
+    for (const block of ordered) if (block.kind === 'tool' && block.elided === true) elided += 1
+    const truncated = alreadyTruncated || cut || dropped > 0 || elided > 0
+    return { ...record, blocks: ordered, ...(truncated ? { blocksTruncated: true as const, blocksOmitted: { dropped, elided } } : {}) }
   }
 
   /** The chat's next seq and entry count, loaded from the file once per process. */

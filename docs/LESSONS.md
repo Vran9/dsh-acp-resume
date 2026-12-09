@@ -180,6 +180,7 @@
    - **根因**:`tests/mock-acp-server.ts:229` 只在 `makeAgent()` 启动时 `const sessions = loadTable()` 一次,`saveTable()` 直接全量 `writeFileSync` 覆盖整个 JSON 文件。
    - **现在靠什么防**:需要跨进程重连的用例按顺序先完成需落盘重连的会话创建与释放(如 `tests/live-settings.spec.ts:165-167` 先 `start` + `close` `releasedChat`,再 `start` `activeChat`),避免多个活 mock 子进程交叉写同一 `MOCK_SESSION_STORE`。
    - **证据**:提交 `6f8f0ce`、`tests/mock-acp-server.ts:221-229`、`tests/live-settings.spec.ts:165-167`。
+   - **补记(2026-12-07,D68)**:同一处还有一个更隐蔽的坑。`writeFileSync` 先截断再写,兄弟进程恰好在这时启动、读会话表,读到空文件,`JSON.parse` 抛错,进程在 `initialize` 之前退出。这只在全量并发、启动时刻被拉开时才发生(workflow 的 `dual_review` 并行供给两个角色),单跑永远过,失败表现是某个角色 `stage: initialize; process-exit`,而整次运行仍是 completed。现在两个 mock 都改为临时文件 + 原子改名;`MOCK_STORE_HOLD` 能把写入停在半途,`tests/mock-store.spec.ts` 用它稳定复现这个时刻。互相覆盖(本条主题)仍在。教训:全量才红的真子进程用例,先怀疑多进程共享的落盘文件,不要先加超时或串行化。
 
 4. **面板测试里裸调 `screen.getByRole('status')` 会撞上常驻读屏元素;且 `data-*` 容器与 `role="status"` 不一定在同一层级**。
    - **违反会怎样**:面板加上新的常驻状态提示(如空状态、条件告警条、表单反馈条)后,原本只断言局部文案的 `getByRole('status')` 直接抛 `Found multiple elements with the role "status"`;或者对着带 `data-*` 的外层容器断言 `getAttribute('role') === 'status'` 失败,因为 `role="status"` 挂在内部子 `<span>` 上。
@@ -209,6 +210,30 @@
    - **违反会怎样**:D59 `stop.spec` 首跑红 2 例。① roles 关闭时传 `role`,以为会走到 `targetOf` 的 `role is not available`,实际先被 schema 拒成 `ToolArgsError`(role-less schema 不含 `role` 且 `chatId` 必填);② 后台模式用带 `agent` 的调用上下文,`jobs.start` 抛 `background job ownership requires the agent registry`。
    - **根因**:`@deepseek-ai/dsh-tools` 的 `defineTool` 把 `execute` 包了一层 `validateJsonSchemaValue`,违规直接抛 `ToolArgsError`,工具自己的参数解析根本不会执行;`dsh-jobs-local` 对带 `owner` 的 job 要解析属主,只装 `LocalJobRegistry` 不装 `AgentRegistry` 时必抛。
    - **现在靠什么防**:要断言工具自己的参数报错,参数须先满足 schema;只装 jobs 注册表的夹具一律无头调用(不传 `agent`,同 `tests/jobs.spec.ts` 的 `exec()`),要测属主就按 `jobsHost({ agents: true })` 装注册表。证据:`tests/stop.spec.ts`、`node_modules/@deepseek-ai/dsh-tools/lib/index.js` 的 `defineTool`、D59。
+
+14. **客户端模块顶层不要读取官方组件的导出(比如 `const ICON = <IconX />`):别的测试文件对 primitives 的替身没有这个导出,整个套件会在加载时失败**。
+   - **违反会怎样**:D63 初版 `tool-view.tsx` 在模块顶层建了两个图标元素。它被 `src/client/index.ts` 引入,于是所有加载客户端入口的套件(`client.spec.tsx`、`live-gateway-consumer.spec.ts`)都在导入阶段报 `No "IconSendOutlineRegular" export is defined on the "@deepseek-ai/dsh-client-ui-primitives" mock`,一例都没跑(`Tests  no tests`);新文件自己的测试有完整替身,照样全绿。
+   - **根因**:vitest 的 `vi.mock` 工厂返回的对象只含列出的导出,访问没列出的导出会直接抛错。模块顶层的 JSX 在 import 时就访问了。
+   - **现在靠什么防**:需要引用稳定的官方节点(给 `memo` 组件当 props)时,首次渲染再建、之后缓存(`tool-view.tsx` 的 `cardIcons()`);新增客户端模块被入口引入时,先跑一次加载入口的套件。
+   - **证据**:D63、`src/client/tool-view.tsx`、本次 `client` / `live-gateway-consumer` 首跑输出。
+
+15. **凡改动交互展开态、排版字阶、滚动条或官方原语组合的 UI，绝不能只凭 jsdom 单测放行——必须在真实浏览器按侧栏真实宽度点开截图并量算计算样式与横滚溢出**。
+    - **违反会怎样**:1.4.0 重做工具卡 `IN / OUT` 展开态时，只跑了 jsdom 属性断言（测 `maxHeight: 150px` 与顺序），从未在真实浏览器里点开过工具卡。结果真机点开 `Find files mentioning kwork-sbx` 暴露四个一眼可见的渲染缺陷：① 裸 `CommandText` 默认 `white-space: pre` 拖出灰色横滚条；② 标签、命令、`JsonTree`、纯文本 `DetailMarkdown` 四套字体混排；③ `JsonTree` 渲染出 Chrome DevTools 紫键红值（`--dsw-alias-json-tree-property: #881391` / `-string: #c41a16`），与 DSH `ToolRow` 完全违和；④ 折叠行、裸命令区与 `rawInput` 重复展示同一条命令。jsdom 里官方原语全是空壳 mock，这四个问题在单测里一个都看不出来。
+    - **根因**:jsdom 没有真实布局引擎，测试里还 mock 掉了 `@deepseek-ai/dsh-client-ui-primitives` 与 DSH `design-platform.css` / `scrollbar.css`，原语的默认 CSS（如 `CommandText` 的 `pre`、`JsonTree` 的配色、`MarkdownText` 的 14px 正文字阶）与滚动条外观全部被屏蔽。
+    - **现在靠什么防**:凡修改点击展开态、浮层、卡片排版或引入/组合官方原语的 UI 改动，合并前必须用真实 `ui-primitives` + DSH `design-platform.css` / `scrollbar.css` 在真实浏览器（`ego-browser`，416px 侧栏宽）中渲染目标交互态，采集 `scrollWidth > clientWidth` 横滚溢出与各元素计算字号/行高/字体，并用读图工具肉眼检查截图后方可提交（D84 起作为永久验收规矩）。
+    - **证据**:D84、`src/client/turn-blocks.tsx`、`src/client/panel-chrome.tsx`、DSH `ToolRow.tsx` / `ToolRow.module.css` / `design-platform.css:243-249`。
+
+16. **官方 primitive 的 CSS module 样式 jsdom 读不到，且 jsdom（`cssstyle`）会把内联 `border: 'none'` 错序列化为 `border: medium` / `borderWidth: medium`——jsdom 断言只验 `variant`/`data-*` 属性与确定保留的内联意图，视觉呈现靠真机截图**。
+    - **违反会怎样**:D86 在 `tests/d86-settings-nav.spec.tsx` 里对 `<Button variant="ghost" style={{ border: 'none', boxShadow: 'none' }}>` 断言 `style.border` 或 `style.borderWidth` 为 `none`/`0px`，jsdom 一律读出 `'medium'`，造成连续猜测（误判为 CSS module 缺失导致退回 UA 默认值或误以为其中一个按钮是自绘的）并堆出重复断言。
+    - **根因**:两层独立原因：① `@deepseek-ai/dsh-client-ui-primitives` 的真实 `Button`（`lib/index.js:1399-1410`）通过 CSS module 类名（`clsx(css.button, css[variant], css[size], className)`）挂无框与变体样式并透传 `...rest`，jsdom 既不加载 CSS module 且单测通常会 mock 原语；② 即使内联 `style={{ border: 'none' }}` 确实生效，jsdom 底层 `cssstyle` 也会按 CSS 初始值把 `border: none` 展开成 `{ borderWidth: 'medium', borderStyle: 'none' }`，并在序列化 `style.border` / `getAttribute('style')` 时丢弃 `none` 只吐出 `'medium'`（仅 `style.borderStyle === 'none'` 保留），而真实 Chromium 在 `border-style: none` 下会把计算 `borderTopWidth` 折算为 `0px`。
+    - **现在靠什么防**:jsdom 单测对官方原语只断言语义属性（如 mock 透出的 `data-variant="ghost"`）与 jsdom 确定保留的内联意图（`style.borderStyle === 'none'`、`style.boxShadow === 'none'`），绝不对 `style.border` / `style.borderWidth` 或 CSS module 计算样式下断言；最终视觉效果统一由真机浏览器截图（第 15 条，如 D86 `04-monitor-ghost-header.png` 实测 `borderTopWidth: 0px`）把关。
+    - **证据**:D86、`node_modules/@deepseek-ai/dsh-client-ui-primitives/lib/index.js:1399-1410`、`tests/d86-settings-nav.spec.tsx`、jsdom 最小复现 `b.style.border = 'none'` → `{ attr: 'border: medium;', border: 'medium', borderWidth: 'medium', borderStyle: 'none' }`。
+
+17. **入口与引导类 UI 必须连同宿主周边壳层与失败/慢路径一起设计，绝不只画「全部就绪的快乐路径」**。
+    - **违反会怎样**:D89 交付顶栏直聊后经独立 UX 审阅（D93）暴露四类本该在设计期就想到的体验盲区：① `ChatsPanel` 顶栏放裸 `+` 图标，正上方紧邻 DSH 自己的页签条 `+` 按钮，两个 `+` 上下撞形；② 引导卡「直接发起 ACP 会话」主点击前不展示默认后端是谁，缓存已知默认后端未就绪时仍硬启动必败会话；③ 下拉菜单静默过滤掉未登录/待配置后端，用户以为插件没发现已装的 CLI，且报错或全未就绪时没有跳转「后端状态」的下一步；④ 「直聊」两字徽标缺少悬停解释，角色首次引导（跑一整轮模型初始化）却与普通进程启动共用「正在创建对话…」，长时间无反馈；「更多」菜单进入的起始页签失败后只能重试同一默认后端，不能换后端。
+    - **根因**:设计 D89 时把注意力全放在「能否零主会话发消息」的主链路上，复刻 `TerminalGuide` 时直接借用了最简 `+` 图标与「只列 ready」过滤，没有把组件放进 DSH 真实侧栏壳层审视相邻图标，也没有逐条走查「未登录 / 默认不可用 / 角色首轮很慢 / 首次见到新术语」四类非快乐路径。
+    - **现在靠什么防**:① 新增任何顶栏按钮前，先对照宿主真实页签条/工具栏相邻图标，避免裸 `+` / 裸 `×` 撞形（D93 改为与引导卡一致的对话+加号图形 `DirectChatGlyph`）；② 下拉菜单对不可用后端改为**禁用态保留并附 3 字原因**（需登录/待配置/未验证/不可用），报错与全未就绪态必须带「查看后端状态」跳转；③ 一键直开卡在遵守零空转轮询的前提下经被动缓存读（`getSnapshot()`，不订阅）标出默认后端名，默认未就绪时改弹菜单；④ 首次引入的新概念短徽标必配解释性 `title`，需要跑模型轮次的慢启动独立文案并附计时。
+    - **证据**:D89、D93（`/tmp/acp-ext-design/D93-UX-NOTES.md`）、`src/client/DirectChatLauncher.tsx`、`src/client/locales.ts`。
 
 ## 五、并行开发与合并
 
@@ -259,6 +284,8 @@
 ---
 
 ## 六、发布
+
+**npm publish --provenance 报 `TLOG_CREATE_ENTRY_ERROR`（409）**（2026-12-08，v1.5.2 run attempt 1）：Sigstore 透明日志首次写入偶发 409，npm 上没有半成品、tag 不能挪。**违反会怎样**：当成真失败去改版本号或挪 tag，会制造一个永不发布的 tag。**手法**：`rerun-failed-jobs` 同一个 run——同 commit 同 shasum，attempt 2 过了。`release.mjs npm` 步已自动识别该错误并 rerun 一次。
 
 > 确定性发版步骤全部固化在 `scripts/release.mjs` 的八道门槛(`token` → `preflight` → `ci` → `skipped` → `tag` → `npm` → `verify` → `index`),红了就停、绝不重跑或挪 tag。**完整事故记录与发版前人工判断清单见用户级 skill `release-dsh-plugin`（`~/.agents/skills/release-dsh-plugin/SKILL.md`）**,此处只列六条脚本已堵死的硬坑:
 
@@ -383,6 +410,12 @@
    - **现在靠什么防**:`TurnBlocks` 的 `useStableBlocks` 在收帧处按块身份结构比较、交回上一帧对象;块视图 `memo` 用默认浅比较;官方 `memo` 组件的节点类 props 用 `useMemo` / 模块常量。测试每帧先 `JSON.parse(JSON.stringify(...))` 模拟 Gateway,再数 `DisclosureRow` 替身的渲染次数(`tests/client.spec.tsx` D62 例:修前 800、修后 20),三组变异(去 memo / 去客户端对齐 / 宿主全复制)各自变红。凡是跨 Remote 的数据驱动 memo,先确认引用在哪一侧还活着。
    - **证据**:D62、`src/client/turn-blocks.tsx`(`useStableBlocks`、各视图 `memo`)、`src/turn-events.ts`(`snapshot()` 的副本复用)、`/tmp/d62-probe/d62-transport-probe.spec.ts`、官方 `DisclosureRow` 为 `memo`(`dsh-client-ui-primitives/lib/index.js:1088`)。
 
+6. **定上限先量数据,别拍个数;先降级(省略内容、留头),再丢弃;并把丢了什么告诉用户**。
+   - **违反会怎样**:D58 拍的「每轮只留 64 个工具块」在 25 秒的读文件任务里就撞上,最早的调用整块消失,界面只给一句「部分过程未保留」,用户以为存盘失败。更大的口子在落盘:真实日志 80 轮里 60 轮被截,单轮最多只剩 35 个工具块,因为 128 KiB 一行是整块丢弃。
+   - **根因**:按个数限会把大小差两个数量级的块(头 0.4K,正文 0.2K–48K)当成一样;整块丢弃让「做过什么」和「做的细节」一起没了,而用户通常只需要前者。
+   - **现在靠什么防**:内存按正文字节预算,先省略最旧调用的输出、留头和短输入,再丢块;落盘同一顺序;计数(`blocksOmitted`)随快照、帧、记录一起走,轮次头部按计数说话(D75)。改上限前先用 `/tmp/d75-measure.mjs` 这类脚本读真实日志量分布,把推算写进常量注释。
+   - **证据**:D75、`src/turn-events.ts`(`BODY_BUDGET_CHARS`、`elidedTool`、`rebudget`)、`src/turn-log.ts`(`elideToFit`)、真实日志统计。
+
 ---
 
 ## 附:事故年表
@@ -420,3 +453,8 @@
 - **2026-12-02｜两次凭印象写 ID/产物路径规则翻车**:① 未核对宿主真实 `session-<uuid>` 格式,截前 8 位会全变 `session-`,0.8.3 改由 `shortOwner` 剥离前缀再取 8 位并用宿主同形 ID 锁住回归(提交 `e7c8a14`);② 凭印象把单文件打包产物 `lib/client.js` 写成 `lib/client/` 目录。教训:先看真实 ID 与 `ls lib/` 产物,再写规则。
 - **2026-12-04｜D59 新套件首跑 2 例夹具错**:直接调 `execute` 仍过 schema 校验、带 `agent` 的后台 send 需要 agent 注册表,修正夹具后由变异组还原跑复验(D59,见第四节第 13 条)。
 - **2026-12-04｜在途流式 Renderer 156.7%**:时间线零 `memo` 且帧经 Gateway 以 JSON 到达、每帧全新对象;只修宿主快照引用无效,改为客户端收帧处按块身份对齐 + 视图 `memo`,40 块 × 20 帧渲染 800 → 20(D62,见第八节第 5 条)。
+- **2026-12-04｜新客户端模块顶层读图标,两个入口套件加载即失败**:D63 `tool-view.tsx` 顶层 `<IconSendOutlineRegular />` 让缺该导出的 primitives 替身在导入时抛错,改为首次渲染才建(D63,见第四节第 14 条)。
+- **2026-12-07｜workflow.spec 全量偶发红,根因是 mock 会话表非原子写**:兄弟进程启动时读到被截断的空表、在 initialize 前退出;时间放大探针 100% 复现,改为临时文件 + 改名后消失(D68,见第四节第 3 条补记)。
+- **2026-12-08｜「部分过程未保留」:64 个工具块的上限 25 秒就满,落盘 75% 的轮被截**:改为按正文字节预算先省略输出、再丢块,落盘同序,提示按计数放在轮次头部(D75,见第八节第 6 条)。
+- **2026-12-08｜1.4.0 工具卡展开态仅凭 jsdom 放行致四类渲染失调**:未在真实浏览器点开工具卡验收,导致裸 `CommandText` 横滚、紫红 `JsonTree`、14px 正文输出与命令重复一并上线;1.4.4 对齐 DSH `ToolRow`（执行类统一单张换行 `TerminalBlock`、通用卡单字阶两列 `.ioCard` 配内缩滚动条）并经 `ego-browser` 416px 实机截图验收,确立「交互展开态 UI 改动必真机截图验收」永久规矩(D84,见第四节第 15 条)。
+- **2026-12-09｜D89 顶栏直聊独立审计暴露生命周期与非快乐路径 UX 盲区**:kiro 审计查出直聊标记内存态重启丢失、无工作区回落 `process.cwd()`、设置变更中拒发漏判、引导卡关着也轮询 115 次、起始页签重挂载双启动 5 项实现/CPU 缺陷并先行修净;UX 自省分诊 10 条建议后落地 8 项（顶栏图标去撞形、被动缓存标默认后端、未就绪后端灰显附原因、报错/空菜单跳后端状态、角色引导计时、起始页签换后端、「直聊」徽标 `title`、关闭态显式说明）并驳回 2 项,沉淀「入口 UI 必同审宿主邻近图标与非快乐路径」(D93,见第四节第 17 条)。

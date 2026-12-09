@@ -14,5 +14,5 @@
     "verbatimModuleSyntax": true,
     "isolatedModules": true
   },
-  "include": ["src/client/**/*", "tests/client.spec.tsx"]
+  "include": ["src/client/**/*", "tests/client.spec.tsx", "tests/tool-view.spec.tsx"]
 }

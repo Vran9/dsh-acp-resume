@@ -106,11 +106,14 @@ describe('acp_chat_steer', () => {
     release()
     // Steering neither settled nor disturbed the turn.
     expect(await sending).toEqual({ text: 'final answer' })
-    // A steer is not a turn: the turn log holds the one turn and no trace of the steers (D18).
+    // D18 (2026-12-08 revision, D85): a steer is not a separate turn, so the log still holds one turn
+    // entry, with accepted steers recorded in order inside its narrative `blocks`.
     const logged = pool.turnEntries(chatId as string)
     expect(logged).toHaveLength(1)
     expect(logged[0]).toMatchObject({ kind: 'turn', message: 'long task', output: 'final answer', stopReason: 'completed' })
-    expect(JSON.stringify(logged)).not.toMatch(/prefer small commits|run the linter/)
+    const turn = logged[0] as Extract<(typeof logged)[number], { kind: 'turn' }>
+    const steerBlocks = (turn.blocks ?? []).filter(block => block.kind === 'steer')
+    expect(steerBlocks.map(block => block.text)).toEqual(['prefer small commits', 'and run the linter'])
   })
 
   it('fails with a clear degrade message when the agent lacks _session/steer, and the turn is untouched', async () => {

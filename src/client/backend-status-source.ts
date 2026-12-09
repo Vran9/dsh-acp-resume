@@ -5,7 +5,7 @@
  */
 
 import type { BackendStatusSnapshot } from '../backend-status.ts'
-import { POLL_INTERVAL_MS, type PanelRpc } from './chats-source.ts'
+import { IDLE_POLL_INTERVAL_MS, POLL_INTERVAL_MS, QUIET_POLLS_BEFORE_BACKOFF, type PanelRpc } from './chats-source.ts'
 import type { BackendStatusSourceFace, BackendStatusView } from './face.ts'
 
 function isSnapshot(value: unknown): value is BackendStatusSnapshot {
@@ -34,16 +34,24 @@ function isSnapshot(value: unknown): value is BackendStatusSnapshot {
       && (row.reason === undefined || typeof row.reason === 'string'))
 }
 
-/** One observable per Client connection, shared across session-scoped sidebar mounts. */
+/** One observable per Client connection, shared across session-scoped sidebar mounts (D21/D77 idle backoff). */
 export class BackendStatusSource implements BackendStatusSourceFace {
   private view: BackendStatusView = { status: 'loading', checking: false }
   private readonly listeners = new Set<() => void>()
   private timer: ReturnType<typeof setInterval> | undefined
   private activeRead: symbol | undefined
   private disposed = false
+  private quietPolls = 0
+  private currentInterval: number
 
-  /** @param rpc - Connection RPC caller; `intervalMs` is the snapshot poll period. */
-  constructor(private readonly rpc: PanelRpc, private readonly intervalMs: number = POLL_INTERVAL_MS) {}
+  /** @param rpc - Connection RPC caller; `intervalMs` is the fast poll period; `idleIntervalMs` is the backed-off idle period. */
+  constructor(
+    private readonly rpc: PanelRpc,
+    private readonly intervalMs: number = POLL_INTERVAL_MS,
+    private readonly idleIntervalMs: number = IDLE_POLL_INTERVAL_MS,
+  ) {
+    this.currentInterval = intervalMs
+  }
 
   readonly getSnapshot = (): BackendStatusView => this.view
 
@@ -51,8 +59,9 @@ export class BackendStatusSource implements BackendStatusSourceFace {
     if (this.disposed) return () => {}
     this.listeners.add(listener)
     if (this.listeners.size === 1 && this.timer === undefined) {
+      this.quietPolls = 0
       void this.read()
-      this.timer = setInterval(() => { void this.read() }, this.intervalMs)
+      this.arm(this.intervalMs)
     }
     return () => {
       if (!this.listeners.delete(listener) || this.listeners.size > 0) return
@@ -65,6 +74,8 @@ export class BackendStatusSource implements BackendStatusSourceFace {
     if (this.disposed || this.view.checking || this.view.data?.checking || this.view.status === 'unavailable') return
     // A read started before the check must not overwrite the check's newer answer.
     this.activeRead = undefined
+    this.quietPolls = 0
+    if (this.listeners.size > 0 && this.currentInterval !== this.intervalMs) this.arm(this.intervalMs)
     this.publish({ ...this.view, checking: true, checkFailed: false, checkCompleted: false })
     try {
       const result = await this.rpc.call('/api', 'acpResume/checkBackends', { args: {} })
@@ -105,17 +116,40 @@ export class BackendStatusSource implements BackendStatusSourceFace {
     }
   }
 
+  private arm(intervalMs: number): void {
+    this.currentInterval = intervalMs
+    clearInterval(this.timer)
+    this.timer = setInterval(() => { void this.read() }, intervalMs)
+  }
+
   private stopPolling(): void {
     clearInterval(this.timer)
     this.timer = undefined
     this.activeRead = undefined
+    this.currentInterval = this.intervalMs
+    this.quietPolls = 0
   }
 
   private publish(next: BackendStatusView): void {
     if (this.disposed) return
     const was = this.view
-    if (was.status === next.status && was.checking === next.checking && was.checkFailed === next.checkFailed && was.checkCompleted === next.checkCompleted
-      && JSON.stringify(was.data) === JSON.stringify(next.data)) return
+    const unchanged = was.status === next.status && was.checking === next.checking && was.checkFailed === next.checkFailed && was.checkCompleted === next.checkCompleted
+      && JSON.stringify(was.data) === JSON.stringify(next.data)
+    const busy = next.checking || next.data?.checking === true || next.status === 'loading'
+    if (unchanged) {
+      if (busy) {
+        this.quietPolls = 0
+        if (this.listeners.size > 0 && this.currentInterval !== this.intervalMs) this.arm(this.intervalMs)
+        return
+      }
+      this.quietPolls += 1
+      if (this.listeners.size > 0 && this.quietPolls >= QUIET_POLLS_BEFORE_BACKOFF && this.currentInterval !== this.idleIntervalMs) {
+        this.arm(this.idleIntervalMs)
+      }
+      return
+    }
+    this.quietPolls = 0
+    if (this.listeners.size > 0 && this.currentInterval !== this.intervalMs) this.arm(this.intervalMs)
     this.view = next
     for (const listener of [...this.listeners]) listener()
   }

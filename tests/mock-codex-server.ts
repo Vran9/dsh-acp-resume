@@ -22,7 +22,13 @@
  * - `MOCK_CODEX_APPROVAL` — `command` | `file` | `permissions`: before the answer, send the matching
  *                          `item/<kind>/requestApproval` request and apply the decision. `accept` runs on;
  *                          `decline` runs on with the item declined; `cancel` ends the turn `interrupted`.
- * - `MOCK_CODEX_APPROVAL_FILE` — every received approval decision is appended as `decision <value>`.
+ *                          `permissions` follows Codex 0.170.0 (D92): the request carries the requested
+ *                          profile (`permissions: { network: { enabled: true }, fileSystem: null }`), the
+ *                          reply must be `{ permissions, scope }`, a reply without `permissions` is a
+ *                          deserialization error that grants nothing, and the turn runs on either way.
+ * - `MOCK_CODEX_APPROVAL_FILE` — every received approval decision is appended as `decision <value>`;
+ *                          a permissions reply as `grant <permissions JSON> <scope>` or
+ *                          `error failed to deserialize PermissionsRequestApprovalResponse: missing field \`permissions\``.
  * - `MOCK_CODEX_START_REPLY_DELAY_MS` — delay the `turn/start` reply this long (the turn itself starts at once).
  * - `MOCK_CODEX_STEER_UNSUPPORTED` — if `1`, `turn/steer` answers -32601 Method not found.
  * - `MOCK_STEER_FILE`    — every accepted `turn/steer` appends `steer <threadId> <text>`.
@@ -42,7 +48,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { createInterface } from 'node:readline'
 
 type Json = Record<string, unknown>
@@ -57,7 +63,13 @@ const loadStore = (): void => {
   if (STORE === undefined || !existsSync(STORE)) return
   for (const [id, record] of Object.entries(JSON.parse(readFileSync(STORE, 'utf8')) as Record<string, ThreadRecord>)) threads.set(id, record)
 }
-const saveStore = (): void => { if (STORE !== undefined) writeFileSync(STORE, JSON.stringify(Object.fromEntries(threads))) }
+/** Temp file + rename (D68): a sibling process reading the store never sees it truncated mid-write. */
+const saveStore = (): void => {
+  if (STORE === undefined) return
+  const tmp = `${STORE}.${process.pid}.tmp`
+  writeFileSync(tmp, JSON.stringify(Object.fromEntries(threads)))
+  renameSync(tmp, STORE)
+}
 
 const send = (message: Json): void => { process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`) }
 const reply = (id: unknown, result: unknown): void => send({ id, result })
@@ -119,6 +131,8 @@ const APPROVAL_METHODS: Record<string, string> = {
   permissions: 'item/permissions/requestApproval',
 }
 
+const ELICITATION_MODES = new Set(['elicitation', 'elicitation-enum', 'elicitation-url', 'elicitation-text'])
+
 const runTurn = async (turn: ActiveTurn, prompt: string, record: ThreadRecord): Promise<void> => {
   notify('turn/started', { threadId: turn.threadId, turn: { id: turn.turnId, status: 'inProgress' } })
   userMessage(turn, prompt)
@@ -130,7 +144,29 @@ const runTurn = async (turn: ActiveTurn, prompt: string, record: ThreadRecord): 
 
   const approval = env['MOCK_CODEX_APPROVAL']
   const approvalMethod = approval === undefined ? undefined : APPROVAL_METHODS[approval]
-  if (approvalMethod !== undefined) {
+  if (approval === 'permissions') {
+    // Codex 0.170.0 `PermissionsRequestApprovalParams` / `PermissionsRequestApprovalResponse` (D92, real wire capture).
+    const answer = await askClient('item/permissions/requestApproval', {
+      threadId: turn.threadId,
+      turnId: turn.turnId,
+      itemId: `exec-${++itemSeq}`,
+      environmentId: 'local',
+      startedAtMs: Date.now(),
+      cwd: record.cwd,
+      reason: 'mock needs network',
+      permissions: { network: { enabled: true }, fileSystem: null },
+    })
+    const result = (answer['result'] ?? {}) as Json
+    const permissions = result['permissions']
+    const scope = result['scope']
+    if (typeof permissions !== 'object' || permissions === null || Array.isArray(permissions)) {
+      log(env['MOCK_CODEX_APPROVAL_FILE'], 'error failed to deserialize PermissionsRequestApprovalResponse: missing field `permissions`')
+    } else if (scope !== 'turn' && scope !== 'session') {
+      log(env['MOCK_CODEX_APPROVAL_FILE'], 'error failed to deserialize PermissionsRequestApprovalResponse: missing field `scope`')
+    } else {
+      log(env['MOCK_CODEX_APPROVAL_FILE'], `grant ${JSON.stringify(permissions)} ${scope}`)
+    }
+  } else if (approvalMethod !== undefined) {
     const itemId = `item-${++itemSeq}`
     const answer = await askClient(approvalMethod, {
       threadId: turn.threadId,
@@ -143,6 +179,64 @@ const runTurn = async (turn: ActiveTurn, prompt: string, record: ThreadRecord): 
     const decision = typeof result['decision'] === 'string' ? result['decision'] : 'none'
     log(env['MOCK_CODEX_APPROVAL_FILE'], `decision ${decision}`)
     if (decision === 'cancel' || decision === 'none') return finishTurn(turn, 'interrupted')
+  } else if (approval !== undefined && ELICITATION_MODES.has(approval)) {
+    const params: Json = approval === 'elicitation'
+      ? {
+          threadId: turn.threadId,
+          turnId: turn.turnId,
+          serverName: 'computer-use',
+          mode: 'form',
+          message: 'Allow computer-use to control Notes?',
+          requestedSchema: { type: 'object', properties: {} },
+          _meta: { codex_approval_kind: 'mcp_tool_call', tool_title: 'Control Notes' },
+        }
+      : approval === 'elicitation-enum'
+        ? {
+            threadId: turn.threadId,
+            turnId: turn.turnId,
+            serverName: 'dsh_cua',
+            mode: 'form',
+            message: 'Allow computer use to control Notes?',
+            requestedSchema: {
+              type: 'object',
+              properties: { decision: { type: 'string', title: 'Decision', enum: ['Allow for this session', 'Deny', 'Always allow'] } },
+              required: ['decision'],
+            },
+            _meta: null,
+          }
+        : approval === 'elicitation-url'
+          ? {
+              threadId: turn.threadId,
+              turnId: turn.turnId,
+              serverName: 'oauth-mcp',
+              mode: 'url',
+              message: 'Complete sign-in in your browser.',
+              url: 'https://example.com/oauth/consent',
+              elicitationId: 'elicit-url-1',
+              _meta: null,
+            }
+          : {
+              threadId: turn.threadId,
+              turnId: turn.turnId,
+              serverName: 'custom-mcp',
+              mode: 'form',
+              message: 'Enter your API token',
+              requestedSchema: {
+                type: 'object',
+                properties: { apiKey: { type: 'string', title: 'API Key' } },
+                required: ['apiKey'],
+              },
+              _meta: null,
+            }
+    const answer = await askClient('mcpServer/elicitation/request', params)
+    if (answer['error'] !== undefined) {
+      log(env['MOCK_CODEX_APPROVAL_FILE'], `error ${JSON.stringify(answer['error'])}`)
+      return finishTurn(turn, 'interrupted')
+    }
+    const result = (answer['result'] ?? {}) as Json
+    log(env['MOCK_CODEX_APPROVAL_FILE'], `elicitation ${JSON.stringify(result)}`)
+    const action = typeof result['action'] === 'string' ? result['action'] : 'none'
+    if (action === 'cancel' || action === 'none') return finishTurn(turn, 'interrupted')
   }
   if (turn.interrupted) return finishTurn(turn, 'interrupted')
 

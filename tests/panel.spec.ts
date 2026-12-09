@@ -105,8 +105,8 @@ describe('AcpResumePanelService', () => {
     expect(panel.typertRemote.namespace).toBe('acpResume')
     expect(remoteMethods(panel).map(m => m.exportName ?? m.method).sort()).toEqual([
       'backends', 'cancelWorkflow', 'chatOptions', 'checkBackends', 'close', 'deliveries', 'list',
-      'presetStatus', 'purge', 'restoreDispatcher', 'resumeWorkflow', 'retryDelivery', 'setChatEffort', 'setChatModel',
-      'setTeam', 'sinks', 'teamConfig', 'teamRoles', 'teamState', 'testSink', 'turn', 'turns', 'usage', 'watch',
+      'presetStatus', 'purge', 'restoreDispatcher', 'resumeWorkflow', 'retryDelivery', 'send', 'setChatEffort', 'setChatModel',
+      'setTeam', 'sinks', 'start', 'steer', 'teamConfig', 'teamRoles', 'teamState', 'testSink', 'turn', 'turns', 'usage', 'watch',
       'watchEvents', 'workflowOutput', 'workflowRun', 'workflows',
     ])
   })

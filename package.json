@@ -1,6 +1,6 @@
 {
   "name": "dsh-acp-resume",
-  "version": "1.0.2",
+  "version": "1.9.0",
   "description": "Resumable ACP subagent backend for DeepSeek Harness: keeps a persistent chat with an external ACP agent and reconnects via session/load. Tested with kiro-cli, agy, and Codex.",
   "type": "module",
   "main": "lib/index.js",
@@ -49,6 +49,7 @@
     "typecheck:client": "tsc -p tsconfig.client.json",
     "docs:compatibility": "node scripts/backend-compatibility.mjs --write",
     "check:compatibility": "node scripts/backend-compatibility.mjs",
+    "check:client-style": "node scripts/check-client-style.mjs",
     "release:preflight": "node scripts/release.mjs preflight",
     "release:ci": "node scripts/release.mjs ci",
     "release:skipped": "node scripts/release.mjs skipped",
@@ -58,7 +59,7 @@
     "release:index": "node scripts/release.mjs index",
     "release:releases": "node scripts/release.mjs releases",
     "release:token": "node scripts/release.mjs token",
-    "prepack": "node scripts/backend-compatibility.mjs && rm -rf lib && tsc -p tsconfig.json && tsdown",
+    "prepack": "node scripts/backend-compatibility.mjs && node scripts/check-client-style.mjs && rm -rf lib && tsc -p tsconfig.json && tsdown",
     "test": "vitest run"
   },
   "dependencies": {

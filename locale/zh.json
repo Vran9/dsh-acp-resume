@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "可续聊 ACP 子代理",
-    "description": "与外部 ACP agent 保持持久会话,进程退出后经 session/load 重连续聊。已在 kiro-cli、agy、Codex 三引擎上实测;设置 command 可指向其他 ACP agent。",
+    "description": "让 DSH 与外部 ACP agent 保持可续聊的持久会话，内置 Dispatcher 派工模式、多团队工作流、侧栏编辑器级查看器与全宽监控台。已在 kiro-cli、agy、Codex 实测，支持配置其他 ACP CLI。",
     "detail": "docs/detail.zh.md"
   }
 }

@@ -10,6 +10,7 @@ import { readSessionChoices } from '../src/acp-reported-settings.ts'
  * @module dsh-acp-resume/tests/connection.spec
  */
 
+import { spawnSync } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -21,6 +22,7 @@ import { Context } from '@deepseek-ai/cordis'
 import UserQuestionService from '@deepseek-ai/dsh-user-questions'
 import { AcpConnectionError, AcpSteerUnsupportedError, isLoadSessionMissing, normalizeInboundMessage, openAcpAdmin, openAcpConnection, validateSessionUpdate, type AcpConnection, type AcpSessionSpec } from '../src/connection.ts'
 import { userQuestionPermissionResolver } from '../src/permission-request.ts'
+import { ACP_CLIENT_INFO } from '../src/client-info.ts'
 import { DEFAULT_DISPOSE_EOF_GRACE_MS, DEFAULT_DISPOSE_GRACE_MS } from '../src/run.ts'
 import { nodeSpawn } from './helpers/node-spawn.ts'
 
@@ -159,7 +161,7 @@ describe('prompt-handoff steer (D51)', () => {
     await until(() => existsSync(ready), 'initial prompt in flight')
 
     const ack = await conn.steer('switch now')
-    expect(ack).toEqual({ queued: true })
+    expect(ack).toEqual({ queued: true, queue: 'steering' })
     // Must still be in flight: P1's immediate end_turn was ignored and turn has not settled yet.
     await new Promise(r => setTimeout(r, 40))
     expect(settlements).toBe(0)
@@ -233,7 +235,7 @@ describe('prompt-handoff steer (D51)', () => {
     const turnPromise = conn.prompt(ask('initial'), ac.signal)
     await until(() => existsSync(ready), 'initial prompt in flight')
 
-    expect(await conn.steer('mid-turn')).toEqual({ queued: true })
+    expect(await conn.steer('mid-turn')).toEqual({ queued: true, queue: 'steering' })
     ac.abort()
     const result = await turnPromise
     expect(result.stopReason).toBe('aborted')
@@ -265,9 +267,9 @@ describe('prompt-handoff steer (D51)', () => {
     })
     await until(() => existsSync(ready), 'initial prompt in flight')
 
-    expect(await conn.steer('first')).toEqual({ queued: true })
-    expect(await conn.steer('second')).toEqual({ queued: true })
-    expect(await conn.steer('third')).toEqual({ queued: true })
+    expect(await conn.steer('first')).toEqual({ queued: true, queue: 'steering' })
+    expect(await conn.steer('second')).toEqual({ queued: true, queue: 'steering' })
+    expect(await conn.steer('third')).toEqual({ queued: true, queue: 'steering' })
     expect(settlements).toBe(0)
 
     rmSync(hold)
@@ -984,7 +986,7 @@ describe('D58 structured turn events (onEvent)', () => {
       { kind: 'tool_call', seq: 2, toolCallId: 't1', status: 'in_progress', title: 'Screenshot', toolKind: 'read',
         content: [{ type: 'content', block: { type: 'image', mimeType: 'image/png', data: 'iVBORw0KGgo=' } }] },
       { kind: 'tool_update', seq: 3, toolCallId: 't1', patch: { status: 'completed' } },
-      { kind: 'usage', seq: 4, used: 12, size: 100 },
+      { kind: 'usage', seq: 4, usage: { kind: 'tokens', used: 12, size: 100 } },
       { kind: 'text', seq: 5, text: '答复' },
     ])
     expect(order).toEqual(['event:thought', 'event:tool_call', 'event:tool_update', 'event:usage', 'event:text', 'text:答复'])
@@ -1024,6 +1026,85 @@ describe('D58 structured turn events (onEvent)', () => {
     } finally {
       consoleError.mockRestore()
     }
+  })
+  it('parses Kiro _meta.kiro context_usage over session_info_update and preserves out-of-turn summarizationThreshold (D87)', async () => {
+    const newSessionUpdate = {
+      sessionUpdate: 'session_info_update',
+      _meta: { kiro: { kind: 'context_usage', contextUsage: { usagePercentage: 0.9, summarizationThreshold: 80 }, usagePercentage: 0.9, summarizationThreshold: 80 } },
+    }
+    const inTurnUpdates = [
+      {
+        sessionUpdate: 'session_info_update',
+        _meta: { kiro: { kind: 'context_usage', contextUsage: { usagePercentage: 1.3926 }, usagePercentage: 1.3926 } },
+      },
+      {
+        sessionUpdate: 'session_info_update',
+        title: 'Kiro 会话',
+        _meta: { kiro: { kind: 'other_meta', usagePercentage: 99 } },
+      },
+    ]
+    expect(validateSessionUpdate({ method: 'session/update', params: { sessionId: 's', update: newSessionUpdate } })).toBeUndefined()
+    const { spec } = makeSpec({
+      MOCK_TEXT: 'ok',
+      MOCK_NEW_SESSION_RAW_UPDATE: JSON.stringify(newSessionUpdate),
+      MOCK_RAW_SESSION_UPDATE: JSON.stringify(inTurnUpdates),
+    })
+    const conn = await open(spec)
+    const events: unknown[] = []
+    await conn.prompt(ask('hi'), live(), undefined, undefined, event => { events.push(event) })
+    expect(events).toEqual([
+      { kind: 'usage', seq: 1, usage: { kind: 'percent', usedPercent: 1.3926, threshold: 80 } },
+      { kind: 'info', seq: 2, title: 'Kiro 会话' },
+      { kind: 'text', seq: 3, text: 'ok' },
+    ])
+    expect(conn.sessionTitle).toBe('Kiro 会话')
+  })
+})
+
+describe('clientInfo handshake identity', () => {
+  it('announces name and version on session, admin and probe initialize', async () => {
+    const dir = tempDir('acp-client-info-')
+    const newFile = join(dir, 'new.json')
+    const adminFile = join(dir, 'admin.json')
+    const probeFile = join(dir, 'probe.json')
+
+    const { spec } = makeSpec({ MOCK_CLIENT_INFO_FILE: newFile })
+    await open(spec)
+    expect(JSON.parse(readFileSync(newFile, 'utf8'))).toEqual({ name: 'dsh-acp-resume', version: ACP_CLIENT_INFO.version })
+
+    const { spec: probeSpec } = makeSpec({ MOCK_CLIENT_INFO_FILE: probeFile })
+    await open(probeSpec, { mode: 'probe' })
+    expect(JSON.parse(readFileSync(probeFile, 'utf8'))).toEqual({ name: 'dsh-acp-resume', version: ACP_CLIENT_INFO.version })
+
+    const { spec: adminSpec } = makeSpec({ MOCK_CLIENT_INFO_FILE: adminFile })
+    const admin = await openAcpAdmin(adminSpec, live())
+    try {
+      expect(JSON.parse(readFileSync(adminFile, 'utf8'))).toEqual({ name: 'dsh-acp-resume', version: ACP_CLIENT_INFO.version })
+    } finally {
+      await admin.dispose()
+    }
+  })
+
+  it('opens a session against an agent that refuses a handshake without clientInfo', async () => {
+    // Doubao-style backend: strict validation of the ACP Implementation shape.
+    const { spec } = makeSpec({ MOCK_REQUIRE_CLIENT_INFO: '1' })
+    const conn = await open(spec)
+    expect(conn.remoteSessionId).not.toBe('')
+  })
+
+  it('fails the handshake as initialize/protocol with the JSON-RPC code when no identity is sent', async () => {
+    // Red/green control: the strict mock really does refuse an anonymous
+    // handshake, so the passing case above cannot be the mock being lax. The raw
+    // line is the exact payload the backend used to emit before this change.
+    const env = { ...process.env, MOCK_REQUIRE_CLIENT_INFO: '1' }
+    const reply = spawnSync(process.execPath, [mockServer], {
+      input: `${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {} } })}\n`,
+      env,
+      encoding: 'utf8',
+      timeout: 15_000,
+    })
+    const error = (JSON.parse(reply.stdout.trim().split('\n')[0] as string) as { error?: { code: number } }).error
+    expect(error?.code).toBe(-32602)
   })
 })
 

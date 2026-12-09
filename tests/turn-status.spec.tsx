@@ -24,6 +24,7 @@ vi.mock('@deepseek-ai/dsh-client-ui-primitives', () => ({
   IconRefreshOutlineRegular: () => <svg data-icon="refresh" aria-hidden="true" />,
   IconSettingsOutlineRegular: () => <svg data-icon="settings" aria-hidden="true" />,
   IconSlidersTwoOutlineRegular: () => <svg data-icon="sliders" aria-hidden="true" />,
+  IconStopFillRegular: () => <svg data-icon="stop" aria-hidden="true" />,
   IconWarningOutlineRegular: () => <svg data-icon="warning" aria-hidden="true" />,
   Input: () => null,
   MarkdownText: ({ text }: { text: string }) => <div data-md="">{text}</div>,
@@ -70,7 +71,20 @@ describe('PlanPanel (D58 Step 4)', () => {
       .toEqual(['done', 'ongoing', 'idle', 'idle'])
 
     const { container } = render(<PlanPanel plan={{ type: 'items', planId: 'p1', entries }} t={tZh} />)
-    expect(container.querySelector('[data-plan-progress]')?.textContent).toBe('1/5')
+    // 1.4.0: starts collapsed to 1 row with zero-omitting counts and active in-progress item snippet.
+    const toggle = container.querySelector('[data-plan-toggle]') as HTMLElement
+    expect(toggle.getAttribute('aria-expanded')).toBe('false')
+    const progress = container.querySelector('[data-plan-progress]') as HTMLElement
+    expect(progress.textContent).not.toContain('·')
+    expect([...progress.querySelectorAll('[data-plan-progress-part]')].map(el => el.textContent)).toEqual(['1 已完成', '1 进行中', '3 待办'])
+    expect(progress.querySelectorAll('[data-plan-progress-sep][data-shimmer-decoration]')).toHaveLength(2)
+    expect(progress.style.fontSize).toBe('var(--dsh-content-font-size-secondary, 13px)')
+    expect(container.querySelector('[data-plan-active]')?.textContent).toBe('中优先级')
+    expect(container.querySelectorAll('[data-plan-entry]')).toHaveLength(0)
+
+    // Clicking toggle expands full ordered list with static StateDot indicators.
+    fireEvent.click(toggle)
+    expect(toggle.getAttribute('aria-expanded')).toBe('true')
     const rows = [...container.querySelectorAll('[data-plan-entry]')]
     expect(rows.map(row => row.textContent)).toEqual([
       '低优先级 A低',
@@ -99,6 +113,8 @@ describe('PlanPanel (D58 Step 4)', () => {
 
     rerender(<PlanPanel plan={{ type: 'markdown', planId: 'p2', content: '1. 读代码\n2. 写测试' }} t={tZh} />)
     expect(container.querySelector('[data-turn-plan]')?.getAttribute('data-plan-type')).toBe('markdown')
+    expect(container.querySelector('[data-plan-markdown]')).toBeNull()
+    fireEvent.click(container.querySelector('[data-plan-toggle]') as HTMLElement)
     // A markdown plan goes through the official Markdown renderer, not a <pre>.
     expect(container.querySelector('[data-plan-markdown] [data-md]')?.textContent).toBe('1. 读代码\n2. 写测试')
     expect(container.querySelector('pre')).toBeNull()
@@ -110,6 +126,23 @@ describe('PlanPanel (D58 Step 4)', () => {
     expect(container.querySelector('[data-turn-plan]')?.getAttribute('data-plan-type')).toBe('file')
     expect(container.textContent).toContain('file:///repo/plan.md')
   })
+
+  it('omits zero-count segments in the collapsed 1-row progress summary (1.4.0)', () => {
+    const { container, rerender } = render(
+      <PlanPanel plan={{ type: 'items', entries: [{ content: '完成步骤', status: 'completed' }] }} t={tZh} />,
+    )
+    expect(container.querySelector('[data-plan-progress]')?.textContent).toBe('1 已完成')
+    expect(container.querySelector('[data-plan-active]')).toBeNull()
+
+    rerender(
+      <PlanPanel plan={{ type: 'items', entries: [{ content: 'Run tests', status: 'in_progress' }, { content: 'Ship', status: 'pending' }] }} t={tEn} />,
+    )
+    const enProgress = container.querySelector('[data-plan-progress]') as HTMLElement
+    expect(enProgress.textContent).not.toContain('·')
+    expect([...enProgress.querySelectorAll('[data-plan-progress-part]')].map(el => el.textContent)).toEqual(['1 in progress', '1 pending'])
+    expect(enProgress.querySelectorAll('[data-plan-progress-sep][data-shimmer-decoration]')).toHaveLength(1)
+    expect(container.querySelector('[data-plan-active]')?.textContent).toBe('Run tests')
+  })
 })
 
 describe('visibility predicates (D58 review #7)', () => {
@@ -117,36 +150,69 @@ describe('visibility predicates (D58 review #7)', () => {
     expect([undefined, { type: 'removed', planId: 'p' }, { type: 'items', entries: [] }, { type: 'markdown', planId: 'p', content: ' ' }, { type: 'file', planId: 'p', uri: '' }]
       .map(plan => planVisible(plan as never))).toEqual([false, false, false, false, false])
     expect(planVisible({ type: 'items', entries: [{ content: 'a' }] })).toBe(true)
-    expect([undefined, { used: 1, size: 0 }, { used: Number.NaN, size: 10 }, { used: 1, size: 10 }].map(usage => usageVisible(usage as never)))
-      .toEqual([false, false, false, true])
+    expect([
+      undefined,
+      { used: 1, size: 0 },
+      { used: Number.NaN, size: 10 },
+      { used: 1, size: 10 },
+      { kind: 'tokens', used: 1, size: 10 },
+      { kind: 'percent', usedPercent: -1 },
+      { kind: 'percent', usedPercent: Number.NaN },
+      { kind: 'percent', usedPercent: 0 },
+      { kind: 'percent', usedPercent: 1.4, threshold: 80 },
+    ].map(usage => usageVisible(usage as never)))
+      .toEqual([false, false, false, true, true, false, false, true, true])
   })
 })
 
-describe('UsageBar (D58 Step 4)', () => {
-  it('displays raw used/size counts, remaining percentage, warning threshold, and cost tooltip without converting units', () => {
+describe('UsageBar (D58 Step 4 / D87)', () => {
+  it('aligns with DSH ContextMeter used-percentage copy, warning tone, and raw counts + cost in title (tokens & legacy)', () => {
     const { container, rerender } = render(
-      <UsageBar usage={{ used: 12_000, size: 200_000, cost: { amount: 0.12, currency: 'USD' } }} t={tZh} />,
+      <UsageBar usage={{ kind: 'tokens', used: 12_000, size: 200_000, cost: { amount: 0.12, currency: 'USD' } }} t={tZh} />,
     )
     const root = container.querySelector('[data-turn-usage]') as HTMLElement
     expect(root).not.toBeNull()
     expect(root.hasAttribute('data-usage-warn')).toBe(false)
-    expect(root.getAttribute('title')).toBe('费用 0.12 USD')
-    expect(container.querySelector('[data-usage-counts]')?.textContent).toBe('12,000 / 200,000')
-    expect(container.querySelector('[data-usage-remaining]')?.textContent).toBe('剩 94%')
-    expect(root.textContent).toContain('上下文')
+    expect(container.querySelector('[data-usage-used]')?.textContent).toBe('上下文已用 6%')
+    expect(container.querySelector('[data-usage-threshold]')).toBeNull()
+    expect(root.getAttribute('title')).toBe('上下文已用 6% · 12,000 / 200,000 · 费用 0.12 USD')
 
-    // Explicit remaining overrides derived remaining; >=85% used triggers warning tone.
-    rerender(<UsageBar usage={{ used: 90_000, size: 100_000, remaining: 8_000 }} t={tEn} />)
+    // Legacy tokens record without `kind`, >=85% used triggers warning tone and English ContextMeter copy.
+    rerender(<UsageBar usage={{ used: 90_000, size: 100_000 }} t={tEn} />)
     const warnRoot = container.querySelector('[data-turn-usage]') as HTMLElement
     expect(warnRoot.hasAttribute('data-usage-warn')).toBe(true)
-    expect(container.querySelector('[data-usage-counts]')?.textContent).toBe('90,000 / 100,000')
-    expect(container.querySelector('[data-usage-remaining]')?.textContent).toBe('8% left')
+    expect(container.querySelector('[data-usage-used]')?.textContent).toBe('90% of context used')
+    expect(warnRoot.getAttribute('title')).toBe('90% of context used · 90,000 / 100,000')
+    expect(container.querySelector('[data-usage-threshold]')).toBeNull()
   })
 
-  it('renders nothing when usage is absent or size is non-positive', () => {
+  it('renders Kiro percent usage with one-decimal low values, threshold tick mark, and threshold-aware warning (D87)', () => {
+    const { container, rerender } = render(
+      <UsageBar usage={{ kind: 'percent', usedPercent: 1.3926, threshold: 80 }} t={tZh} />,
+    )
+    const root = container.querySelector('[data-turn-usage]') as HTMLElement
+    expect(root.hasAttribute('data-usage-warn')).toBe(false)
+    expect(container.querySelector('[data-usage-used]')?.textContent).toBe('上下文已用 1.4%')
+    expect(root.getAttribute('title')).toBe('上下文已用 1.4% · 到 80% 自动压缩')
+    const tick = container.querySelector('[data-usage-threshold="80"]') as HTMLElement
+    expect(tick).not.toBeNull()
+    expect(tick.style.left).toBe('80%')
+    expect(tick.getAttribute('title')).toBe('到 80% 自动压缩')
+
+    // Reaching threshold triggers warning tone even below 85%.
+    rerender(<UsageBar usage={{ kind: 'percent', usedPercent: 80, threshold: 80 }} t={tEn} />)
+    const warnRoot = container.querySelector('[data-turn-usage]') as HTMLElement
+    expect(warnRoot.hasAttribute('data-usage-warn')).toBe(true)
+    expect(container.querySelector('[data-usage-used]')?.textContent).toBe('80% of context used')
+    expect(container.querySelector('[data-usage-threshold="80"]')?.getAttribute('title')).toBe('Auto-compacts at 80%')
+  })
+
+  it('renders nothing when usage is absent, size is non-positive, or percent is invalid', () => {
     const { container, rerender } = render(<UsageBar usage={undefined} t={tZh} />)
     expect(container.innerHTML).toBe('')
     rerender(<UsageBar usage={{ used: 10, size: 0 }} t={tZh} />)
+    expect(container.innerHTML).toBe('')
+    rerender(<UsageBar usage={{ kind: 'percent', usedPercent: -5 }} t={tZh} />)
     expect(container.innerHTML).toBe('')
   })
 })
@@ -189,5 +255,25 @@ describe('turn* locales parity (D58 Step 4)', () => {
       expect(zh[key as PanelCopyKey].trim().length).toBeGreaterThan(0)
       expect(en[key as PanelCopyKey].trim().length).toBeGreaterThan(0)
     }
+  })
+})
+
+describe('1.3.0 lightweight status widgets', () => {
+  it('renders borderless transparent UsageBar, de-boxed left-hairline PlanPanel, and 24px left-aligned CompactionDivider', () => {
+    const { container: usageBox } = render(<UsageBar usage={{ used: 12_000, size: 100_000, remaining: 88_000 }} t={tZh} />)
+    const usageEl = usageBox.querySelector('[data-turn-usage]') as HTMLElement
+    expect(usageEl.style.background).toBe('transparent')
+    expect(usageEl.style.borderStyle).toBe('none')
+
+    const { container: planBox } = render(<PlanPanel plan={{ entries: [{ content: '核实状态', status: 'in_progress' }] }} t={tZh} />)
+    const planEl = planBox.querySelector('[data-turn-plan]') as HTMLElement
+    expect(planEl.style.background).toBe('transparent')
+    expect(planEl.style.borderLeft).toContain('2px solid')
+
+    const { container: compBox } = render(<CompactionDivider summary="已摘要" status="completed" defaultOpen t={tZh} />)
+    const compEl = compBox.querySelector('[data-turn-compaction]') as HTMLElement
+    const btn = compEl.querySelector('button') as HTMLElement
+    expect(btn.style.height).toContain('24px')
+    expect((compEl.querySelector('[data-turn-compaction-body]') as HTMLElement).style.padding).toContain('22px')
   })
 })

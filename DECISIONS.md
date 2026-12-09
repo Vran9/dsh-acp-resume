@@ -63,6 +63,8 @@
 修订(2026-11-27,与 D51 的关系):池层单飞约束仍严格作用于 `send()`——同一会话已有在途轮时新 `send` 一律拒绝、不排队。`agy >= 1.5.0` 的并发 `session/prompt` 仅是连接层内部用于 `steer()` 的传输细节(`steerMode: 'prompt-handoff'`),对池、注册表与按轮日志完全透明;一轮含多次插话仍只记 1 条 `turn`,注册表结构与字节不变。
 
 修订(2026-12-01,D54 探针):kiro-cli 3.8.0 对**已删除**的会话执行 `session/load` 会成功并悄悄新建一个同 id 的空会话——因此「协议级 load 拒绝且能认出会话不存在才降级新会话」这条分支在该版本**永远走不到**;这也是远端删除必须与本地删除绑定的原因(只删远端会让下一次 send 接上空会话而不报错)。
+
+修订(2026-12-08,D90 角色多实例):注册表 `rosters` 节条目仅新增可选字段 `instance?: string`,文件版本仍为 `version: 1`,缺省实例写盘省略 `instance`,既有单实例注册表读写逐字节不变;角色供给单飞锁 `roleKey` 与花名册路由键扩为 `(ownerSessionId, team, role, instance)`。
 ## D7 session/load 参数形状(2026-11-03 实测)
 
 kiro-cli 2.29(v2 引擎):`session/load {sessionId, cwd, mcpServers:[]}` 实测可用;`session/list` v2 无(v3 才有)。重连必须回放原 cwd。
@@ -245,7 +247,7 @@ kiro-cli 2.29(v2 引擎):`session/load {sessionId, cwd, mcpServers:[]}` 实测�
 - **日志文件**:`<registryPath 的父目录>/turns/<chatId>.jsonl`,只追加,一行一条 JSON。两类记录,共用每会话递增的 `seq`(从 1 起,裁剪后不复用):
   - `turn`:`startedAt`、`at`(结算时刻)、`message`、`output`(回答文本)、`stopReason`(completed / aborted / error / max-tokens / refusal / …)、`freshSession`、可选 `diagnostic`、可选 `failureKind?: 'quota'`(D50，2026-11-27 补充：老记录无此字段，读出为 `undefined`，不迁移)；每个 `completed` 之外的结局也记。
   - `event`:`session-lost`(`session/load` 被协议拒绝,新开远端会话顶替;随后同一次 send 还会记一条 `freshSession: true` 的 `turn`)、`session-reset-after-errors`(当前池实例同一 chat 连续 3 条 `error` 轮后，下一次 send 主动跳过 load、新开远端会话；它不是 `session-lost`，不表示 load 被拒绝)、`reconnect-failed`(send 在 prompt 发出前失败:load 的非协议类失败、进程起不来、已记录的 agent 指纹与当前配置不符;带上未发出的消息与错误文案)。拆卸引起的中止(`was released before the prompt started`)与池已销毁不记。
-- **不记的**:steer(不是轮)、send 在做任何事之前就被拒绝的情形(未知会话、在途、信号已中止)、启动(start)。
+- **不记的**:send 在做任何事之前就被拒绝的情形(未知会话、在途、信号已中止)、启动(start)。修订（2026-12-08，D85）：此前不记 steer；现改为面板 `acpResume/steer` 与工具 `acp_chat_steer` 两条路径的已受理插话统一记入本轮 `TurnTimeline` 的 `steer` 叙事块（`{ kind: 'steer', text, at }`），实时流立即可见、结算随 `blocks` 写入按轮日志（不进注册表，D6 不变），避免面板有痕、工具没痕的认知分叉。
 - **写入点**:`AcpSessionPool.send` 的轮结算处(紧跟注册表更新,因此 jobs 与同步两种 send 都覆盖,tools.ts 不改)与重连窗口/失败处。写之前复查注册表里该会话还在,与"结算前 purge 不得复活记录"同一条规则,所以 purge 之后不会留下孤儿日志。
 - **与 D6 / D17 的边界**:注册表字段与版本不变;单飞、取消条、空闲释放、释放时序全部不动。两种降级分别为协议级 load 拒绝与当前池实例连续 3 条 `error` 后的主动新会话；后者的计数只存内存、重启从 0 开始，`session-reset-after-errors` 与 `session-lost` 分别记录两种原因。日志写失败**只经 `onWarn` 告警,绝不改变轮的结果**(同 D6 "轮结果优先于拆卸失败");`purge` 在删注册表条目后删日志文件,删失败只告警;`close` 保留日志。
 - **容量**:单条上限——`message` 8192 字符、`output` 32768 字符(按码点截,不拆代理对,截断时记 `messageTruncated` / `outputTruncated`)、`diagnostic` 与 `error` 2000 字符;每会话保留最近 200 条,文件超过 400 条时用"临时文件 + 原子改名"裁回 200 条(条数在进程内计数,首次写入时读一次文件)。
@@ -527,8 +529,8 @@ D26 的 Dispatcher 模式靠 persona 提示词调度，是软约束：双审核�
 
 ### 花名册语义
 
-- 结构:`rosters: { [ownerSessionId]: { entries: [{ role, chatId, backend }] } }`,是注册表文件的字段加法，文件版本仍为 1(同 D24 `backend` 的做法);旧文件没有该节时读作空表;该节结构损坏时只把花名册读作空表并告警，不把整个注册表当损坏件搬走。降级到 0.2.8 之前的插件版本后，下一次注册表写入会丢掉 `rosters` 节(旧代码只写 `sessions`),会话记录不受影响。
-- 同一会话内，一个角色名至多对应一个 chat。实例只属于创建它的 DSH 会话(`exec.agent.id`,与 D20 `ownerSessionId` 同源);role 的解析与路由只查本会话的花名册。没有会话身份的 headless 调用不能用 role(报错)。
+- 结构:`rosters: { [ownerSessionId]: { entries: [{ role, chatId, backend }] } }`,是注册表文件的字段加法，文件版本仍为 1(同 D24 `backend` 的做法);旧文件没有该节时读作空表;该节结构损坏时只把花名册读作空表并告警，不把整个注册表当损坏件搬走。降级到 0.2.8 之前的插件版本后，下一次注册表写入会丢掉 `rosters` 节(旧代码只写 `sessions`),会话记录不受影响。(2026-12-08 D90 修订:条目新增可选 `instance?: string`,默认实例写盘省略,旧文件逐字节兼容。)
+- 同一会话内，一个角色名至多对应一个 chat。(2026-12-08 D90 修订:键由 `(owner, team, role)` 扩为 `(owner, team, role, instance)`,省略 `instance` 时仍为单一默认实例,显式传不同 `instance` 可并行运行多个同角色实例。) 实例只属于创建它的 DSH 会话(`exec.agent.id`,与 D20 `ownerSessionId` 同源);role 的解析与路由只查本会话的花名册。没有会话身份的 headless 调用不能用 role(报错)。
 - 不做跨会话接手：新会话就是新花名册，同名角色会另建一个 chat。D20 的「操作面不设访问控制」不变：别的会话用 chatId 仍可直接操作该 chat,只是不能按角色名找到它。
 - 远端会话中断走既有 D6 降级:D6 换的是注册表里的 `remoteSessionId`,chatId 不变，所以花名册条目不用改，角色名照旧指向同一个 chat。
 - 生命周期:`acp_chat_close` 以 role 调用时，先同步解除该角色的花名册绑定，再释放进程(chat 记录按 `purge` 决定保留或删除),下次引用该角色按当时的蓝图新建;释放期间到达的同角色 send 因此会新建会话，不会重连正在释放的旧会话(2026-11-20 三方审核修订：原先先释放后解绑，并发 send 会把旧会话重连成没有花名册条目指向的活进程);释放失败时角色已解绑、chat 记录保留;以 chatId 关闭一个已入花名册的 chat 只是空闲释放，绑定保留，下次引用经 `session/load` 重连。任何方式 purge 一个 chat,都会删掉所有指向它的花名册条目，不留悬空指针。花名册条目指向的 chat 记录已不在时，按未实例化处理并清掉该条目。
@@ -969,6 +971,8 @@ Dispatcher 的调度身份仍由 bundle 中的 persona 提供。角色间如何�
 
 修订（2026-11-26）：D45 支持从侧栏保存规则，空白覆盖仍拒绝。
 
+修订（2026-12-05，D64）：目标目录规则在「显式传给启动工具」之后补一句：派给团队角色时把同一路径作为发送工具的 `cwd` 传，只在角色首次建会话时生效，已在别处工作的角色要先释放。
+
 ## D39 ACP Resume Docs 随包使用文档（2026-11-26，0.6.0）
 
 - 安装包的 `skills/acp-resume-docs/` 包含中文 SKILL.md、七份按任务读取的参考页与一份 profile 模板。使用说明是按需读取的内容，沿用宿主已有的 skill 工具，不新增操作端点或子代理。文件存在与否不受 Dispatcher 配置控制。
@@ -1318,7 +1322,7 @@ Antigravity 1.5.0 起支持在 `agy acp` 会话在途轮期间通过并发发送
 - **配置载体**:保留 `.agents/acp-team.yml` 作默认队(内部稳定 ID `default`),新增 `.agents/acp-teams/<name>.yml`(仅认 `.yml`,stem 沿用 `NAME_PATTERN`,禁保留字 `default` 与大小写冲突,`.yaml` 显式报错提示改名)。顶层允许可选单行 `name`(至多 32 字符)作展示名,内部 ID 仍绑定文件位置,改展示名不使花名册脱钩。
 - **单锚点发现与故障隔离**:`findTeamWorkspace` 向上至多 3 层命中首个含 `.agents/acp-team.yml` 或 `.agents/acp-teams/` 的目录即停,不跨层混拼;`readWorkspaceTeams` 对每个文件独立走 `parseTeamConfig`,单个坏文件记入 `errors` 而不拖垮同工作区有效团队;`TeamConfigWarnDeduper` 按 `(path, error)` 去重 `onWarn`,避免轮询刷屏。
 - **会话级当前团队(内存 + 重启推导)**:绑定存 `AcpSessionPool` 内存 `Map<ownerSessionId, teamId>`,不落盘 `registry.json`。`resolveActiveTeam` 按三级解析:① 内存显式选择(且仍有效);② 重启恢复——取本会话花名册有效绑定中对应 chat `lastActive` 最大者所属团队;③ 兜底——有合法 `default` 队则取 `default`,无默认文件且仅 1 个有效命名队则直接用它,**无默认文件且有 ≥2 个有效命名队时返回 `undefined`(不按字母序隐式挑第一个,侧栏强制显示切换器由用户选一次)**。
-- **花名册加法兼容**:`RosterEntry` 新增可选 `team?: string`,唯一键由 `(owner, role)` 扩为 `(owner, team, role)`;`registry.json` 保持 `version: 1`,默认队写盘省略 `team`,旧记录缺 `team` 归一化为 `default`。供给单飞锁 `roleKey` 纳入 `team`;`PooledChatInfo` 新增内存投影 `team?`;D32 `teamContext` 只拼当前队队友(默认无自定义名时首行逐字不变)。
+- **花名册加法兼容**:`RosterEntry` 新增可选 `team?: string`,唯一键由 `(owner, role)` 扩为 `(owner, team, role)`(2026-12-08 D90 进一步扩为 `(owner, team, role, instance)`,默认实例省略 `instance`);`registry.json` 保持 `version: 1`,默认队写盘省略 `team`,旧记录缺 `team` 归一化为 `default`。供给单飞锁 `roleKey` 纳入 `team`(D90 同步纳入 `instance`);`PooledChatInfo` 新增内存投影 `team?`(D90 同步新增 `instance?`);D32 `teamContext` 只拼当前队队友(默认无自定义名时首行逐字不变)。
 - **工具层(`src/tools.ts`)**:`send` / `close` / `steer` / `acp_workflow` 不加 `team` 参数,但内部统一通过 `resolveActiveTeam(owner, workspace)` 解析 `teamId` 传给池(覆盖重启后无内存选择);`acp_team_list` 单团队输出逐字不变,多团队首行标 `active team: <id>`、末行列 `other teams in workspace` 及坏文件摘要;跨队误传角色/模板名透传池层报错并指明所属团队与侧栏切换提示。
 - **面板与旧宿主兼容(`src/panel.ts` / `src/client/*`)**:新增 `acpResume/teamState(sessionId)` 与 `acpResume/setTeam(sessionId, teamId)`(均走 D44 `requireSessionId`),保留旧 `acpResume/teamRoles`;客户端对旧宿主 `teamState` 静默回退 `teamRoles`、`setTeam` 走 `HostReloadRequired` 提示重启。`TeamSection` 顶栏 `aside` 用官方 `Menu` + ghost `Button` 作切换器(**零过渡动画**,守 D55/D56):`<2` 有效团队隐藏(单团队零感知),无默认且 ≥2 队强制显示;菜单项标各队 `provisionedCount` / `runningCount`,他队在途在切换器旁静态提示,非当前队已派卡不混入下方自由会话、不加折叠行;`snapshot-equal` 纳入 `chat.team` 与 `teamState`。
 - **附 D57a(0.8.3 owner 悬停)三点收口裁决**:① 团队卡悬停补齐队名(本版在 `TeamRoleCard` 悬停加入 `团队 <名>` 与 `owner <8位>`);② 中文保持 `owner {id}` 不强译;③ `docs/LESSONS.md` 补充「先看真实 ID / 产物路径长什么样」。
@@ -1504,3 +1508,545 @@ Antigravity 1.5.0 起支持在 `agy acp` 会话在途轮期间通过并发发送
 验证(渲染次数硬断言,不测时间):`tests/client.spec.tsx` 40 个工具块 × 20 帧,每帧只改最后一块,且每帧先 JSON 往返模拟 Gateway。`DisclosureRow` 替身每渲染一次记一次(替身非 memo,与所在块视图 1:1)。修前(HEAD 版 `turn-blocks.tsx`):挂载 40 次 + 20 帧 **800** 次;修后:挂载 40 次 + 20 帧 **20** 次;被改的那张卡 21 次渲染拿到的 `icon` / `collapsedContent` 引用全部相同。变异对照:去掉 `ToolCard` 的 `memo` → 800;去掉 `useStableBlocks`(相当于只修宿主层)→ 800;宿主 `snapshot()` 全部复制 → `turn-events.spec`「未变块引用相等」红。
 
 边界:jsdom 量不到真实渲染耗时,CPU 降幅待那台机器按同口径(Activity Monitor 的 Renderer / WindowServer)复测。在途尾块(正在流式的文本)每帧仍会变、仍会重渲染,这是预期。
+
+## D63 1.1:派工卡、右侧栏「停止本轮」、后台任务标签补团队名、设置迁出(2026-12-04,1.1.0)
+
+### 三审定案(agy 自审 / codex / kiro 交互审查独立收敛)
+
+| 提案 | 定案 | 理由 |
+|---|---|---|
+| 主对话流派工卡(`tool.call.toolview`) | **做**(A) | 落在用户视线主路径;从对话到某个角色的详情由「展开侧栏 → 切页签 → 找卡 → 点开」四步变一步 |
+| 右侧栏「释放」→「停止本轮」 | **做**(B) | 宿主 `close` 本来就是 D6 / D59 的停止路径,只是文案让人想不到点它 |
+| 后台任务标签补团队名 | **做**(C) | DSH 顶栏官方「后台任务」按钮已承担运行中提示与两段式停止;多团队同名角色在那里分不清 |
+| 设置迁到官方插件设置页(`plugins.item`) | **做**(D) | 右侧栏回到纯运行时工作台 |
+| `sidebar.panellist` + `main` 跨会话只读监控台 | 后续版本,**只读** | main 无 Session 绑定,写操作会改变 D44 的定位;要在 main 停止,用官方后台任务按钮 |
+| 顶栏 `ACP · N` 脉冲 | **砍** | 与官方「后台任务」按钮重复(同一批 `acp-chat` job、同样能停) |
+| 左侧会话行角标 | **砍** | 要求左侧栏可见即常驻轮询(D21),收益不抵常驻成本 |
+| 右侧栏浮窗按钮 | **砍** | 官方停靠栏已有浮出/全屏,再加一个是同一件事两处放 |
+
+### A. 派工卡(kiro)
+
+- **宿主**:`<prefix>send` 与 `acp_workflow` 的 output 加 `presentationMeta`(DSH 给 UI 传结构化数据的官方渠道,随会话日志持久化,客户端读 `ToolResultNode.meta`;**模型看到的 render 文本不变**,其他 chat 工具不声明)。send 的 meta 为 `{ chatId?, role?, team?, jobId? }`:按 chatId 发送时 chatId 取自入参、回执值不变;**按 role 发送时回执值另带 `chatId` / `role` / 非默认团队的 `team`**(`team` 为团队显示名)。workflow 的 meta 为 `{ template, jobId? }`。
+- **首次派给某角色的后台 send**:回执要在角色会话建好之前返回,所以工具先为它生成 chatId,经 `sendByRole(…, newChatId)` → `provision` → `start({ chatId })` 用作新会话的 id(格式不符或已占用即拒绝);角色已有会话时忽略。目标与团队用新增的 `pool.roleRoute(role, context)` 解析,与 `sendByRole` 同一套判定,不会出现卡片指 A、实际发给 B。
+- **客户端**(`src/client/tool-view.tsx`):`tool.call.toolview` 按工具名注册(`acp_chat_send` 先注册,`acpResumeInfo/features.startToolName` 给出别的前缀时再加该前缀的 send,默认的保留给旧记录;`acp_workflow` 固定名),注册放在 `inject(['sidebarRight'])` 子作用域,无右侧栏服务的宿主不出卡。单行静态卡:图标 +「派给 <角色>」(非默认团队 `[团队] 角色`,无角色时用会话标签或短 id)+ 任务首行 + 唯一按钮「查看 ↗」,打开 `dsh-resource://acp-resume-chat/<chatId>`;workflow 卡写「工作流 <模板>」+ 首个参数,按钮打开 ACP 会话面板(运行列在工作流区块)。发送失败的结果标「未派出」。卡片文案用独立命名空间 `acpResumeToolView`,不进面板词典。
+- **不显示运行状态**(kiro 裁决点 2):卡片是一次派工的记录,三轮前的卡若显示状态,显示的其实是之后另一轮。不订阅面板的轮询源,不挂实时流,不用微光动画(D46 / D55 / D56)。
+- **按钮禁用**:chatId 还不知道(角色派工在 preparing / start 阶段)时禁用;会话记录已删除时禁用。后者靠所有卡片共享的一次 `acpResume/list` 读(不轮询;30 秒内不重读,过期后有卡片挂载才再读一次);派工后 2 分钟内的列表里查不到不算删除(新角色可能还在建会话),之后查不到才禁用。读失败(旧宿主、持久会话关闭)按钮保持可用,详情页自己显示不可用状态。
+
+### C. 后台任务标签(kiro)
+
+按 role 的后台 send,目标团队不是工作区默认团队时,job 标签为 `[团队显示名] 角色名: 消息首行`;默认团队与按 chatId 发送不变(按 chatId 发送到一个非默认团队的角色会话时仍是会话标签,未加前缀)。
+
+### 测试与变异(A / C)
+
+`tests/dispatch-card.spec.ts` 4 例(真池 + 真 jobs-local + 真 agent 注册表)、`tests/tool-view.spec.tsx` 8 例(jsdom,含加载真实客户端入口)。`stop.spec` / `workflow.spec` 各一处按 role 发送的回执断言补 `chatId` / `role`。变异:去掉 send 的 `presentationMeta`、首次派工不预分配 chatId、卡片多一个按钮、入口不注册、标签不加团队名、默认团队也加前缀——各自变红,还原变绿。
+
+B / D 由 agy 实施,细节见其补充。
+
+## D64 按角色派工时在调用时指定工作区(2026-12-05,1.1.1)
+
+需求(武智辉,2026-12-05):「我懒得添加各种目录,实际干活都是在各种工作区目录,一个任务一个工作区大目录。如果角色不能在使用的时候指定工作区,那就太不灵活了」。2026-11-26 他提过同一方向,当时只在 Dispatcher 提示词里要求「显式传 cwd 给 start 工具」(D37 修订);但按 role 的 send 没有 cwd 参数,模型想传也没地方传。D64 补上这一半。
+
+决策:
+- **`<prefix>send` 加可选 `cwd`**(roles 开启时才在 schema 里)。语义:① 传了、角色在本会话(当前团队)还没有会话 → 用它建会话,替代蓝图的 `cwd`;注册表记录的就是它,之后释放再重连都用它。② 传了、角色已绑定且目录不同 → 报错 `acp-resume: role <role> is already bound to a chat at <旧>; to work in <新> release it first or use another role name`,什么都不发、绑定和注册表不动(2026-12-08 D90 修订:`cwd` 校验改为按 `(owner, team, role, instance)` 生效;默认实例冲突报错末尾补充 `(or pass instance to open a separate instance)`,命名实例冲突提示释放或换另一个 `instance`)。理由:角色的会话带着远端 session 与历史,换目录等于换项目,不该悄悄发生。③ 传了、目录相同 → 正常。④ 没传 → 与之前一致(蓝图 `cwd`,默认工作区根)。
+- **比较前 `path.resolve` 归一化**:`/a/`、`/a/.` 与 `/a` 视为同一目录;不解析符号链接(不调 `realpath`),也不做大小写折叠。传入相对路径报 `must be an absolute path`;还没绑定时目录不存在或进不去,报 `is not an accessible directory`。这些检查也在 `assertRoleSendable` 里做,所以后台 send 会在建 job 之前就作为工具错误返回,不会留下一个失败的 job。
+- **按 chatId 发送带 `cwd` → 工具错误**(roles 开关两种情况都是),不静默忽略:会话的工作目录在建立时就固定了(池语义),要换目录请用 `<prefix>start` 新建会话。rc.5 的工具参数校验不拒绝多余的键,所以这条由工具自己检查。
+- **池接口**:`sendByRole` 第 6 个参数从 D63 的 `newChatId` 改为 `RoleSendOptions { newChatId?, cwd? }`;`assertRoleSendable(role, context, cwd?)`、`startForRole(…, cwd?)` 同样加上,`provision` 用覆盖后的蓝图建会话。`RoleCallContext` 不变,注册表结构不变(`cwd` 字段原来就有,只是来源变了)。
+- **派工卡数据**:send 的 `presentationMeta` 在按 role 发送且传了 cwd 时带上 `cwd`(原样);界面暂不显示。
+- **提示**:send 工具对 `role` 的说明补一句「首次派给角色时可传 cwd」;Dispatcher 默认目录规则(D37)补一句「派给团队角色时,把同一路径作为 send 的 cwd 传;只在角色首次建会话时生效,已在别处工作的角色要先释放」,随之更新 `tests/fixtures/dispatcher-preset-46978eb.json` 里的金样 prefix。D36 的团队转述段讲的是角色之间转述结果,与目录无关,不改。
+
+边界:
+- `acp_workflow` 不带 cwd:模板里的角色派工仍用蓝图 `cwd`,已绑定的角色仍用原会话的目录。模板参数 `{param}` 只填进提示词,不会变成目录。若要支持,需要另外给 `acp_workflow` 加参数,本条未做。(2026-12-05 已由 D65-B 补上:整个工作流一个 cwd。)
+- 角色仍要在工作区团队文件里定义;cwd 只决定这个角色的会话在哪个目录里干活,不决定去哪里找团队文件(仍按调用会话的工作目录向上找)。
+
+测试:`tests/role-cwd.spec.ts` 6 例(真池 + mock 回显进程 cwd 与会话 cwd;含 `startForRole`、后台 send 与真 jobs-local)。变异:去掉覆盖 → 第 1 例红;不同目录不报错、静默沿用旧会话 → 第 2 例红;不归一化(直接比字符串) → 第 2 例在尾部斜杠处误报红。
+
+## D65-B 工作流可指定工作区 cwd(2026-12-05,随 1.2.0)
+
+D64 的剩余一半:`acp_workflow` 的模板步骤派给角色时,角色仍用团队文件里的 `cwd`,`{param}` 只进提示词。
+
+决策:
+- **`acp_workflow` 加可选 `cwd`(绝对路径),整个工作流一个目录**。它作为 D64 的 role `cwd` 传给本次运行的每一个角色派工(parallel 步的每个成员,以及 `merge: { mode: role }` 的合并角色)。语义与 D64 的 send 相同:本次运行新建的角色会话建在这里;已绑定且目录相同照常;**已绑定到别的目录 → 该成员失败**,错误即 D64 的 `role <role> is already bound to a chat at <旧>; to work in <新> release it first or use another role name`,不悄悄用旧目录、不动原会话。失败走工作流原有的部分容错:并行步里其余成员继续,一步里所有成员都失败(包括只有这一个角色的步)则整次运行 `failed`;合并角色失败则运行 `failed`。观察者事件照常成对(`memberStart` → `memberEnd: failed`)。
+- **运行前校验**:相对路径报 `acp_workflow cwd must be an absolute path`,目录不存在或进不去报 `acp_workflow cwd is not an accessible directory`,都在运行(和后台 job)开始之前作为工具错误返回。目录冲突要到对应步骤才知道,按步骤失败处理。
+- **引擎**:`runWorkflow` 加第 8 个参数 `WorkflowRunOptions { cwd? }`,`WorkflowPool.sendByRole` 接受 D64 的 `RoleSendOptions`;`{param}` / `{stepId}` 注入不变。
+- 派工卡数据:workflow 的 `presentationMeta` 在传了 cwd 时带上 `cwd`(原样)。
+- 不做:每个步骤各自一个 cwd。要的话另立。
+
+测试:`tests/workflow.spec.ts` +4(引擎:cwd 交给每个角色派工含合并角色、不传时为空;工具:三个角色的会话都建在传入目录且卡片数据带 cwd;已绑定别的目录 → 单角色步运行失败且事件有序、多角色步只该成员失败且原会话不动;不传用各自目录、相对路径与不存在目录在运行前拒绝)。变异:引擎不透传、工具不把 cwd 交给 `runWorkflow` → 第 1 例红;D64 冲突检查改成静默沿用 → 第 2 例红。
+
+## D65-A 主区全宽只读 ACP 监控台(2026-12-06,1.2.0)
+
+用户原话(2026-12-04):「要是主页 main 能随时切换到 ACP 的实时情况,而右侧只是去挂载各个 ACP 的运行列表,是不是更理想一些呢?」三审(agy / codex / kiro)定案:**主区 `main` 做跨会话只读监控台**,右侧栏保留当前会话伴随区与全部写操作;每层只放一件事。
+
+决策:
+- **入口与槽位(以 rc.5 源码为准)**:在左侧栏 `sidebar.panellist` 注册 `id: 'acp-monitor'`(`order: 20`,排在插件 0 / 定时任务 10 之后;图标 `AcpMonitorIcon` 直接返回 `IconLayersOutlineRegular`,无外层包装以对齐行基线),配对注册 `main` 槽位 `key: 'acp-monitor'`(`MainMonitor`),顶栏左侧预留 `--dsh-frame-leading-clearance` 避让 macOS 窗口控制区。
+- **跨会话只读布局**:左侧极简列展示**全部 owner 的 ACP 会话**(运行中优先,其次活跃空闲,最后已释放,同组按最新活跃时间倒序),仅显示静态状态点(`data-dot-still`,D55/D56 零动画)、名称、非默认团队标签、状态/时间与短 owner 标识;**不搬**团队配置、后端诊断、设置与任何写操作。右侧直接复用导出的共享 `ChatDetailBody`(`readOnly: true`,零复制详情页逻辑),呈现全宽 `TurnBlocks` + `PlanPanel` + `UsageBar` 与历史轮。
+- **零宿主改动与 D44/D46 守恒**:
+  - 复用既有只读 Remote(`acpResume/list` / `turns` / `turn` / `watch`,均不要求 `sessionId`)与客户端 `ChatsSource` / `ChatDetailSource` / `LiveSource`。
+  - 订阅 `LiveSource` 时显式传入 `chat.ownerSessionId`,与右侧栏共用同一条流;离开 `main`(组件卸载或 `usePanelInfo` 切离 `'acp-monitor'`)立即调用清理函数中止 `watch` 流(D46)。
+  - `main` 非 `'conversation'` 键无 Session 绑定(rc.5 `ui-layout`),故绝不开释放/删除/停止/改模型(守住 D44);顶栏提供唯一导航按钮「回所属对话 ↗」,调用 rc.5 `uiWorkspace.openSession(ownerSessionId)` 跳回所属主会话。
+
+测试:`tests/main-monitor.spec.tsx` 6 例(注册与卸载清理、跨会话排序与静态点、选中渲染 `TurnBlocks`/`PlanPanel`/`UsageBar` 并按 `ownerSessionId` 订流、卸载与切离 `usePanelInfo` 立即 abort、全页零「释放/删除/停止」写控件、「回所属对话 ↗」调 `openSession`)。变异:去掉 `follow` 清理函数 → ④ 红;渲染一个「释放」按钮 → ⑤ 红。
+
+## D66 1.2.1 实时视口独占、折叠工具标题去横滚与右侧栏去齿轮(2026-12-07,1.2.1)
+
+真机装 1.2.0 后的三项界面反馈与一处功能缺陷一并收口:
+
+1. **在途态历史收拢置顶、修自动跟随错位**(`src/client/ChatDetail.tsx`):1.0.1 去框化后 `RunningWorkspace` 与下方历史轮次共处同一 `[data-detail-scroll]` 单滚流,导致在途轮增长时不断把历史轮往下挤,更严重的是自动跟随写 `scrollTop = scrollHeight` 实际滚到了历史列表末尾而非实时输出末尾。
+   - 在途且实时输出展开(`liveFocused`)时,将全部历史轮收拢为顶部一行 `<EarlierHistory>`(位于 `RunningWorkspace` 之前,默认折叠、不挂载历史卡 DOM,按需点开);`RunningWorkspace` 设为 `flex: '1 0 auto'` 独占下方视口且其后无兄弟节点,保证 `scrollHeight` 即实时输出末尾。
+   - 轮结算(`matched`)后 `RunningWorkspace` 退场、历史列表自动恢复且本轮按既有交接规则置顶展开;用户在途主动收起实时输出时历史列表立即恢复不留白。`MainMonitor` 复用 `ChatDetailBody` 零改动同步生效。守 D46 / D49 / D55 / D56。
+2. **命令行工具卡折叠标题改末尾省略号,展开正文保留 `CommandText`**(`src/client/turn-blocks.tsx`):1.0.1 误将带 `overflow-x: auto; white-space: pre` 的 `CommandText` 放进 `DisclosureRow.collapsedContent`,导致折叠标题行出现行内横向滚动条且视觉生硬截断。
+   - 折叠标题改为单行 `span`(`overflow: hidden; text-overflow: ellipsis; white-space: nowrap`,完整命令放 `title` 悬停,末尾省略号与思考块摘要一致),绝不放横滚条;展开后的 `ToolBody` 顶部保留官方 `<CommandText>` 供完整查阅与横向滚动。
+3. **移除右侧栏重复设置齿轮**(`src/client/ChatsPanel.tsx` / `face.ts` / `ProfileSettings.tsx` / `index.ts`):D63-D 已将插件设置迁至左侧栏「插件」设置页(`plugins.item`),右侧栏齿轮点开主区插件页会触发 DSH 布局规则(`activePanelId !== null` 自动收右侧栏)。删去 `openPluginSettings` prop、`openPluginSettingsPage` 及 `PluginsItemHostScope.get`,仅保留 `registerPluginsSettingsItem`。
+
+测试:`tests/client.spec.tsx` +4/-1(219 例:① 在途展开历史卡 DOM=0 且折叠行在 `RunningWorkspace` 前且无后续兄弟、② 收起实时输出恢复历史、③ 轮结束恢复且新轮置顶展开、⑤ 折叠命令卡末尾省略无 `CommandText`/横滚且展开正文保留 `CommandText`、以及右侧栏永不渲染设置齿轮)、`tests/main-monitor.spec.tsx` +1(7 例:⑦ 监控台在途同步折叠)、`tests/profile-settings.spec.tsx` 7 例。变异:折叠行移到下方 → ① 红;在途不收历史 DOM → ① 红;折叠标题改回 `CommandText` → ⑤ 红;右侧栏加回齿轮 → 齿轮测试红;还原全绿。
+
+## D67 1.2.2 设置直达链接、任务书指令块、去实时输出按钮与 TurnBlocks 对齐 DSH 主对话(2026-12-07,1.2.2)
+
+1.2.1 真机验收后的四项体验与排版问题一并收口(1.3.0 列表信息架构重排另立):
+
+1. **设置直达链接**(`src/client/ProfileSettings.tsx` / `ChatsPanel.tsx` / `MainMonitor.tsx` / `face.ts` / `index.ts`):
+   - 查 DSH `ui-plugin-manager/src/client/index.ts`:`pluginNavigation` 提供 `openList()` 与 `openBundle(packageName)`(无 `openDetail`),且均调 `layout.selectPanel('plugins')`。
+   - `registerPluginsSettingsItem` 同时注册 `plugins.item`(列表入口)与 `plugins.bundle.config`(`key: 'dsh-acp-resume'`,包详情页描述与行之间渲染 `<ProfileSettings>`),新增 `openPluginBundleSettings(scope)` 统一调用 `pluginNavigation.openBundle('dsh-acp-resume')` 一步直达。
+   - 主区 `MainMonitor` 顶栏加「插件设置 ↗」(主区切主区,无侧栏缩放);右侧栏顶栏**不放齿轮**,仅在「后端状态」底行放低权重外链「前往插件设置 ↗」(`↗` 显式预告离场)。
+2. **任务书指令块**(`src/client/prompt-brief.tsx` / `panel-chrome.tsx` / `ChatDetail.tsx`):
+   - 撤掉在途与历史指令的蓝底 `UserMessageBubble`,改用低饱和中性任务书容器(`data-prompt-brief`,顶部「指令」+ 复制/展开操作)。
+   - `.acp-prompt-brief :not(pre) > code` 仅在指令区剥离行内 code 灰底药丸(保留围栏 `CodeBlock`),解决蓝底叠几十个灰补丁问题。
+   - `parsePromptBrief` 保守识别行首短键冒号(`≤16` 字、无句末/路径标点、至多 1 空格、整段 **≥2 行** 才触发 `<dl data-brief-fields>`)渲染字段清单,单行普通指令与含 `path:line` 文本零改写走轻量 Markdown。
+   - `clipAtBoundary` 在词/标点边界截断摘要避免砍半个 commit hash;超长展开态(`>10` 行 / `>600` 字 / `>6` 字段)先展示前段并附「展开全文 / 收起全文」。
+3. **砍「实时输出」按钮并保持 D46 三道断流防线**(`src/client/ChatDetail.tsx`):
+   - 移除 0.9.x 遗留的居中灰字 `<Button>{t('liveOutput')}</Button>`、`onToggle` 与 `dismissedAt`;看历史直接展开顶部「更早的 N 条记录」。
+   - **D46 断流三道防线完整保留**:① 切页签/收起右侧栏/切离 `MainMonitor` 时 `tabVisible === false` → `RunningWorkspace` 订阅效应与 `ChatDetail` 立即取消 `watch`;② 关闭页签或卸载时 `signal` abort 与组件 cleanup 立即退订;③ 停在本页向上翻历史时 `IntersectionObserver` 标 `data-detail-offscreen` 暂停动画与 `scrollTop` 写入,`scrollPaused` 暂停自动滚底。
+4. **`TurnBlocks` 全面对齐 DSH 主对话源码**(`src/client/turn-blocks.tsx` / `detail-markdown.tsx` / `panel-chrome.tsx`):
+   - 正文撤掉 `.acp-detail-md` 强锁 `13px` 与过紧段距,回归官方 `MarkdownText variant="body"`(14px 主色,保留 D49 非 sticky 代码头);`TextView` 与相邻过程块间加 `8px` 外边距(+ `4px` gap = DSH `12px` 呼吸距),过程↔过程保持 `4px`。
+   - 思考块与工具卡折叠行统一用官方 `2×2` 圆点分隔(`ROW_SEP`)与次级 `13px` sans 摘要;思考摘要改首行/最新完成段首行 + CSS 省略(在途右 48px 淡出,去 80 字 JS 硬砍),展开改 `22px` 齐头缩进 + 官方 `MarkdownText variant="compact"`。
+   - 工具卡完成态(`completed`)**去掉绿「完成」`<Tag>`**(对齐 DSH `ToolRow` 静默成功),失败着 `--dsw-alias-state-error-primary` 并保留异常/未结束/在途提示;`shortenDisplayPath` 按 `chat.cwd` 相对化并把 `/Users/<name>/`、`/home/<name>/` 缩写为 `~/`(完整命令留 `title` 悬停与展开态 `CommandText`)。
+
+测试:`tests/profile-settings.spec.tsx`(7 例,含 `plugins.bundle.config` + `openBundle`),`tests/main-monitor.spec.tsx` +1(8 例,含顶栏「插件设置 ↗」),`tests/client.spec.tsx` +5(224 例,覆盖后端状态外链、任务书无蓝气泡与行内 code 透明底与超长折叠、键值字段清单与一句话不误伤与词边界截断、无「实时输出」按钮且 `tab.visible=false` abort、`TurnBlocks` DSH 对齐五项)。五组变异(去 `plugins.bundle.config`、去行内 code 透明规则、放宽 `MIN_STRUCTURED_FIELDS=1`、加回「实时输出」按钮、恢复完成态绿 `<Tag>`)均 RED → 还原 GREEN。
+
+## D68 workflow.spec 全量并发下偶发红的根因:mock 会话表写入不是原子的(2026-12-07,测试基础设施,不升版本)
+
+现象:两次全量各红一条 workflow 用例,单跑都过。第二次是「runs a template end to end over real role chats…」的 `expected {…(2)} to deeply equal {…(2)}`(310 ms)。
+
+根因(探针证实,不是推断):
+- 一个池的多个 mock 进程共用同一个 `MOCK_SESSION_STORE` 文件。每个进程**启动时读一次**(`makeAgent` → `loadTable`,在模块顶层执行),`session/new` 和每轮 prompt 后用 `writeFileSync` **整张重写**。
+- `writeFileSync` 先以截断方式打开文件再写入。两步之间如果另一个进程正好启动并读这个文件,读到的是**空文件**,`JSON.parse('')` 抛错,进程在 `initialize` 之前退出。
+- `dual_review` 的第一步并行供给 reviewerA / reviewerB 两个进程。负载下两者启动时刻错开,B 启动时恰逢 A 在写,B 就挂掉,结果是 `reviewerB: { error: 'acp-resume: Subagent failure (provider: ACP; stage: initialize; category: process-exit; exit code: 1)' }`。部分容错让运行仍是 `completed`,于是断言里的 `{…(2)}` 对不上。
+- 单跑时两进程几乎同时启动,都在任何写入之前读完文件,所以稳过。
+
+探针(`/tmp/d68-probe/`,只在 `git archive HEAD` 导出副本上做,不改仓库):
+- 文件层:一个进程循环 `writeFileSync`、另一个循环读,2 秒内读到空文件 13128 次(占 22%)。
+- 时间放大:第 2 个进程晚启动 150 ms,每次写入在截断后停 300 ms。这条用例**必红**,失败形状与全量时完全一致:status 为 completed,reviewerB 报 `stage: initialize; process-exit`,mock 记录 `length=0 error=Unexpected end of JSON input`。同样的放大下改成临时文件 + 改名,用例通过。
+- 全量(38 个文件并行,每轮约 32 秒,开跑负载 5–20、跑完 10–30):修复前导出副本 5 轮全绿,插桩的 mock 也没有记到一次空读,本机这 5 轮没有自然命中;修复后 5 轮全绿(1006/1006)。所以根因的证据是上面两个探针,全量轮次只说明修复没有带来别的回归。
+
+修复(只改测试替身,产品代码不动):
+- `tests/mock-acp-server.ts` 新增 `writeStore`:先写私有临时文件 `<store>.<pid>.tmp`,再 `rename` 覆盖,读者只会看到旧表或新表。`tests/mock-codex-server.ts` 的 `saveStore` 同样改。
+- 新增测试开关 `MOCK_STORE_HOLD`:这个文件存在时,写入停在「已打开、未写入」之间,并生成 `<hold>.held`。这样不依赖调度时序就能稳定复现「写到一半时兄弟进程启动」。
+- 新增 `tests/mock-store.spec.ts` 1 例:写入方被停住时,兄弟进程能完成启动,存储文件完整。
+  - 变异:把临时文件路径改回存储本身(即原地截断再写)→ 兄弟进程报 `stage: initialize; category: process-exit; exit code: 1`,与 workflow 现场相同。
+- **没有**采用串行化(`describe.sequential` / 关文件并行)或放宽超时:那样只是降低命中率,不消除竞态,而且同样的竞态在 team / panel 等其他多角色用例里也存在。
+
+仍然存在:多个存活进程互相覆盖会话表(后改名的覆盖先改名的,LESSONS §4.3),这次不改;靠用例顺序规避的做法不变。
+
+## D69 1.3.0 列表页与监控台信息架构重排(2026-12-07,1.3.0)
+
+背景:全景信息架构审视暴露列表页按「来源」平铺全部记录(团队派工 / 工作流 / 自由会话),导致 5 张已释放旧角色与旧工作流把正在运行的 1 条活跃会话挤出首屏;每张列表卡内嵌「仅此会话设置」与多行元数据;监控台左列未折叠已释放会话;详情页 PlanPanel / UsageBar / CompactionDivider 仍为重边框盒装风格。
+
+决策(纯客户端、零宿主改动,保持 D44 / D46 / D47 / D55 / D56 / D57 既有不变量):
+1. **列表页「正在进行」置顶区(`[data-section="running-pinned"]`)**(`src/client/ChatsPanel.tsx`):打破团队与自由会话壁垒,任何在途会话(`inFlight !== undefined`)、活跃报错会话、24h 内报错待处理会话(`latestTurn.stopReason === 'error'`,覆盖 D50 额度耗尽/上游不可用后进程退出场景)以及在途工作流(`RunningWorkflowsList`)无条件排在 `header` 正下方。
+2. **已释放团队角色归入底部「已释放」折叠组**(`src/client/ChatsPanel.tsx` / `TeamSection.tsx`):`!chat.active && !pinned` 的团队角色从 `TeamSection` 移出,与已释放自由会话按 `lastActive` 降序合并进入默认折叠的 `[data-section="released-chats"]`,并渲染中性角色名 `<Tag>`(`[data-role-badge]`);`TeamSection` 专注派工语义(保留 D57 团队切换器、`pinnedRoles` 按 `activeTeam` 过滤避免多团队同名角色误遮罩,有置顶任务且未派空闲角色 `> 2` 时收起为「空闲角色 (N)」)。
+3. **卡片瘦身与顶部单行省略零值统计**(`src/client/ChatsPanel.tsx` / `TeamSection.tsx`):移除卡片独立「已释放」行(`data-team-released`)、`teamRunningHint` 与 `cardMeta` 行,在途卡与空闲/已结束卡均收敛为紧凑 2 行;顶栏移除 `[data-count="mine"]`,仅保留单行省略零值的 `[data-count="states"]`(本会话/总条数放 `title` 悬停提示)。
+4. **「仅此会话设置」迁至 `ChatDetail` 顶栏**(`src/client/ChatDetail.tsx` / `ChatSettings.tsx` / `face.ts` / `index.ts`):从 `ChatCard` 与 `TeamRoleCard` 移除 `ChatSettings`,移入 `ChatDetailBody` 固定顶栏元信息行下方(仅 `!readOnly && settings !== undefined` 时挂载,确保 `MainMonitor` 严守 D44 只读);`ChatSettings` 收起态在 `DisclosureRow` 内联展示 `currentModel · currentEffort`,变更后同时刷新 `ChatsSource` 与 `ChatDetailSource`。
+5. **工作流区拆分**(`src/client/ChatsPanel.tsx`):在途工作流进顶部的「正在进行」区;已结束工作流在 `[data-section="workflows"]` 默认折叠为一行 `DisclosureRow`「近期工作流 (N)」(空会话或加载中不订阅 `WorkflowsSource`,延续 D35 边界)。
+6. **主区监控台左列折叠已释放**(`src/client/MainMonitor.tsx`):左列将 `inFlight || active` 留在顶部,已释放会话默认折叠在底部 `[data-monitor-released]` `DisclosureRow`「已释放 (N)」下,展开后继续保留 D55/D56 静态圆点。
+7. **三状态组件轻量化**(`src/client/turn-status.tsx`):`CompactionDivider` 对齐 DSH 24px 左对齐单行折叠按钮 + 22px 缩进正文(无居中横线胶囊);`UsageBar` 对齐 DSH `TurnUsagePanel` 去边框透明尾行;`PlanPanel` 去卡片外框改为 `2px` 左侧细竖线透明容器。
+
+测试与变异:`tests/client.spec.tsx` +4(228 例),`tests/main-monitor.spec.tsx` +1(9 例),`tests/turn-status.spec.tsx` +1(9 例);六组变异对照(置顶区下移、已释放角色留团队区、统计行不省零值、详情页去 `ChatSettings`、监控台平铺已释放、`UsageBar` 恢复卡片底色边框)均 RED → 还原 GREEN。
+
+## D70 1.3.1 派工卡字号与结构修复、详情页焦点轮贯穿与 DSH 过程自动折叠(2026-12-07,1.3.1)
+
+背景:
+1. 主对话派工卡(`src/client/tool-view.tsx`)里 `DisclosureRow.row` 不设 `font-size`,仅 `.title` 设了 `--dsh-content-font-size-secondary`,而 `styles.summary` 漏设 `fontSize` 导致摘要继承正文阶变大、整行出现三档字号混排;同时将 `派给 ${target}` 塞入 `flex: none` 的 `title` 位,长角色/自定义标签把任务摘要挤成尾巴。
+2. 详情页(`src/client/ChatDetail.tsx`)在运行轮结算瞬间卸载 `RunningWorkspace` 换挂 `TurnRow`,强行将 `PromptBrief` 置 `open={true}` 顶走视野、「更早的 N 条记录」从顶部瞬移到底部、落盘 `turn(seq)` 未回包前闪回纯文本;折叠历史卡内嵌 `PromptBrief` 灰框 + 「全文 · N 行」偏重;且已完成轮缺少 DSH `TurnProcessNodeView`/`ChatGroupSeat` 式的过程收拢。
+
+决策(纯客户端、零宿主改动,`MainMonitor` 复用 `ChatDetailBody` 自动同步):
+1. **派工卡字号统一与结构对齐 DSH `ToolRow`**(`src/client/tool-view.tsx`):
+   - 整行文本(`target`/`summary`/`failed`/`open`)统一走 `--dsh-content-font-size-secondary` + `calc(24px + var(--dsh-content-font-delta, 0px))`。
+   - `DisclosureRow.title` 只放固定短动词(`派给` / `正在派工` / `工作流`);`collapsedContent` = 对象段(`maxWidth: 160` + 末尾省略 + `label-secondary` + 完整 `title` 悬停,长标签不拆词) + 2×2 圆点 + 任务段(`flex: 1` 省略 + `label-tertiary`)。
+2. **详情页一套焦点轮骨架贯穿 + 不变两段秩序**(`src/client/ChatDetail.tsx`):
+   - 运行中与已结束固定为两段不变秩序:顶上始终为折叠态 `EarlierHistory`(「更早的 N 条记录」,结算时位置与展开态不跳变),下方为焦点区(运行中是 `RunningWorkspace`,结束后原地为 `FocalTurnCard`,无 `轮次记录` 标题)。
+   - 共享 `TurnExpandedBody`(供 `FocalTurnCard` 与展开 `TurnRow` 复用):结算时经 `LiveHandoff` 保留用户当前 `promptOpen`(绝不自动炸开)并用最后一帧内存 `blocks`/`plan`/`usage` 原地兜底至 `loadEntry(seq)` 回包消灭闪回纯文本;复制答复归位轮头,去除独立「答复 [复制]」横栏与底部「收起全文」。
+3. **DSH 对齐的过程自动折叠(`TurnProcessFold`)**(`src/client/ChatDetail.tsx` / `turn-blocks.tsx` / `locales.ts`):
+   - 参照 DSH `ui-chat` `TurnProcessNodeView` + `ChatGroupSeat`:已结算且 `stopReason === 'completed'` 且末尾存在可见正文时,将最后一个非正文块及之前的过程(思考、工具调用等)在正文上方折叠为 24px 无框单行 `✦ 已调用工具 · N 次工具调用` / `已思考`,正文、`PlanPanel`、`UsageBar` 留在外面始终可见。
+   - 出错/中止/异常轮保持过程展开(对齐 `turnProcessAlwaysOpen`);运行中用户手动展开过任意工具卡时(`expandedTools` 随 `LiveHandoff` 交接并经 `TurnBlocks.initialOpenTools` 透传),结算后过程与该工具卡均保持展开不违背用户操作。
+4. **历史折叠卡瘦身**(`src/client/ChatDetail.tsx`):
+   - 折叠 `TurnRow` 不再内嵌 `PromptBrief` 灰框,移除 `[data-full-hint]`(「全文 · N 行」),收紧为首行 `#seq` + 标签 + 时间 + 箭头、次行单行 `↗ 指令摘要` + 单行结论预览;展开后走同一 `TurnExpandedBody`。
+
+测试与变异:`tests/tool-view.spec.tsx` +1(9 例),`tests/client.spec.tsx` +4(232 例),`tests/main-monitor.spec.tsx` +1(10 例);五组变异(去掉派工卡 `summary` 字号、关掉结算帧兜底、结算丢弃 `expandedTools`、关掉过程自动折叠、历史折叠卡嵌回 `PromptBrief`)均 RED → 还原 GREEN。
+
+## D71 1.3.2 撤掉误占的 `plugins.item`、详情页配置分两段默认收起(2026-12-07,1.3.2)
+
+背景:DSH `slot-catalog.ts` 明文限定 `plugins.item` 仅归四个官方内置插件(「内置插件配置」分组),第三方/可选组合包的配置应放在 `plugins.bundle.config` 或 `plugins.row.config`。此前 D63-D 注册了 `plugins.item`,1.2.2 为配合 `openBundle` 又加挂了 `plugins.bundle.config`,造成同一设置页在插件页里存在两套独立入口,且默认全展开的长表单把 DSH 自带的「包含的组件 / 版本 / 来源信息」顶出首屏。
+
+决策(纯客户端、零宿主改动,守 D47 / D55 / D56):
+1. **彻底移除 `plugins.item` 注册与相关导出**(`src/client/ProfileSettings.tsx` / `index.ts` / `locales.ts`):删除 `PLUGINS_ITEM_ID`、`PLUGINS_ITEM_ORDER`、`PluginSettingsItem`、`registerPluginsSettingsItem` 及 `pluginsItemLabel`/`pluginsItemSummary`,仅保留 `registerBundleConfig` 向 `plugins.bundle.config`(key `dsh-acp-resume`)注册 `BundleConfig`。右侧栏「前往插件设置 ↗」与 `MainMonitor` 顶栏「插件设置 ↗」均已走 `openPluginBundleSettings` → `openBundle('dsh-acp-resume')`,撤除 `plugins.item` 后落点不变且全局唯一。
+2. **`bundle.config` 两段 `DisclosureRow` 默认收起**(`src/client/ProfileSettings.tsx`):用官方 `DisclosureRow`(零动画、展开时懒挂载)拆成「ACP 会话配置」与「Dispatcher 预设与提示词」两段,均默认收起;标题旁附实时一句话现状摘要(默认后端 + `roles`/`workflow` 状态;已开工具数 + 提示词规则状态),点哪段展开哪段,首屏完整保留 DSH 自带的组件/版本/来源信息。
+
+测试与变异:`tests/profile-settings.spec.tsx`(7 例)、`tests/client.spec.tsx`(232 例)、`tests/main-monitor.spec.tsx`(10 例)单次全量 249/249 通过;两组变异(回注 `plugins.item`、将主段默认展开 `useState(true)`)均 RED → 还原 GREEN。
+
+## D72 1.3.3 指令块展开字号一致与行内代码样式加固(2026-12-07,1.3.3)
+
+背景:
+1. 详情页 `PromptBrief` 收起态硬编码 `fontSize: 13`/`12`,展开态 `<DetailMarkdown>` 走默认 `variant="body"`,内层 `MarkdownText` 的 `._markdown { font: var(--dsw-font-markdown-base) }`(14px+ 正文阶)直接覆盖外层 `.acp-prompt-brief` 的 `--dsh-content-font-size-secondary`,导致点「查看指令」展开同一段文字时字号跳大;对照 DSH 主对话 `UserMessageBubble`(展开/收起字号恒定)与 `MarkdownText variant="compact"`(次阶 Markdown 专用变体)。
+2. 1.2.2 的 `.acp-prompt-brief :not(pre) > code` 权重 `(0,1,2)` 与 DSH `._markdown :not(pre) > code` / `._compact :not(pre) > code` 打平,且漏写 `display: inline !important`(保留了 DSH 的 `inline-flex` 硬块)与 `font-size` 的 `!important`(输给 DSH 的 `0.875em/1em !important`)。DSH 主对话用户消息为纯文本无药丸、助手正文保留 `MarkdownText` 淡灰底药丸;任务书卡片本身已是 `--dsw-alias-bg-layer-2` 灰底,指令内行内 code 应保持透明等宽自然折行,避免灰底叠灰底。
+
+决策(纯客户端、零宿主改动):
+1. **`PromptBrief` 收起/展开同轴次阶字号**(`src/client/prompt-brief.tsx` / `panel-chrome.tsx`):收起态 `previewText`/`summaryLead`/`summaryRow` 与展开态 `fieldValue` 统一绑定 `--dsh-content-font-size-secondary, 13px` 与 `calc(20px + var(--dsh-content-font-delta-secondary, 0px))`(`summaryKey`/`fieldKey` 均 12px);展开态两处 `<DetailMarkdown>` 显式传 `variant="compact"`,并用 `.acp-prompt-brief .acp-detail-md > * { color: var(--dsw-alias-label-primary); }` 恢复主色(抵消 `compact` 给思考块设的 `label-tertiary`)。
+2. **行内 code 去药丸规则加固**(`src/client/panel-chrome.tsx`):提升选择器为 `.acp-prompt-brief .acp-detail-md :not(pre) > code, .acp-prompt-brief :not(pre) > code`(权重 `(0,2,2)`),显式补齐 `display: inline !important`、`background-color: transparent !important`、`font-size: 0.94em !important` 与 `box-decoration-break: clone`,围栏 `<pre><code>` 与助手答复的 DSH 默认药丸保持不变。
+
+测试与变异:`tests/client.spec.tsx` +2(234 例),`tests/client.spec.tsx` + `tests/panel-chrome.spec.tsx` 单次全量 241/241 通过;两组变异(展开回退 `variant="body"`、移除 `display: inline !important`)均 RED → 还原 GREEN。
+
+## D73 1.3.4 在途思考默认单行流式摘要与按需有界流逝视窗(2026-12-07,1.3.4)
+
+背景:此前 `TurnBlocks` 保留了早期 `autoOpen={live && tail}`,导致模型连续思考 15–20 分钟时,展开的思考块无限长高把指令块与进度信息全部顶出视野;查阅 DSH rc.5 `ReasoningRow.tsx` + `ChatGroupSeat.tsx` 后确认,DSH 主对话自身在途思考从不自动展开(始终收成单行动态更新最新已完成段落首行),用户主动点开分组后才进入有界跟底视窗(`max-height` + 边缘静态渐隐 + 上滚停跟)。
+
+决策(纯客户端、零宿主改动,`MainMonitor` 复用 `ChatDetailBody` 自动同步):
+1. **去掉 `autoOpen={live && tail}`**(`src/client/turn-blocks.tsx`):在途尾思考块默认收起(DOM 不挂载 `[data-thought-body]`),行头显示 `思考中…` + `latestCompletedParagraphFirstLine` + 右渐隐,微光 `shimmer` 由 `live && active && tail` 门控(守 D55/D56)。
+2. **手动点开在途尾思考走有界流逝视窗**(`src/client/turn-blocks.tsx`):无边框透明容器 `maxHeight: 'min(360px, 45vh)'`、`overflowY: 'auto'`、`overscrollBehaviorY: 'auto'`(无 `position: sticky` 守 D49);新内容到达经 `useLayoutEffect` 与 `ResizeObserver` 跟底、超限时叠上下 24px 静态 `maskImage` 渐隐;用户上滚(>16px 离底)暂停跟底,滚回底部恢复。
+3. **退场/结算收拢与静态无上限共存**:`liveTail` 由 `true → false`(后续块到达或轮结算)时渲染期即时收起为 1 行 + 耗时(D59);非尾块/已结算/历史思考点开均无上限,保持 1.0.1 单滚文档流。
+
+测试与变异:`tests/client.spec.tsx` +5(239 例);两组变异(加回 `autoOpen` → ① RED;去掉有界 `bounded = false` → ②/③ RED)验证生效;单次全量 `client.spec.tsx` + `main-monitor.spec.tsx` 248/249 通过(仅 ② 一处 jsdom `maskImage` 归一化字符串断言差异,已修正为正则匹配,按规矩未重跑)。
+
+## D74 1.4.0 DSH 流式对话深度对齐:二级过程组、外显阶段回复、单行计划与工具卡细节(2026-12-07,1.4.0)
+
+背景:通读 DSH rc.5 `ui-chat` / `ui-conversation` / `ui-tool` 后(见 `/tmp/acp-ext-design/DSH-STREAM-STUDY.md`),确认四处与 DSH 主对话理念相反的设计:① 连续多工具在途/展开时逐行平铺而非按叙事断点收成二级过程组 `ChatGroupSeat`;② 1.3.1 `splitProcessAndAnswer` 把中间阶段回复一并吞入 `TurnProcessFold`;③ `PlanPanel` 默认摊开占首屏而非像 `TodoPanel` 收成一行;④ 通用工具 `rawInput`/`rawOutput` 纵向无限堆叠、长入参埋掉报错,且缺少省略号外 `summarySuffix` 与轮内 `TurnErrorRow`/`已停止` 标签。
+
+决策(纯客户端、零宿主改动,守 D46 / D47 / D49 / D55 / D56 / D62,`MainMonitor` 复用自动同步):
+1. **二级过程组 `ProcessGroupRow` + 外显阶段回复**(`src/client/turn-blocks.tsx` / `ChatDetail.tsx` / `locales.ts`):
+   - `segmentTurnBlocks` 按叙事断点(`text` / `compaction` / `content`)切分,连续 ≥2 步思考/工具组成 `ProcessGroupRow`(单步不套壳,失败工具不拆组);在途显示最近启动运行工具的活动+详情(150ms 逻辑驻留防频闪,零动画)或最新思考段,结束后按类别降序取前三且不报次数;点开走无框 `min(400px, 50vh)` 有界视窗(在途跟底上滚停、已结束从顶静读、静态上下渐隐、无 `sticky`);`useStableSegments` 按组复用成员数组引用守 D62。
+   - `ChatDetail` 用 `partitionTurnTimeline` + `TurnProcessTimeline` 替代 `splitProcessAndAnswer`,整轮折叠时所有阶段回复与最终答复常驻可见,展开后各过程段按原位呈现。
+2. **`PlanPanel` 默认收成一行**(`src/client/turn-status.tsx`):对齐 `TodoPanel`,默认折叠展示 `计划 · N 已完成 · M 进行中 · K 待办`(零值省略)及当前进行中条目摘要,点开才挂载清单/Markdown/文件详情。
+3. **工具卡细节三件套**(`src/client/turn-blocks.tsx` / `panel-chrome.tsx` / `ChatDetail.tsx`):
+   - `ToolBody` 通用 `rawInput`/`rawOutput` 放入 `ioCard`,各 `maxHeight: 150` 独立滚动 + `0.5px` 细线分隔(无 `sticky`),失败调用错误输出置顶。
+   - `ToolCard` 折叠行在省略号外新增 `[data-tool-suffix]`(`flex: none; white-space: nowrap`),承载非零退出码胶囊与 `+N -M` Diff 统计(平时静音灰,`.acp-tool-row:hover` / `[data-open]` 才着绿/红)。
+   - `ChatDetail` 新增 `TurnErrorRow`(静态 `data-dot-still` `StateDot` + 标题 + 原因 + 等宽错误码)与中止轮半截正文末尾 `11px` 灰标签「已停止」。
+
+测试与变异:新增 10 例(`client.spec.tsx` +9 至 248、`turn-status.spec.tsx` +1 至 10);五组定向变异(M1-1 关分组、M1-2 吞阶段回复、M2-1 PlanPanel 默认展开、M2-2 关失败输出置顶、M2-3 去已停止标签)全数 RED → 还原 GREEN;单次全量四套件 268/275(7 处均为三项机械问题:删空英文前缀键、修正 `main-monitor` mock 按钮选择器、D50 两组测试限定在 `[data-turn-head]` 内查 Tag,已全部修正并通过 `tsc`/`tsdown` 构建,按规矩未重跑)。
+
+## D75 一轮过程的内存与记录上限:按字节预算先省略输出、再丢块,提示说清丢了什么(2026-12-08,1.4.1)
+
+现象:用户截图,一轮在途 25 秒,详情页思考块上方出现「部分过程未保留」,问这是干什么的。那轮是 75 项清单合并,读了几十个文件,撞上了 D58 拍的 `HEAVY_BLOCK_MAX = 64`(只留最近 64 个工具 / 内容块,更早的整块丢掉)。提示有真实含义,但有四个问题:像存盘失败;贴在第一个块上方,像在说那一块残缺;不说丢了几个、哪些;64 太小。
+
+先量(本机真实轮日志 `~/.dsh/storages/acp-resume/turns`,80 个带块的轮,758 个工具 / 内容块,探针 `/tmp/d75-measure.mjs`):
+- 工具块的头(标题、类型、状态、时间、位置)平均 396 字符,p90 480;正文(content + rawInput + rawOutput)平均 6.2K、p50 4.0K、p90 16.8K、最大 25K;其中输入平均 0.7K、p99 4.4K。
+- **80 轮里 60 轮(75%)带着截断标记**,单轮落盘最多只剩 35 个工具块:落盘的 128 KiB 装块(`fitBlocks` 整块丢弃)比内存的 64 个更早丢东西。
+- 理论上限:一个工具正文最多约 48K 字符(content 16K + 两个原始值各 16 KiB)。64 个最坏约 3.1M 字符(不含图片:content 里的图片 base64 在内存里原样保留,旧上限对它不设防)。一帧在途快照带整轮,所以这个数同时是每 150 ms 一帧的上限。
+
+决策:
+- **内存:按正文字节预算,先省略输出、再丢块**(`src/turn-events.ts`):
+  - 一轮内所有工具 / 内容块的正文共用 `BODY_BUDGET_CHARS = 2M` 字符(序列化 JSON 长度,base64 也算)。超出时,按「正文最后一次变化」从旧到新处理:工具调用**省略输出**(`elidedTool`:去掉 `content` 和 `rawOutput`,`rawInput` 每个字符串截到 256、整体 1 KiB,标 `elided: true`,标题、类型、状态、时间、位置留着);内容块整块丢弃。刚变化的那一块永远不动,所以单个超大正文仍能看到。
+  - 一个已被省略的调用后来又收到输出(比如很早开始、最后才结束的构建命令),它会恢复成完整的,改由别的旧调用让位。只改状态不算。没有可省的内容(无输出、输入已经很短)的调用永远不标省略。
+  - `HEAVY_BLOCK_MAX` 从 64 提到 512,只用来限制「头」的个数:超过时最早的块整块丢掉。
+  - 上限推算:2M 正文 + 512 个头 × (0.4K + 1 KiB 输入)≈ 0.7M,一轮约 2.7M 字符,低于旧上限的最坏 3.1M,而且图片也计入了。按实测均值 6.2K 能完整保留约 300 个调用的正文,最坏(每个 48K)也有 40 个以上,其余调用只少了输出,仍在列表里。
+- **落盘:同样先省略再丢**(`src/turn-log.ts` `elideToFit`):128 KiB 一行不变(D21 的读缓存按整份日志常驻,不加大)。放不下时从最旧开始:工具调用省略输出、内容块丢弃;仍放不下再去掉已省略调用的输入;最后才走原来的整块丢弃与最终答复留头。真实数据里头约 0.4K,一行能列出约 300 个调用。
+- **计数随数据走**:快照带 `omitted: { dropped, elided }`;在途帧与轮记录在有 `blocksTruncated` 时一并带 `blocksOmitted`(零表示只截了文字,各块自己有说明);落盘的计数是内存丢弃 + 落盘丢弃,以及记录里仍被省略的调用数。旧记录没有计数。
+- **提示**(`src/client/turn-blocks.tsx` `omittedNotice`,`ChatDetail` 两处):
+  - 放在**轮次头部**:历史轮在指令之后、计划和所有块之前;在途在计划之上。不再贴着某个块,原来历史轮的这条在底部。
+  - 按计数措辞:「为控制内存和记录大小,本轮较早的 N 个工具调用只保留了标题和输入,输出已省略」/「本轮最早的 K 个步骤已省略」/ 两者合并。
+  - 只截了文字时不出这条,各块已有自己的说明。
+  - 没有计数的旧记录用「本轮过程较长,部分步骤已省略」,替换原来的「部分过程未保留」。
+  - 被省略的工具卡可展开,看到保留的输入和一行「输出已省略」。
+- 想看被省略的内容:目前没有办法找回,这一版只做到「看得出省略了哪几个调用」。要找回就得另存或放大记录,这次不做。
+
+测试:`turn-events.spec` +4(200 个读文件调用:全部在列、完整保留的个数正好是预算 / 单个正文、被省略的恰好是最旧的且只剩头和短输入;按最后变化省略,晚到的输出恢复、只改状态不恢复、无可省的调用不标;内容块超预算丢最旧、最新的单独超预算也留下;未超预算不报),原「丢最旧」用例补计数断言;`turn-log.spec` +1 并改写 3 例(4 × 40K 只省略最旧的 1 个而不是丢掉末个;7 × 20K 全部在列;130K 的调用被省略而不是丢掉、无输出的调用不标;400 个调用先省略输出再去输入、内存丢弃计数相加、只截文字写零计数);`client.spec` +4(历史轮头部计数提示在计划与块之前;措辞四种情况与旧记录;在途提示在计划之上;被省略的卡片展开见输入与说明)。
+
+## D76 详情页顶栏三行字体统一与在途空窗思考行(2026-12-08,1.4.1)
+
+现象(用户两张截图):① 在途刚派工 9 秒尚未收到首块输出时,指令块下方出现裸黑字「等待会话输出…」,既不走过程行 13px 灰字体系,文案也不真实(后端已在思考,只是首块未到);② 顶栏设置行「仅此会话设置 ·claude-opus-5.5 · xhigh」中 `DisclosureRow` 标题走 13px 次阶,而 `ChatSettings` 的 `collapsedContent` 未设字阶继承 14px 正文,且 `{' · '}` 在 flex 匿名文本节点下尾部空格被吞导致 `·claude-opus-5.5` 与后方 `·` 字号/间距双双失调;③ 元信息行(`backend · N 轮 · 时间 · cwd`)同样用字符串 `·` 拼接并走 12px,与上下行不统一。
+
+决策:
+- **在途空窗与状态行**(`src/client/ChatDetail.tsx`、`src/client/locales.ts`):
+  - 空窗等待态 `[data-live-waiting]` 对齐 DSH `ReasoningRow` / 过程行 24px 次阶体系(`--dsh-content-font-size-secondary` 13px、`--dsw-alias-label-tertiary` + 14px `IconThinkOutlineRegular` + 门控于 `active` 的 `TextShimmer`,守 D55/D56);文案改为真实状态 `正在思考…` / `Thinking…`。
+  - 同步将 `RunningWorkspace` 顶部状态行与 `[data-live-error]` 归入同一 13px 次阶样式,移除 `liveError` 中 1.2.2 后已不存在的「折叠后重新展开」过期指引。
+- **顶栏设置行**(`src/client/ChatSettings.tsx`):`仅此会话设置` 保持 `DisclosureRow` 弱色次阶标签,`currentModel` / `currentEffort` 拆为独立 `[data-settings-value]` 次阶值片段(`--dsh-content-font-size-secondary` / 24px / `--dsw-alias-label-secondary`),以 DSH 2×2 圆形点 `[data-settings-sep]`(`data-shimmer-decoration`)分隔,零 `·` 字符;图标提升为模块级常量并 `useMemo` 稳定 `collapsedContent`(D62)。
+- **顶栏元信息行**(`src/client/ChatDetail.tsx`):`[data-meta]` 同步切至 `--dsh-content-font-size-secondary` 次阶与 `[data-meta-item]` + 2×2 圆形点 `[data-meta-sep]` 分隔,空闲与运行态一致,零 `·` 字符。
+
+验证:`tests/client.spec.tsx` 更新 7 处旧 `·` 断言并新增 D76 4 例(`client.spec.tsx` 252 → 256),单次全量 `client.spec.tsx` + `main-monitor.spec.tsx` 266/266 全绿,`tsc`/`tsdown` 构建通过。
+
+## D80 指令块去掉二次折叠,超长展开改用有界视窗(2026-12-08,1.4.2)
+
+现象:用户截图指令块同时出现「查看指令 / 收起指令」与「展开全文 / 收起全文」两层折叠,且末尾要求(如「其余要求不变」)被第二层截断隐藏,点开一次以为只有这些内容。1.2.2 设第二层是因为当时焦点轮默认展开;1.3.1 后焦点轮指令默认收起、点开即表达看全文意图,第二层成为多余门槛。
+
+决策(`src/client/prompt-brief.tsx`,不动 `ChatDetail.tsx`):
+- **去掉第二层折叠**:删除 `showAll`、`isLongBrief`、`previewSections`、`textLinesTrimmed` 与「展开全文 / 收起全文」按钮;点「查看指令」立即渲染全部 `parsed.sections`,「收起指令」收起。保留 `clipAtBoundary` 供收起态预览使用。
+- **有界滚窗兜底**:展开体 `[data-brief-body][data-brief-viewport]` 采用与 1.3.4 思考块一致的透明有界视窗(`maxHeight: 'min(360px, 45vh)'`、`overflowY: 'auto'`、`overscrollBehaviorY: 'auto'`、随滚动更新静态上下渐隐 mask `data-scroll-up`/`data-scroll-down`、仅展开时挂 `ResizeObserver`、零 `sticky` D49、零动画 D55/D56)。
+- **顺查历史轮折叠卡**:1.3.1 瘦身后的历史折叠卡仅显示单行 `↗` 问题预览与单行答复预览,不套 `PromptBrief`,无二次折叠;点开历史轮后复用同一 `PromptBrief`,同步去掉第二层。
+
+验证:变异加回第二层按钮(`data-brief-expand-full`)→ `D80` 用例 ① 必红,还原后单次全量 `tests/client.spec.tsx` + `tests/perf-d77-batch2.spec.tsx` **264/264 全绿**(`client.spec.tsx` +2 至 258),`tsc`/`tsdown` 构建通过。
+
+## D82 `initialize` 携带 clientInfo,兼容校验 `Implementation` 的严格 agent(2026-12-08,1.4.3,PR #2 by zhangli85cn)
+
+背景:ACP 1.x 把 `InitializeRequest.clientInfo` 标为可选,本包因此从未发送。字节跳动 `@bytedance/doubao-cli` 2.39.2 会校验整个 ACP `Implementation` 对象,缺字段直接拒绝握手:
+
+```
+-32602 Invalid params: Product name is required. Provide a non-empty clientInfo.name in initialize.
+```
+
+真机探针(2026-12-07,doubao 2.39.2,逐条只改 `clientInfo`)确认要求是 **`Implementation` 的形状**而非「name 非空」这一句文案:
+
+| 发送的 clientInfo | 结果 |
+|---|---|
+| `{name}` | -32602 |
+| `{name, version: null}` / `{name, version: 1}` | -32602 |
+| `{name: " ", version: "1.0.0"}` | -32602 |
+| `{title, version}` | -32602 |
+| `{name, version: ""}` | 通过 |
+| `{name, version: "1.0.0"}` | 通过 |
+
+即 `name` 须为非空白字符串、`version` 须以字符串出现(空串可),与 ACP SDK 1.4.0 `zImplementation`(`name: z.string()`, `version: z.string()` 均为 required;ACP v2 更把 `InitializeRequest.info` 升为必填)一致。此前只能靠外部 stdio 中间层(shim)给 `initialize` 补字段才能接入豆包,多一层进程与维护面。
+
+决策(原 PR 编号 D75,合入时因与 D75 字节预算撞号改编为 D82):
+1. 新增 `src/client-info.ts`,导出 `ACP_CLIENT_INFO`(`Implementation` 类型,`name: 'dsh-acp-resume'`, `version` 取自本包 `package.json`,读取失败回落 `0.0.0` 以免读盘失败拖垮握手)。`connection.ts` 的 2 处 `initialize` 调用点(覆盖会话、probe、admin 三条路径)一律带上它。
+2. `connection-codex.ts` 原本手写 `{name, version: '0.1.0'}`,改指向同一常量,消除版本号长期停滞的重复字面量。
+3. **`src/run.ts` 不动**,继续遵守 D11 逐字基线与其 release preflight 机械门(`scripts/release.mjs:143`)。one-shot provider 因此仍不带 `clientInfo`;豆包这类严格后端走持久会话(池路径 `connection.ts`)即可,而 one-shot 接入严格后端留待 D11 正式修订时再摘入。
+
+测试:`tests/mock-acp-server.ts` 增加 `MOCK_CLIENT_INFO_FILE`(记录收到的 clientInfo)与 `MOCK_REQUIRE_CLIENT_INFO`(按上表实现豆包式严格校验);`tests/connection.spec.ts` 新增 3 例——会话/probe/admin 三条路径均发 `name`+`version`、严格 agent 下能开会话、原始无 clientInfo 报文确实被 -32602 拒绝(红/绿对照)。合并审验复核了 SDK schema、全部 `initialize` 调用点、全套测试与变异对照。
+
+## D84 工具卡展开态对齐 DSH `ToolRow`(2026-12-08,1.4.4)
+
+现象(用户截图 1.4.0 展开 `Find files mentioning kwork-sbx` 执行工具):① 「命令」下出现灰色横向滚动条(裸 `CommandText` 默认 `white-space: pre; overflow-x: auto`),「输入」框右侧出现生硬原生竖滚条;② 「命令」标签 / 命令文本 / 「输入」标签+`JsonTree` / 「输出:」正文四套字体混排,其中工具返回的纯文本 `content` 走了 `<DetailMarkdown variant="body">`(14px 正文把长路径折成四行);③ `JsonTree` 带 Chrome DevTools 紫键(`#881391`)红值(`#c41a16`),与 DSH `ToolRow` `.ioCard` 风格不符;④ 折叠行已有命令摘要,展开体又同时叠了裸「命令」区与重复 `{ command }` 的 `rawInput` 输入格。
+
+根因对照 DSH rc.5 `ToolRow.tsx` / `ToolRow.module.css` / `TerminalBlock.module.css`:DSH 主对话从不在工具展开态挂载裸 `CommandText` 或 `JsonTree`,而是对 shell/执行类统一走一张带 `--dsl-terminal-command-whitespace: pre-wrap` 的 `<TerminalBlock>`,对通用工具走单一 `12px/18px` 等宽字阶的两列 `.ioCard`(2 空格 `JSON.stringify` 纯文本 + 内缩圆角滚动条),且无外层 `borderLeft` 竖线。
+
+决策(`src/client/turn-blocks.tsx`、`src/client/panel-chrome.tsx`):
+- **执行类工具(`toolKind === 'execute'`)**:未含显式 `type: 'terminal'` 内容项时,把命令与纯文本 `content`(或 `rawOutput` 的 `stdout`/`stderr`/`output`,忽略纯 `exitCode`/`durationMs` 对象)合并渲染为单个 `<TerminalBlock className="acp-terminal-body">`;`.acp-terminal-body` 在 `MARKDOWN_COMPACT_CSS` 绑定 `--dsl-terminal-font: var(--dsw-font-markdown-code-block-small)`、`--dsl-terminal-line-height: 18px`、`--dsl-terminal-output-max-height: 224px`、`--dsl-terminal-gutter: 14px`、`--dsl-terminal-command-whitespace: pre-wrap`、`--dsl-terminal-line-whitespace: pre-wrap`、`margin: 0` 与 `0.5px` 边框,彻底消除横滚条。`rawInput` 仅在含非 shell 字段(`command`/`cwd`/`workdir`/`description`/`timeout*` 之外)时才额外展示剩余字段,消灭重复命令。D75 `elided: true` 且无输出时传 `background={true}` 仅显示命令横幅,避免矛盾提示「无输出」。显式 `type: 'terminal'` 项同步复用 `className="acp-terminal-body"`。
+- **通用工具与纯文本输出**:移除 `ToolBody` 内的 `JsonTree`、裸 `CommandText`、`RawTextPre` 与 `toolBody` 外层 `borderLeft`;工具 `content` 中的纯文本项(`type === 'content' && block.type === 'text'`)并入 `.ioCard` 的 `OUT` 格(按 `formatIoValue` 漂亮打印合法 JSON 字符串、其余按原样等宽展示,仍严格守住 Zed 规则:有 `content` 时不回显 `rawOutput`),富内容项(`diff`/`image`/`resource`/`resource_link`/`terminal`)保持官方原语。`.ioCard` 统一走 `12px/18px` 等宽字阶、`10px` 圆角、`0.5px` 边框;`.acp-io-section` 采用标签独占首行 + 正文另起满宽的纵向栈(`padding: '10px 14px'`、`maxHeight: 150`、`overflowY: 'auto'`、`overscrollBehaviorY: 'auto'`,零 `sticky` 守 D49)并配 DSH 同款内缩圆角滚动条 CSS,使无冒号标签(`输入` / `输出`)与 JSON 首行 `{` 清晰分离;终端命令/输出与 `.ioCard` JSON/文本正文在展示层统一经 `shortenDisplayPath` 按 `cwd` 相对化并缩写 `~/`、并剥离后端冗余的 `输出:`/`Output:` 首行标题,同时通过 `TerminalBlock` 的 `copyText` 与 `.ioCard` 正文的 `title` 保留完整原文;保留 D74 失败调用红字 `OUT` 置顶于 `IN` 上方。
+- **去掉全站 3px 彩色左竖条(`StatusRail` / `PanelCard.rail`)**:DSH 主对话与子代理面板均不画左侧 3px 彩色竖条,D79 去灰壳后焦点轮与运行态左侧蓝/红/橙竖条成了整页唯一重色块且与行首 `StateDot` + 文字三重冗余。移除 `panel-chrome.tsx` 的 `StatusRail` / `railStyle` / `RailState` / `RAIL_COLORS` 导出及 `PanelCard` 的 `rail` 属性(`PanelCard` 统一 `0.5px solid var(--dsw-alias-border-l2)` 四边一致),`ChatDetail` 的 `RunningWorkspace` / `FocalTurnCard` / `TurnRow` / `EventRow` 全部去掉 `StatusRail` 并统一以行首 `ChatStateDot` + 标签/`TurnErrorRow` 表达状态;`ChatsPanel` 与 `TeamSection` 卡片同步去除 `rail` 参数,状态仅由静态 `StateDot` 与标签承担。
+- **永久纪律(写入 `docs/LESSONS.md`)**:1.4.0 交付时从未在真实浏览器中点开工具卡截图核验,仅凭 jsdom 属性断言放行。此后凡改动交互展开态/浮层/样式排版,必须在真实浏览器(`ego-browser` 加载真实 DSH `ui-primitives` + `design-platform.css`,416px 侧栏宽)点开截图肉眼验收并量算横滚溢出与计算字体。
+
+验证:真实 Chromium(`ego-browser`,416px 侧栏宽度,实载 DSH `design-platform.css` + `scrollbar.css` + `ui-primitives`)四类展开工具卡(执行 grep+输出 / 通用 JSON+150px 滚动 / 失败报错置顶 / Diff)实机截图验收通过,四卡横滚溢出全为 `[]`、`.ioCard` 标签与正文计算字体完全一致(`12px/18px SF Mono`)。双组变异对照(① 去掉 `extraExecuteInput` 过滤 → `D84` ①② 必红;② 在 `ChatDetail` 加回 `3px solid` 左竖条 → `D84` ⑤ 必红)均确认有效;单次全量 `surface-d79.spec.tsx` + `panel-chrome.spec.tsx` + `client.spec.tsx` **270/270 全绿**(`client.spec.tsx` 258 → 263),另 `main-monitor.spec.tsx` + `perf-d77*.spec.tsx` 均绿,`tsc`/`tsdown` 构建通过。
+
+## D85 右侧栏直接对话与在途插话（2026-12-08，1.5.0）
+
+背景：右侧栏会话详情页此前仅支持查看历史、实时流与修改模型/强度，在途纠偏或结束后继续追问仍需切回主对话让主模型转达，不仅多一层延迟，还易在转述中失真。但若面板直发不走主会话的后台任务链，又会造成主模型对子代理最新状态的认知分叉。
+
+核心原则：**谁发不重要，子会话的 owner 是谁才重要**——从面板发、从工具发，完成通知统一回 owner，不设「是否通知主会话」开关。
+
+> **修订（2026-12-09，D89，1.7.0）**：上述「面板发的和工具发的走同一条线」精确为——**对已派工会话**（由主模型工具创建、或已绑定派工的角色）仍走同一条线（`notifyOwner` 默认 `true`，挂 owner job 通知主会话，冷会话诚实拒绝）；**用户从零通过右侧栏「新建 ACP 对话」开启的直聊**（`acpResume/start`）默认 `notifyOwner: false` 不挂 job。理由：用户直接开 ACP 对话的意图是不打扰主模型，且常在空白/未激活主会话下发起，若强挂 job 会直接撞 `JOB_OWNER_NOT_LIVE` 并在活会话上白唤醒主模型。
+>
+> **再修订（2026-12-09，D94，1.8.0）**：进一步精确为——**右侧栏输入框主动发新轮（非在途 steer）统一默认静默追问（`notifyOwner: false`）**，不再按「直聊 vs 已派工」出身切默认；**仅已派工（非 `direct`）会话提供「完成后同步给主会话」显式勾选（默认关、发送后复位）**，勾选时才传 `notifyOwner: true` 挂载独立 `kind: 'acp-user-chat'` 同步任务并附 `[用户主动对话·仅同步]` 标签与非派工行为边界提示（冷主会话此时诚实拒绝，不降级）。理由见 D94：DSH `tool-jobs` 无 per-job `quiet` 开关，挂 job 必在空闲主会话触发 `wakeup` 唤醒主模型；且默认静默同时打通冷会话追问并消除「挂 job 叫醒主模型误接手调度」的风险。
+
+决策：
+1. **D44 写边界守恒**：右侧栏详情页（`ChatDetailBody`）仅在 `!readOnly && currentSessionId !== undefined && chat.ownerSessionId === currentSessionId` 时于底部固定停靠区挂载输入框（零 `sticky`，守 D49）；跨会话全宽监控台 `MainMonitor` 无 seat，继续严守只读 +「回所属对话 ↗」。
+2. **宿主新增 2 个写 Remote（`src/panel.ts`）**：
+   - `acpResume/send(chatId, message, sessionId)`：走 `ownedChat`（D44）与 `pool.assertSendable`（D6 单飞：在途拒绝），通过 `index.ts` 动态传入的 `jobs` / `agents` getter 调 `jobs.start({ kind: 'acp-chat', owner, label: '[面板] …', run })` 复用 `runTurnAsJob`（D17），支持空闲与已释放会话自动 `session/load` 重连。job 输出首行先行写入 `[用户从右侧栏直接发送] 指令：<200 字单行截断>\n`，使主会话被完成通知唤醒时知晓触发来源与指令内容。
+   - **冷会话诚实拒绝、绝不静默降级**：当 `jobs.start` 报 `JOB_OWNER_NOT_LIVE`（或 `JOB_CONTROLLER_UNAVAILABLE` / 无 `jobs` 服务）时，映射为固定安全错误码（`acp-resume/owner-not-live` / `acp-resume/job-unavailable` / `acp-resume/job-limit` / `acp-resume/chat-busy`，不回显原始错 D31）直接拒绝，前端行内提示「主会话不活跃，无法挂载后台任务；请回所属对话发送」并附「回所属对话 ↗」按钮，不静默退回无 job 直跑。
+   - `acpResume/steer(chatId, message, sessionId)`：走 `ownedChat`（D44），在途时直调 `pool.steer` 跳过主模型、沿用原在途 job 通知；后端不支持 steer 或无在途轮时映射为安全错误码（`acp-resume/steer-unsupported` / `acp-resume/no-in-flight`）。
+3. **steer 统一留痕（修订 D18）**：`TurnBlock` 新增 `{ kind: 'steer', text, at }` 叙事块，`TurnTimeline.recordSteer` 与 `pool.steer` 联动——**面板 steer 与工具 `acp_chat_steer` 两条路径统一记录**、实时帧立即可见、结算随 `blocks` 落盘 `turns/<chatId>.jsonl`（不改 `registry.json`，D6 不变）；`TurnBlocks` 将 `steer` 视为叙事断点，不被过程组折掉，行内标注「用户插话」。
+4. **输入框分态与旧宿主兼容**：`PanelChat` 补齐 `steer?: 'supported' | 'unsupported' | 'unknown'`（含 `snapshot-equal.ts`）；空闲（对话）、已释放（自动重连对话）、在途支持（插话）、在途不支持（禁用 + 提示）、提交中（锁定防双发）；旧宿主缺 `send`/`steer` 时沿用 D44 `HostReloadRequired` 提示重启 DSH。`src/run.ts` 不动。
+
+## D86 监控台顶栏设置链样式对齐与设置入口自动展开定位（2026-12-08，同进 1.5.0）
+
+背景：监控台顶栏「插件设置 ↗」与右栏「回所属对话 ↗」视觉偏硬（带框方块按钮）；更关键的是，DSH `pluginNavigation.openBundle(packageName)` 仅接受包名、不提供锚点参数，用户从监控台「插件设置 ↗」或右侧栏「前往插件设置 ↗」跳入插件详情页时落到顶部 README，而下方两段配置按 1.3.2 默认收起，难以一眼找到设置。
+
+决策：
+1. **顶栏动作统一扁平 ghost 文字链（`src/client/MainMonitor.tsx`）**：左列「插件设置 ↗」与右栏「回所属对话 ↗」统一改用无边框 `variant="ghost"` 轻文字链（`height: 24px`、`padding: 0 6px`、次级文字色、零边框/阴影），对齐 DSH 顶栏动作风格。
+2. **两个入口两种意图，一次消费不污染（`src/client/ProfileSettings.tsx`）**：
+   - 从左侧「插件」图标直接进入详情页：沿用 1.3.2，两段配置默认收起，首屏优先展示组件/版本/README。
+   - 从监控台「插件设置 ↗」或右侧栏「前往插件设置 ↗」点击进入：`openPluginBundleSettings` 调用 `openBundle('dsh-acp-resume')` 前写入一次性聚焦标记（内存旗标 + `sessionStorage['dsh-acp-resume/focus-settings']` + 同窗口 `CustomEvent/Event`），`BundleConfig` 挂载或收到事件时立即消费并清除，自动展开「ACP 会话配置」并 `scrollIntoView({ block: 'start', behavior: 'auto' })`（同步 + 一帧 rAF 兼容异步 README 撑高，无平滑动画守 D55/D56；旧宿主/无 `scrollIntoView` 或禁用 `sessionStorage` 时安全降级不报错）。
+3. **补完：插件设置页收起摘要与侧栏次阶信息行字阶/分隔符统一（2026-12-08，1.5.1）**：
+   - 1.5.0 遗漏了插件详情页两段 `DisclosureRow` 收起摘要（`ProfileSettings.tsx` 仍用 `' · '` 字符拼接且未设字阶，继承 14px 正文与 13px 标题混作一层）。
+   - 在 `src/client/panel-chrome.tsx` 抽取共享原语 `MetaDot`（2×2 圆形点 + `data-shimmer-decoration`）、`SECONDARY_ROW_TEXT_STYLE`（`--dsh-content-font-size-secondary` / 24px 行高轴）与 `GHOST_LINK_STYLE`，`ChatSettings`、`ProfileSettings`、`ChatsPanel`、`MainMonitor` 统一复用、零复制。
+   - `ProfileSettings` 挂载 `MarkdownCompactStyle` 并为两段标题挂 `titleClassName="acp-config-title"`（`label-secondary` + `font-weight: 500`），摘要项走次阶 13px + `label-tertiary` + `MetaDot`，`summarizeMain` / `summarizeDispatcher` 改回字符串数组。
+   - 顺手清查侧栏 `ChatsPanel` 同类 `' · '` 与非次阶摘要：顶栏 `[data-count="states"]`、后端状态收起摘要、底部「已释放 (N)」展开行全部切换次阶 13px + `MetaDot`（`DisclosureRow` 保留 flex 零宽空格以维持无障碍可读名）；后端状态底栏「前往插件设置 ↗」复用 `GHOST_LINK_STYLE`。`TeamSection` 团队切换器走官方 `Menu` 纯字符串 `label` 不适用 JSX 圆点，保持不变。
+
+
+## D87 三端统一百分比上下文条与 Kiro `_meta.kiro` 接入（2026-12-08，1.5.1）
+
+### 事实查证（实抓线协议 + 真实轮日志统计）
+
+对本机 `~/.dsh/storages/acp-resume/turns/*.jsonl` 按 D58 上线时间点（`2026-12-07 11:20:55`）前后分段统计，并对三个真实 CLI 实抓 JSON-RPC 原始流：
+
+| 后端 | D58 后带 usage 轮数 | 线协议来源 | 关键事实 |
+|---|---|---|---|
+| `agy` (`1.5.20`) | 131 / 131 (100%) | 标准 ACP `usage_update` | `{ used, size }`（如 `{used: 11252, size: 1048576}`）；此前全量 17.6% 仅因 D58 前旧日志不含 `usage` |
+| `codex` (`0.170.0`) | 27 / 27 (100%) | Codex 私有 `thread/tokenUsage/updated` | `last.totalTokens` + `modelContextWindow`（如 `25530 / 828400`）；此前 3.5% 同因 D58 前旧日志 |
+| `kiro-cli` (`3.9.0` V3) | 0 / 83 (0%) | 私有 `session_info_update._meta.kiro` | **从不发标准 `usage_update`**；改为经 `session_info_update._meta.kiro`（`kind: "context_usage"`）发 `usagePercentage`（如 `0.9`、`1.3926`）与 `summarizationThreshold`（`80`），且 `summarizationThreshold` 在 `session/new` 后与 `session/prompt` 结束后下发、轮内帧往往省略 |
+
+### 决策
+
+1. **数据层保持 D58「只存原始协议值，绝不伪造 token 数」（`src/turn-events.ts`、`src/connection.ts`、`src/connection-codex.ts`）**：
+   - `TurnUsage` 扩为判别联合：
+     - `{ kind?: 'tokens', used, size, included?, remaining?, cost? }`（`kind` 可选以无缝兼容 D87 之前落盘的 158 条无 `kind` 旧记录；新产出统一写 `kind: 'tokens'`）。
+     - `{ kind: 'percent', usedPercent, threshold?, cost? }`（`usedPercent` 为 `0–100` 原始百分比，不做反向折算或假造 token 总量）。
+   - `TurnEvent` 的 `usage` 分支由扁平交叉类型改为 `{ kind: 'usage'; seq: number; usage: TurnUsage }`，避免两层 `kind` 键冲突，与 `{ kind: 'plan'; seq; plan }` 对称。
+   - `connection.ts` 新增 `kiroContextUsage` 解析 `session_info_update._meta.kiro`（仅认 `kind === 'context_usage'`，其余 `_meta.kiro` 继续按 `info` 处理，不误吞标题更新）；确认 `validateSessionUpdate` 与 ACP SDK `zod.gen.js` 均原样透传 `_meta`。连接实例在 `observeSessionInfo` 中记录会话级 `kiroCompactionThreshold`（同时在 `remoteSessionId === undefined || params.sessionId === remoteSessionId` 时捕获，消除 `session/new` 同包突发的时序竞态），轮内 `context_usage` 帧省略 `summarizationThreshold` 时自动附带该阈值。
+2. **展示层全面对齐 DSH rc.5 `ContextMeter`（`src/client/turn-status.tsx`、`src/client/locales.ts`）**：
+   - 核实 DSH 官方 `ui-conversation/src/client/skeleton/ContextMeter.tsx` 与 `locales.ts:70,469`：官方只展示**已用百分比**单数字（中文 `上下文已用 {percent}%` / 英文 `{percent}% of context used`），4px 圆角条从左到右按已用比例填充，无反向「剩 xx%」文案。
+   - `UsageBar` 三端统一改按已用百分比渲染：`0` 与 `>=10%` 取整（与 `ContextMeter` 一致），`0 < p < 10%` 保留 1 位小数（兼顾 1M 窗口早期轮次可辨性）；悬停 `title` 保留 `tokens` 模式的原始 `used / size` 计数及费用。
+   - 仅在携带合法 `threshold`（`0 < t < 100`，如 Kiro 的 `80`）时，在进度条对应百分比处绘制 1.5px 竖向刻度（`data-usage-threshold`，悬停提示「到 80% 自动压缩」/「Auto-compacts at 80%」），并在 `rawPercent >= threshold`（无阈值时仍沿用 `>= 85%`）切换警告色；Codex / agy 无阈值则不画刻度。零动画，守 D55/D56。
+
+### 验证
+
+- 真实 Chromium（`ego-browser`，416px 侧栏宽，实载 DSH `design-platform.css` + `ui-primitives`）完成 `agy` / `codex` / `kiro` 三端全状态截图肉眼验收（低占比 / 中占比 / 警告态 / 英文态 / 旧无 `kind` 记录 / Kiro 80% 阈值刻度）。
+- 变异对照：临时禁用 `connection.ts` 的 `kiroContextUsage`（直接返回 `undefined`），D87 Kiro `_meta` 集成测试必红（`kind: 'info'` 而非 `kind: 'usage'`）；恢复后转绿。
+- 受影响 9 个 spec 文件单次运行：`live-buffer.spec.ts` (5/5)、`turn-events.spec.ts` (27/27)、`turn-status.spec.tsx` (11/11)、`perf-d77-batch2.spec.tsx` (6/6)、`main-monitor.spec.tsx` (13/13)、`panel.spec.ts` (37/37)、`client.spec.tsx` (263/263)、`connection.spec.ts` (73/73) 一次性全绿；`connection-codex.spec.ts` 首轮 51/52（仅 1 处测试断言漏补 `kind: 'tokens'`），补齐后该单测定向验证通过。`tsc` + `tsdown` + `tsc client` 零错误。
+
+## D88 全站清除渲染态 `' · '` 与裸像素字号 + CI 静态守卫（2026-12-08，1.5.2）
+
+背景：列表页（1.3.0）、单会话设置行（D76）、插件详情摘要（D86）与底部「已释放 (N) · 展开」先后四次因手写 `' · '` 拼接或硬编码字号出现字体/层次不一致，全靠截图返工。
+
+决策：
+1. **DSH 字阶核查与共享 token 阶梯（`src/client/panel-chrome.tsx`）**：
+   - 查清 DSH `packages/client/ui-theme/src/styles/gradient-shadow-text.css`：官方仅定义 `--dsh-content-font-size`（14px）、`--dsh-content-font-size-secondary`（13px）与 `--dsw-font-markdown-small-font-size`（12px），无 `--dsh-content-font-size-tertiary`。
+   - 统一在 `panel-chrome.tsx` 导出 `FONT_SIZE_BODY` / `FONT_SIZE_SECONDARY` / `FONT_SIZE_SMALL` / `FONT_SIZE_MICRO`（`calc(var(--dsh-content-font-size-secondary, 13px) - 2px)`，沿用 `turn-blocks.tsx` 既有写法）及 `SECONDARY_ROW_TEXT_STYLE` / `SECONDARY_INLINE_TEXT_STYLE` / `DISCLOSURE_TITLE_CLASS` / `META_DOT_INLINE_STYLE`，全 `src/client/*.tsx` 消除所有裸数字 `fontSize`。
+   - 信息主行（`PlanPanel` 折叠进度、`MainMonitor` 顶栏摘要、卡片主名等）归次阶 13px；有意的 12px 弱标注（`sectionCount`、`id`、表单控件、提示、时间）走 `FONT_SIZE_SMALL`；11px 微标注（徽标、代码片段、辅助计数）走 `FONT_SIZE_MICRO`。
+2. **渲染态 `' · '` 一次清零**：
+   - 全部渲染态中点拼接改为共享 `<MetaDot />`：`ChatsPanel`（D28 额度行保留原「剩 X%」文案、工作流运行行与无成员步骤）、`MainMonitor`（顶栏统计拆 `monitorRunning` + `monitorTotal`、分组计数、底部「已释放 (N)」补齐两层标题与圆点副文）、`TeamSection`（实查官方 `MenuItem.label` 为 `ReactNode`，团队切换器下拉项一并改用 `<MetaDot />`）、`turn-status.tsx`（`PlanPanel` 进度摘要并去重 `planSep`）、`ChatDetail`（过程总控、截断提示、重连事件行并去重 `metaSep`）、`ChatSettings`（未提供提示）、`ProfileSettings`（字段帮助说明）、`turn-blocks.tsx`（`ProcessGroupRow` 实时活动行拆为 `title` + `collapsedContent` 省略详情并去重 `styles.sep`）。
+   - 仅原生 HTML `title` / `aria-label` 与纯字符串 `formatTurnTime` 保留纯文本 `' · '` 并加 `// lint-allow: plain-text-dot` 显式豁免。
+   - `ChatsPanel`（后端状态/近期工作流/已释放）、`MainMonitor`（已释放）、`TeamSection`（空闲角色）统一为 `DisclosureRow` 挂 `titleClassName={DISCLOSURE_TITLE_CLASS}`，与 D86 插件配置两层标题一致。
+3. **静态 lint 守卫入 CI（`scripts/check-client-style.mjs`）**：
+   - 零外部依赖 ESM 脚本检查 `no-middle-dot-join` 与 `no-raw-font-size`，接入 `package.json`（`check:client-style`、`prepack`）与 `.github/workflows/ci.yml`，并配 `tests/check-client-style.spec.ts` 单测。
+
+## D90 角色实例并行（`instance` 参数，2026-12-08，1.6.0）
+
+**背景**：同一主会话跨项目派工时，D27 的 `(owner, team, role)` 单绑定叠加 D64 的 `cwd` 冲突保护，导致同一个角色（如 `reviewer`）无法同时在项目 A 与项目 B 并行工作——要么先释放旧会话丢掉上下文，要么改用无角色约束的自由会话。
+
+**三条用户定案**：
+1. **独立 `instance` 参数**（拒绝 `role#instance` 复合字符串）：`acp_chat_send` / `steer` / `stop` / `close` 在 `roles` 开启时新增可选 `instance?: string`（校验复用 `NAME_PATTERN` `/^[\p{L}\p{N}_-]{1,32}$/u`，仅配 `role` 使用，配 `chatId` 报错）。省略或空串指向默认实例，单实例用法零变化。
+2. **本版不含运行时 `backend` 覆盖**：多实例复用同一角色蓝图的 `backend` 与 `seeding`，配合 D64 `cwd` 区分工作目录，避免跨后端组合导致蓝图失真与 UI 复杂度膨胀。
+3. **待命卡收敛规则**：同一角色在当前团队下只要已有**任意实例**（默认或命名，无论运行置顶、活跃还是已释放），`TeamSection` 均不再为该角色生成未派待命卡。
+
+**实现要点**：
+- **花名册与池（`src/roster.ts` / `src/team-config.ts` / `src/team-view.ts` / `src/pool.ts`）**：
+  - `RosterEntry` 新增可选 `instance?: string`（D6 加法兼容，`version: 1`），默认实例写盘省略，旧单实例 `registry.json` 读写逐字节不变。
+  - `Roster` 的 `resolve` / `register` / `remove` 与池的单飞锁 `roleKey` 均扩为 `(ownerSessionId, team, role, instance)`；`bindingOf` 与 `projectChatTeamView` 投影内存 `instance?` 到 `PooledChatInfo`。
+  - D64 `roleCwd` 按实例生效；默认实例目录冲突报错保留原前半句并在末尾追加 `(or pass instance to open a separate instance)`；命名实例新建会话的 `label` 记为 `${role}/${instance}` 以便纯文本页签区分。
+- **工具层（`src/tools.ts`）**：`send` / `steer` / `stop` / `close` 统一通过 `targetOf` 校验 `instance`（禁止与 `chatId` 混用、校验 `NAME_PATTERN`）；`list` 在 `role` 列输出 `<role> (instance <name>)`；`SEND_OUTPUT` 与 `DispatchCardMeta` 透出 `instance`，后台任务标签为 `role/instance`（非默认团队 `[team] role/instance`）。`acp_workflow` 暂不动，继续使用默认实例。
+- **客户端视图（`src/client/*`）**：
+  - 抽出零依赖 `src/client/meta-dot.tsx`（`panel-chrome.tsx` 原样重导出），供轻量入口 `tool-view.tsx` 与侧栏/监控台共享同一 `<MetaDot />` 2×2 圆点与 `META_DOT_COMPACT_STYLE`（守 D88 静态 lint，渲染态零 `' · '`）。
+  - `TeamSection`（`TeamRoleCard`）、`ChatsPanel`（已释放角色徽标，同时把 `releasedTeamChats` 角色并入待命卡过滤集合落实规则 ③）、`MainMonitor`、`ChatDetail` 标题与 `AcpToolView` 派工卡在存在 `instance` 时统一渲染 `role` + `<MetaDot />` + `instance`；`snapshot-equal.ts` 纳入 `chat.instance` 比较守 D62。
+
+
+## D89 右侧栏顶部页签直接开 ACP 对话（方案 C+，2026-12-09，1.7.0）
+
+**背景**：用户希望在右侧栏顶部页签直接发起 ACP 对话，借助右侧栏现有 IDE 页签能力（多开、分屏、浮窗、一键全屏、结构化过程块与上下文进度条）直接与 ACP 后端对话，而不必经过主模型转述或触发主模型推理。经核查 DSH rc.5 `slot-catalog` 与 `ui-sidebar-right` 源码：右侧栏顶部 `+` 按钮硬绑定到 Guide 引导页，原生扩展入口是 `sidebarRightTabs.register({ guide })` + `sidebar.right.tab.guide.entry`（官方 `TerminalGuide` 同款分裂卡：主点开默认，下拉 `▾` 选目标后 `replaceTab: true`）；同时发现若完全沿用 D85 强挂 owner job，空白/未激活主会话会在 `jobs.start` 上直接撞 `JOB_OWNER_NOT_LIVE`，活主会话也会每次白唤醒主模型。
+
+**用户定案（方案 C+）**：① 入口落在右侧栏顶部页签（`+` 引导页卡 + `ChatsPanel` 顶栏 `[+]`）；② 直聊默认不通知主模型，同时保留 `ownerSessionId = currentSessionId`（零新概念，复用 D44 / 工作区 `cwd` / 列表与监控台归属 / D48 `ChatSettings` / D6 `registry.json` 格式不变）。
+
+**实现要点**：
+- **宿主（`src/panel.ts`、`src/pool.ts`）**：
+  - 新增 `@Remote start(sessionId?, options?: { backend?, role? })`：严守 D44 `requireSessionId`，校验参数（拒绝同时传 `backend` 和 `role`），读取 `workspaceDirFor(owner)`（独立直聊在无工作区时回落 `process.cwd()`，按角色启动缺工作区返回 `acp-resume/workspace-required`），调用 `pool.start` 或 `pool.startForRole`（传活会话 `permissionResolver`）。新建会话记入内存集合 `directChats`（不落盘 `registry.json`，守 D6；`purge` 时清理），并在 `list()` / `turns()` 投影内存可选字段 `direct?: true`；已派工角色经 `start({ role })` 重开时保持 D85 属性不转为直聊。失败统一经 `mapStartError` 映射为 D31 安全错误码（不回显原始错误）。
+  > **修订(2026-12-09,D93,1.7.1)**:「`directChats` 内存集合、不落盘」改为注册表条目可选字段 `direct: true`(内存集合在 DSH 重启或面板服务重建后丢失,直聊随即退回已派工语义);无工作区时回落 `os.homedir()`,不再用 `process.cwd()`(桌面版宿主进程目录是 `~/.dsh/profiles/desktop`)。详见 D93。
+  - 扩展 `@Remote send(chatId, message, sessionId?, notifyOwner?)`：仍过 D44 `ownedChat` 与 D6 `assertSendable` 单飞守卫；`shouldNotify = notifyOwner ?? !this.directChats.has(id)`——**直聊默认 `false`** 直调 `pool.send`（不触碰 `jobs.start`，空白/冷主会话可聊；`permission: ask` 在活会话仍桥接 `permissionResolverFor(owner)`，冷会话 fail-closed；服务销毁时中止在途直聊控制器）；**D85 已派工会话默认 `true`** 行为零变化（同步修订 D85）。
+- **客户端（`src/client/DirectChatLauncher.tsx`、`index.ts`、`ChatsPanel.tsx`、`ChatDetail.tsx`、`MainMonitor.tsx`、`chats-source.ts`、`face.ts`、`snapshot-equal.ts`、`locales.ts`）**：
+  - 注册 `DIRECT_CHAT_ID`（`dsh-acp-resume/direct`，`kind: 'acp-resume.direct'`，`multiple: true`）到 `sidebarRightTabs`、`sidebar.right.tab.guide.entry`（`DirectChatGuideEntry`）与兜底 `sidebar.right.pane.tab`（`DirectChatTabStarter`，兼容从 Guide「更多」菜单打开）。
+  - 共享 `buildDirectChatMenuEntries` + `unprovisionedRolesOf`：展示 `BackendStatusSource` 中 `readiness === 'ready'` 的后端（默认后端置顶并标「默认」）及当前激活团队下未绑定的空闲角色；`ChatsPanel` 顶栏 `↻` 旁挂载复用同一菜单的 `DirectChatTopbarButton`（`[+]`）。
+  - `ChatDetailBody` 对 `chat.direct === true` 在提交时传 `notifyOwner = false`（已派工会话维持原 2 参调用兼容 D85）并显示直聊提示文案；详情页顶栏、`ChatsPanel` 卡片与 `MainMonitor` 列表行对 `chat.direct === true` 显示轻量化中性 `Tag`「直聊」（`snapshot-equal.ts` 纳入 `chat.direct` 比较守 D62）。新文案与组件全量通过 D88 `check-client-style.mjs`（零 `' · '`、零裸数字 `fontSize`）。`src/run.ts` 与 `registry.json` 格式零改动。
+
+**验证**：
+- 三组变异对照全确认必红：① `panel.ts` 直聊误挂 job（`shouldNotify = notifyOwner ?? true`）→ `d89-direct-chat-host.spec.ts` 直聊用例必红（`owner session is not live`）；② D85 路径默认变 `false`（`shouldNotify = notifyOwner ?? false`）→ D85 守卫用例必红（`jobId` 为 `undefined`）；③ `start` 绕过 `requireSessionId` → D44 守卫用例必红（未抛 `RemoteError`）。
+- 受影响 8 个 spec 文件单次运行：`d85-composer.spec.tsx` (4/4)、`d89-direct-chat-client.spec.tsx` (6/6)、`perf-d77-batch2.spec.tsx` (6/6)、`main-monitor.spec.tsx` (13/13)、`d85-panel-chat.spec.ts` (7/7)、`panel.spec.ts` (37/37)、`client.spec.tsx` (263/263) 一次性全绿；`d89-direct-chat-host.spec.ts` 修正 3 处测试夹具（`sessions` 数组形态、无 `systemPrompt` 轮次计数、`MOCK_PERMISSION` + 嵌套 `outcome`）后定向复跑全绿。
+- 真实 Chromium（`ego-browser`，416px 侧栏宽，实载 DSH CSS + `ui-primitives`）完成 4 场景截图目视验收（引导卡 + 下拉、顶栏 `[+]` + 直聊卡、空白主会话 0 轮直聊详情页、空白主会话发消息成功 `jobs=0 / notifyOwner=false` 零横滚溢出）。`check-client-style.mjs`、`tsc`、`tsdown`、`tsc client` 全绿。
+## D91 Codex MCP 授权请求（`mcpServer/elicitation/request`）适配与 `approvalPolicy` 提示（2026-12-09，1.6.1）
+
+**根因与协议核查（Codex CLI 0.170.0 `codex app-server generate-ts` / `generate-json-schema` + DSH `cua-mcp`）**：
+1. **Codex 0.170.0 `ServerRequest` 全集（10 个方法）**：
+   - `item/commandExecution/requestApproval`、`item/fileChange/requestApproval`、`item/permissions/requestApproval`（既有 3 项，注：核查发现 Codex 0.170.0 中 `item/permissions/requestApproval` 的响应 schema 已改为 `{ permissions, scope }`，留待单独核验修复，本条不扩大范围；2026-12-09 已由 D92 实抓核验并修复）。
+   - `mcpServer/elicitation/request`：**此前未接入，走兜底回 `-32601 Method not found`**，导致 `approvalPolicy: on-request` 下 Computer Use 等 MCP 应用授权无法弹出。
+   - 其余 6 项（`item/tool/requestUserInput`、`item/tool/call`、`account/chatgptAuthTokens/refresh`、`attestation/generate`、legacy v1 `applyPatchApproval` / `execCommandApproval`）仅在实验特性/动态工具/外部 token/显式 capability 开关下才会下发，当前无需接入。Codex 0.170.0 无 `mcpServer/roots/*` 服务端请求。
+2. **线协议差异（不能直接回 `{ decision }`）**：
+   - 请求参数 `McpServerElicitationRequestParams` 含 `threadId`、`turnId: string | null`、`serverName`、`mode`（`'form' | 'openai/form' | 'openaiForm' | 'url'`）、`message`、`_meta`，form 模式附 `requestedSchema`，url 模式附 `url` / `elicitationId`。
+   - 响应体 `McpServerElicitationRequestResponse` 要求 `{ action: 'accept' | 'decline' | 'cancel', content: JsonValue | null, _meta: JsonValue | null }`（不是 `{ decision }`）。
+   - 两种真实 Computer Use 载荷：Codex 内置 MCP 工具审批发空表单 `{ properties: {} }`（`_meta.codex_approval_kind: 'mcp_tool_call'`）；DSH `cua-mcp` 发单选枚举表单 `{ properties: { decision: { type: 'string', enum: ['Allow for this session', 'Deny', 'Always allow'] } }, required: ['decision'] }` 且在 `accept` 时强制校验 `content.decision`。
+3. **不扩 D25 ask 桥，复用既有单选 `userQuestionPermissionResolver`**：
+   - `APPROVAL_METHOD` 纳入 `mcpServer/elicitation/request`；新增 `resolveCodexApprovalResponse` 统一在 `connection-codex.ts` 返回精确 JSON-RPC `result`（`{ decision }` 或 `{ action, content, _meta }`），保留 `resolveCodexApproval` 签名兼容。
+   - 空表单确认：`allow` → `{ action: 'accept', content: {}, _meta: null }`，`reject` → `decline`，`ask` → 弹窗单选（Allow / Reject / Cancel）。
+   - 单选枚举表单（支持 MCP 2025-11-25 全部三种 enum 变体：`enum`、`enum+enumNames`、`oneOf[{const,title}]`，上限 20 项）：`ask` 直接将各选项映射为 `choice:i`，选中后回填 `{ action: 'accept', content: { [field]: value }, _meta: null }`；`allow` 仅在有合法 schema `default` 时自动接受，无默认则 fail-closed 回 `decline`（不盲猜选项语义）。
+   - 单布尔确认与全必填带默认值的表单同样支持；自由文本/数字/多字段无默认值表单无法通过单选桥填写，统一 fail-closed 回 `decline`（不回 `-32601`、不伪造 `content`）。
+   - `mode: 'url'`：`allow` 永不代为确认（fail-closed 回 `decline`）；`ask` 仅展示经校验的 `http:`/`https:` URL（过滤 `javascript:` 等方案），接受回 `{ action: 'accept', content: null, _meta: null }`。
+   - 严格遵守 D31：展示文案仅提取限长的 `serverName` / `_meta.tool_title` / `message` / 安全 URL，不回显原始 `_meta` 或完整载荷。
+4. **`approvalPolicy: never` 提示**：自动发现 Codex 后端卡片文案（`backendAutomaticReady`）、自动发现 Codex 后端描述（`src/index.ts`）与 `README.md` / `README.en.md` 均明确说明 `approvalPolicy: never` 会使 Codex 直接拒绝 MCP 应用授权，需要交互授权请为命名 Codex 后端配置 `approvalPolicy: on-request` 与 `permission: ask`。
+
+## D92 Codex `item/permissions/requestApproval` 回复改为 `{ permissions, scope }`(2026-12-09,1.7.1)
+
+D91 核查时记下:本机 `codex-cli 0.170.0` 的 `generate-ts` 中这个请求的回复是 `PermissionsRequestApprovalResponse`,不是 `{ decision }`。D92 实抓核验后修复。
+
+**协议定义**(`codex app-server generate-ts`,0.170.0):
+- 请求 `PermissionsRequestApprovalParams`:`{ threadId, turnId, itemId, environmentId: string | null, startedAtMs, cwd, reason: string | null, permissions: RequestPermissionProfile }`,其中 `RequestPermissionProfile = { network: { enabled: boolean | null } | null, fileSystem: { read, write, globScanMaxDepth?, entries? } | null }`。**没有** `availableDecisions`。
+- 回复 `PermissionsRequestApprovalResponse`:`{ permissions: GrantedPermissionProfile, scope: 'turn' | 'session', strictAutoReview?: boolean }`;`permissions` 与 `scope` 必填,`GrantedPermissionProfile = { network?, fileSystem? }`。没有 decline / cancel:拒绝就是授予空集。
+- `item/commandExecution/requestApproval` / `item/fileChange/requestApproval` 的回复仍是 `{ decision }`(`CommandExecutionApprovalDecision` / `FileChangeApprovalDecision`,取值含 `accept` / `acceptForSession` / `decline` / `cancel`,命令另有两种对象形式),我们只发 `accept` / `decline` / `cancel`,**未变,不改**。
+
+**实抓**(`/tmp/d92/probe.mjs`,真实 0.170.0 `app-server --enable request_permissions_tool`,让模型调一次 `request_permissions` 请求网络权限):
+- 触发条件:只有开了 `request_permissions_tool`(0.170.0 标为 under development,默认关)或 `exec_permission_approvals` 时,模型才有这个工具;我们启动 Codex 不开这些开关,所以生产中目前不会收到这个请求。实收参数 `permissions: { network: { enabled: true }, fileSystem: null }`。
+- 回旧形状 `{ decision: 'accept' }`:Codex stderr 打 `ERROR codex_app_server::bespoke_event_handling: failed to deserialize PermissionsRequestApprovalResponse: missing field \`permissions\``,然后**按空授予处理**,工具返回 `{"permissions":{"network":null,"file_system":null},"scope":"turn"}`,轮照常完成。也就是:我们回「允许」,实际被当成拒绝,而且没有任何报错到达我们这侧。
+- 回 `{ permissions: { network: { enabled: true } }, scope: 'turn' }`:无错误,工具返回 `network: { enabled: true }`(已授予)。
+- 回 `{ permissions: {}, scope: 'turn' }`:无错误,工具返回空授予。
+
+**对照**:DSH 官方 checkout(`ff6db9df`,rc.3)有 `packages/subagent/subagent-codex`(依赖 `@openai/codex 0.153.4`,安装版 App 里没有这个包),`src/wire.ts` 对这个请求一律回 `{ permissions: {}, scope: 'turn' }`。说明这个形状至少从 0.153.4 起就如此,D25 的 `{ decision }` 一开始就是错的。
+
+**修复**(`src/codex-approval.ts`):
+- `resolveCodexApprovalResponse` 对 permissions 请求返回 `{ permissions, scope: 'turn' }`:判定为 accept 时授予**恰好请求的** `network` / `fileSystem`(只取对象值,畸形请求不授予);其余(reject、ask 选拒绝、无桥、轮外、解析失败)都授予空集。范围固定 `turn`,不给 `session`,不设 `strictAutoReview`。
+- ask 桥对 permissions 只给「Allow for this turn」与「Reject」两项:这个回复没法取消整轮,不再显示「Cancel the whole turn」。
+- 命令 / 文件改动维持 `{ decision }`;MCP elicitation 维持 D91 的形状。
+- `tests/mock-codex-server.ts` 的 permissions 分支改为按实抓的请求参数发送,并像 Codex 一样严格读回复(缺 `permissions` 记 `error failed to deserialize…` 且不授予,轮照常继续)。
+
+测试:`connection-codex.spec` 净增 3 例(allow 授予所请求的 / reject 授予空集;ask 下接受、拒绝、选未提供的 cancel、无桥四种;选项只有两项;只取对象值、畸形与轮外不授予、命令与文件回复仍是 `{ decision }`)。变异:permissions 回复改回 `{ decision }` → 两例红;accept 也授予空集 → 两例红。
+
+## D93 顶栏直聊(D89)审计:直聊标记落盘、无工作区回落家目录、改设置时拒发、引导卡不空转轮询、起始页签单次启动(2026-12-09,1.7.1)
+
+**审计方法**:kiro 未参与 D89,按"用户承诺是否在所有生命周期里成立"审实现侧(进程、数据、签名),按"界面不可见时是否仍在花宿主调用"审 CPU 侧;每个疑点先在源码或官方 rc.5 源码(`git show dsh-v0.2.2-rc.5:<path>`,checkout 本身仍在 pin)里找到机制,再用测试复现。UX 侧只审不改,建议清单交 agy(`/tmp/acp-ext-design/D93-UX-NOTES.md`)。
+
+**确认的缺陷与修复**:
+1. **直聊标记只在内存,重启后失效**(实现侧,高)。D89 把直聊记在面板服务的内存集合里。DSH 重启或任何触发池重建的非热更配置变更后集合清空,`send` 的缺省 `notifyOwner` 退回 `true`:冷/空白主会话里侧栏发消息报「主会话未运行」(复现:变异 `isDirect → false` 后 `acp-resume/owner-not-live`),活主会话里则挂 job 唤醒主模型,正好违背 D89 的承诺;「直聊」徽标与输入框提示也一并消失。修复:注册表条目加可选字段 `direct: true`(与 `label`/`title`/`ownerSessionId` 等既有可选字段同一演进方式;旧注册表不带即已派工语义,旧版本读到会经 `{...entry}` 原样保留)。后端直聊在创建会话的同一次原子写里带上(`PoolStartOptions.direct`),按角色直聊在 `startForRole` 后用 `pool.markDirect` 补写;`listChats` 投影 `direct`,`send` 读 `pool.isDirect`;`purge` 删条目即清除。面板的 `directChats` 集合删除。
+2. **无工作区时在宿主进程目录启动后端**(实现侧,低频、后果重)。`start` 在 `workspaceDirFor` 返回空(宿主查不到该会话)时用 `process.cwd()`;实测桌面版宿主进程 cwd 为 `~/.dsh/profiles/desktop`(`lsof -d cwd`),里面是 DSH 的 `cordis.patch.yml`、插件 `package.json`/`pnpm-lock.yaml`。带写权限的后端在这里执行安装或改文件会直接改到 DSH 配置。`src/index.ts` 的 `sessionWorkingDirectoryById` 头注本就写明「绝不回落 `process.cwd()`」。修复:回落 `os.homedir()`。
+3. **改会话设置期间的直聊发送被吞**(实现侧,低)。直聊路径不等待 `pool.send`;`assertSendable` 不查 `changing`,而 `pool.send` 在设置变更中会立即拒绝,拒绝被 `.catch` 吃掉,不写轮日志。结果是面板回 `{ direct: true }`、输入框清空、消息消失(复现:变异后 `promise resolved "{ direct: true }"`)。修复:`assertSendable` 与 `send` 同样拒绝 `changing`,面板据此回 `gateway/bad-request`,草稿保留。工具与 D85 路径因此在挂 job 前就拒绝,报错文本与原先 job 里的相同。
+4. **引导卡菜单关着也在轮询**(CPU 侧,中)。`DirectChatGuideEntry` 挂载即订阅 `ChatsSource.forSession`(每轮 `list`+`usage`+`teamState`(读工作区团队文件)+`presetStatus`)和 `BackendStatusSource`(`backends`),而 rc.5 dockkit 在侧栏折叠时仍渲染所选页签正文(`visited && (retained || (active && selected))`,不看 `expanded`)。引导页停在侧栏里(包括折叠时)就一直轮询:实测 10 分钟空闲 5 类方法各 23 次,共 115 次宿主调用;D89 之前引导页对本插件是零调用。官方 `TerminalGuide` 只在菜单打开时加载。修复:两个数据源只在菜单打开时订阅,关闭即退订(10 分钟 0 次)。主点击按默认后端启动,本不需要这两份数据。
+5. **起始页签正文重挂载会再起一个会话**(实现侧,中低)。`DirectChatTabStarter` 挂载即 `start`;rc.5 在会话切走时卸载正文(`active` 为假),切回再挂载就会再调一次 `start`,前一次的结果被丢弃,留下一个多余的进程和一条空直聊。`t` 变化(切语言)也会重跑。修复:按页签记录的生命期信号(`tab.signal`,rc.5 `TabDomain` 每条记录一个、记录消失才 abort)在模块级 `WeakMap` 里记住进行中的启动,重挂载复用;成功由挂载着的正文打开后删除,失败即删除(重试或下次挂载重新启动);effect 只依赖 `attempt` 与记录。
+
+**核查后不是缺陷**:
+- **引导页会不会出两张卡**:`sidebar.right.tab.guide.entry` 是 keyed 插槽,`GuideBody` 每个 guide 条目按 `entryKey: providerId` 渲染一格;本插件的 `dsh-acp-resume/direct` 只声明一个 guide 条目,故只有一张卡。兜底 `sidebar.right.pane.tab` 只在打开该页签时渲染,不在引导页出现;宿主没有 guide.entry 插槽时显示官方默认卡,同样一张。
+- **旧客户端 3 参 `send` 会不会错位**:Gateway 按参数线名取值(`descriptor.parameters.map(p => args[p.wire])`),客户端发具名对象;`callPanel` 在 `notifyOwner` 未定义时不带该键。旧客户端 3 参得到缺省值;新客户端连旧宿主时报 `unexpected "notifyOwner"`,已映射为「需重启」。
+- **连点会起几个进程**:三个入口都在点击处用同步 ref 加禁用按钮挡住重复,连点只起一个(新增双击用例);不同入口各点一次是两个独立意图,宿主不做去重。
+- **列表/监控/释放/删除**:列表与监控台按 `ownerSessionId` 正常归属并显示徽标;角色直聊进团队区;空闲释放只关进程、标记保留;`purge` 删条目即删标记。
+- **顶栏 `+` 的订阅**:按钮只吃 `ChatsPanel` 已有订阅传下来的 props,不新增订阅。
+
+**验证**:新增 `tests/d93-direct-chat-audit-host.spec.ts`(3 例)与 `tests/d93-direct-chat-audit-client.spec.tsx`(3 例,真实 `ChatsSource`/`BackendStatusSource` + 计数 RPC + 假时钟);`d89-direct-chat-host.spec.ts` 中「`direct` 不写注册表」的断言按本条改为写入。变异逐一必红并还原:创建写入去掉 `direct`、`markDirect` 不写、`isDirect` 恒假(复现 owner-not-live)、回落改回 `process.cwd()`、`assertSendable` 去掉 `changing`、引导卡改回常驻订阅(115 次调用)、起始页签去掉复用(`start` 2 次)。回归各跑一次:除两个新文件外的全量 50 个文件 1121 例全绿,新文件 6 例全绿,合计 52 个文件 1127 例。
+
+### D93 UX 审阅分诊与改进（2026-12-09，同在 1.7.1，agy）
+
+对 kiro 提交的 10 条 UX 建议（`/tmp/acp-ext-design/D93-UX-NOTES.md`）逐条分诊——**采纳 / 部分采纳 8 条、明确驳回 2 条**：
+
+**采纳（8 条）**：
+1. **P1-1 顶栏 `+` 与 DSH 页签条 `+` 撞形**：`DirectChatTopbarButton` 撤掉裸 `PlusGlyph`，改用与引导卡统一的 `DirectChatGlyph`（对话气泡+加号，14×14）。
+2. **P1-2 引导卡主点击看不到默认后端是谁**：在严格守住 D93「菜单关闭零轮询」前提下，以被动缓存读 `backendStatus?.getSnapshot()`（**不调用 `subscribe()`**）读取已缓存的默认后端名——有缓存时说明行显示「直接与 {name} 对话，不经过主模型」，若缓存已知默认后端未就绪则主点击改为打开下拉菜单而非启动必败会话；尚无缓存时文案清晰提示「按默认后端直接对话，不经过主模型（点右侧菜单可选）」。
+3. **P1-3 「直聊」徽标含义不清**：保留简洁「直聊」/「Direct」短标签（避免撑宽卡片与顶栏），在 `ChatsPanel`、`ChatDetail`、`MainMonitor` 三处 `[data-direct-badge]` 统一补解释性悬停 `title`（「你直接发起的 ACP 对话：在侧栏发消息不会通知主会话」）。
+4. **P2-4 未就绪后端被静默过滤**：`buildDirectChatMenuEntries` 保留非 `ready` 后端，按禁用态排在就绪后端之后并附原因后缀（`（需登录）` / `（待配置）` / `（未验证）` / `（不可用）`）。
+5. **P2-5 报错行无下一步且反复粘住**：展开 `▾` 下拉菜单时自动清除旧错误；引导卡报错行与全未就绪空菜单补「查看后端状态」入口（调 `tab.actions.openTab?.('acp-resume.chats', { replaceTab: true })`）。
+6. **P2-7 角色首轮引导耗时无进度感（部分采纳）**：角色启动切专用文案「正在初始化角色（首轮引导）…」并挂 1 秒耗时计时（`StartingRoleLabel`，复用 `formatPanelDuration`，仅在角色启动中挂载）；**驳回「先开空详情占位页再填内容」方案**（首轮完成前尚无有效会话与消息流，失败回滚复杂且引入过渡伪态）。
+7. **P3-8 关闭持久会话与全未就绪说明不清**：`chatToolsEnabled === false` 时引导卡说明行直接展示「持久会话已在设置中关闭」；全未就绪菜单补「查看后端状态」跳转项。
+8. **P3-9 「更多」菜单起始页签失败后只能盲目重试**：`DirectChatTabStarter` 失败态新增「换个后端」下拉菜单（同样仅在菜单展开时订阅数据源，零空转）与「查看后端状态」按钮。
+
+**明确驳回（2 条）**：
+- **P2-6 在输入框常驻「冷会话下 `permission: ask` 会自动拒绝」警示**：客户端缺少可靠的主会话活/冷 Agent 状态信号，且多数用户配置为 `permission: 'allow'`，在输入框常驻技术前提警示会制造无谓噪音；真正需要改进的是宿主在失败轮记录中明确提示原因，归入后续轮日志改进项。
+- **P3-10 在「新建」菜单里列出已绑定角色供「打开已有会话」**：把「新建直聊」与「切换已有派工会话」混在同一创建菜单会模糊语义——已绑定角色本就在右侧栏 `TeamSection` 置顶展示，且可能是 D85 派工会话（非直聊），亦与 D90 同角色多实例语义冲突。
+
+**验证**：`tests/d89-direct-chat-client.spec.tsx` 扩至 7 例覆盖全部 8 项 UX 改进与新增文案 D88 零 `' · '` 检查；6 个受影响客户端套件单次全绿（`check-client-style.spec.ts` 3/3、`d93-direct-chat-audit-client.spec.tsx` 3/3 确认 10 分钟空闲仍为 0 次宿主调用、`d85-composer.spec.tsx` 4/4、`d89-direct-chat-client.spec.tsx` 7/7、`main-monitor.spec.tsx` 13/13、`client.spec.tsx` 263/263，合计 293/293）；`ego-browser` 416px 实载 DSH CSS + `ui-primitives` 截屏核验引导卡默认后端文案、禁用 `Codex（需登录）` 与顶栏对话+加号图标，零横滚溢出。全量测试基线 1127 → 1128。
+
+## D94 侧栏主动对话的通知语义与默认静默统一（2026-12-09，1.8.0）
+
+**背景与源码核查（DSH `dsh-v0.2.2-rc.5`）**：
+- 用户指出在右侧栏对已派工 ACP 会话直接发消息时，挂载主会话后台任务会产生反向完成通知——即便标了「用户从右侧栏直接发送」，也存在引导主模型误判为「子代理完成派工、需要接着调度安排」的风险；同时冷会话（如重启后）无法直接追问。
+- 核对 DSH `packages/jobs/jobs/src/types.ts` 与 `packages/jobs/tool-jobs/src/index.ts`：`JobSpec` 无来源或静默字段，`tool-jobs` 也没有 per-job `quiet / noWakeup` 开关；只要挂载 owned job，主会话空闲时默认 `delivery === 'wakeup'` 必调 `owner.followup(message)` 强行开新一轮主模型对话；且 `inlineOutputBytes` 默认仅 `2048` 字节，超长 ACP 回复被折叠成 `background job <id> (<kind>: <label>) finished [status: …]. Read its output with job_output.`，唤醒首行根本看不见原 `leadingNotice`。
+
+**决策**：
+1. **发送路径统一默认静默（`notifyOwner: false`）**：`AcpResumePanelService.send` 改为 `shouldNotify = notifyOwner === true`，不再按 `pool.isDirect(id)` 切默认——无论直聊还是已派工会话，用户在右侧栏主动发新轮（非在途 steer）均默认直调 `pool.send` 不挂 job：空闲主会话不被唤醒、冷会话也能直接追问，`permission: ask` 延续活会话桥接 / 冷会话 fail-closed；在途 `steer` 维持沿用原在途 job 不变。
+2. **已派工会话提供显式「完成后同步给主会话」轻勾选（默认关、发送后复位）**：`ChatDetail.tsx`（`DetailComposer`）仅对非直聊（`chat.direct !== true`）且处于 `send`/`resume` 模式的会话，在底部提示行右侧展示「完成后同步给主会话」复选框（默认不勾选、发送成功后自动复位、切换会话复位；失败时保留草稿与勾选态并在取消勾选时清错）；直聊（`direct: true`）保持纯粹标识语义，不显示该开关。勾选时传 `notifyOwner: true`；主会话未运行时诚实报 `acp-resume/owner-not-live`（「主会话未运行，无法同步；请取消勾选直接发送，或回所属对话操作」），绝不静默降级。
+3. **显式同步通知的三层语义隔离（仅 `notifyOwner: true` 时生效）**：
+   - **独立 `kind: 'acp-user-chat'`**（在 `src/tools.ts` 扩展 `JobKindMap`，并在 `src/job-wait-gate.ts` D22 门禁同步纳管 `acp-chat` 与 `acp-user-chat`）：即便输出 > 2 KB 未内联正文，唤醒首行 `(acp-user-chat: …)` 也能与模型派工的 `acp-chat` 物理区分；
+   - **语义 `label` 前缀**：`[用户主动对话·仅同步] <角色/会话>: <指令摘要>`；
+   - **行为边界 `leadingNotice` + Dispatcher 规则**：`formatPanelSendNotice` 显式写明「用户从右侧栏主动发起对话，非你的派工任务；仅同步结果作背景参考，除非用户在指令中明确要求，否则不要自行继续派工或展开下一步调度」；`src/dispatcher-preset.ts` 的 `dispatchProcedure` 补齐 `acp-user-chat` 对应规则（同步更新 golden fixture `tests/fixtures/dispatcher-preset-46978eb.json`）。
+
+**验证与三组变异对照**：
+- 9 个受影响套件全绿（`check-client-style.spec.ts` 3/3、`job-wait-gate.spec.ts` 16/16、`dispatcher-preset.spec.ts` 17/17、`d85-panel-chat.spec.ts` 7/7、`d89-direct-chat-host.spec.ts` 6/6、`d93-direct-chat-audit-host.spec.ts` 3/3、`d85-composer.spec.tsx` 4/4、`d89-direct-chat-client.spec.tsx` 7/7、`client.spec.tsx` 263/263；注：`d85-panel-chat.spec.ts` 首跑 1 处测试夹具因释放重连生成 `fresh-session` 事件+轮记录共 2 条，修正断言后定向复跑绿）。
+- 三组变异全确认必红并还原：① `shouldNotify` 改回 `notifyOwner ?? true`（默认误挂 job）→ 红（`expected { jobId: 'acp-user-chat-test1' } to deeply equal { direct: true }`）；② 勾选后 `kind` 改回 `'acp-chat'` → 红（`expected { jobId: 'acp-chat-test1' } to deeply equal { jobId: 'acp-user-chat-test1' }`）；③ `runTurnAsJob` 去掉 `leadingNotice` → 红（`chunks[0]` 丢失非派工边界提示）。
+- `ego-browser` 416px 实载 DSH CSS + `ui-primitives` 截取输入框同步开关关/开两态，首版目视发现勾选态因文案略长导致复选框换行跳动，收短提示文案并取消加粗后复截确认关/开两态同一基线（`hintTop === labelTop === 481px`）、零横滚溢出。全量测试基线 1128 → 1129。
