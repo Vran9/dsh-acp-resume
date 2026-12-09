@@ -1,6 +1,6 @@
 {
   "name": "dsh-acp-resume",
-  "version": "1.9.0",
+  "version": "1.9.1",
   "description": "Resumable ACP subagent backend for DeepSeek Harness: keeps a persistent chat with an external ACP agent and reconnects via session/load. Tested with kiro-cli, agy, and Codex.",
   "type": "module",
   "main": "lib/index.js",
