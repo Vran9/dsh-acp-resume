@@ -4,6 +4,7 @@ dsh-acp-resume 是 DeepSeek Harness 的可续聊 ACP 子代理后端:`@deepseek-
 
 ## 基线与隔离(硬约束)
 
+- **铁律：100% 业务无关，严禁业务强耦合**——本包是通用 ACP 会话池与轻量角色编排引擎（仅保留 `parallel` / `merge` 原语 + `blocked`/`needs_input`/`failed` 通用反馈协议 + `nextStepId` 检查点 + `maxRework`/`freshSession` 护栏）。禁止引入安全/业务专属字段解析、禁止引入 HTTP `action` 步类型或硬编码业务动作、禁止绕过调用方（DSH 主 Agent）直接向 AutoLoop 发卡。
 - DSH peer 依赖全部 `~0.2.2-rc.5`、Cordis peer `~4.1.0`(D2,2026-11-19 随 App 升 rc.5);`src/run.ts` 的 one-shot 基线仍对照 `dsh-subagent-acp@0.2.2-rc.3`(rc.5 的官方 `run.ts` 与之逐字相同);DSH App 升级时同步重装 peer 并跑全量回归。
 - 本包 provider 注册名 `acp-resume`,永不触碰官方 `acp` provider 与现有 kiro 链路(D1)。
 - `src/run.ts` 保持官方源码逐字基线，只有 D11 明确记录的 `permission: ask` 权限决策器和 ENOENT 固定指引例外；禁止为消重而重构。`src/connection.ts` 是池专用姊妹实现,约 200 行受控重复是刻意选择,不是待清理债务。
