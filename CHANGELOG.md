@@ -2,6 +2,17 @@
 
 本文件记录每个版本对使用者可见的变化。格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/),版本号遵循语义化版本。
 
+## [1.9.2] - 2026-12-10
+
+### 加了
+- **工作流专家受阻反馈与 `workflow.blocked` 事件**：解析专家输出中的 `status: "blocked" | "needs_input" | "failed"` 结构化反馈，受阻时自动落盘检查点（含 `blocked` 详情、`pendingAsk.gateId` 与 `nextStepId` 锚点）并发布 `workflow.blocked` 事件，由协调者决策返工或转交人工。
+- **返工次数护栏与会话重置**：模板与步骤支持 `maxRework` 返工上限护栏；`acp_workflow_resume(action="rework")` 支持 `freshSession` 释放目标角色旧会话，并从第 2 次返工起默认开启防历史污染。
+
+### 改了
+- **确认卡与检查点增强**：支持确认卡文案由总结角色生成（模板显式文案优先于总结角色），保留配置 `about` 的 gate 标记，并在检查点记录 `nextStepId` 锚点。
+
+[1.9.2]: https://github.com/Tureen/dsh-acp-resume/compare/v1.9.1...v1.9.2
+
 ## [1.9.1] - 2026-12-09
 
 ### 加了

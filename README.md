@@ -1,6 +1,6 @@
 # dsh-acp-resume
 
-**DeepSeek Harness（DSH）持久 ACP 会话池与多智能体编排插件**（当前版本 `1.9.1`）。
+**DeepSeek Harness（DSH）持久 ACP 会话池与多智能体编排插件**（当前版本 `1.9.2`）。
 
 本插件在完整保留官方一次性（one-shot）ACP 委派基线的同时，将外部 ACP 智能体接入能力升级为**可续聊持久会话池 + 声明式多角色工作流引擎 + 人工确认门控（Checkpoint 挂起/恢复）+ 生命周期事件总线（Webhook / Remote 流）**，作为 **AutoLoop → DSH → 多智能体编排** 体系中的核心执行与编排中枢。
 
@@ -183,9 +183,9 @@ sequenceDiagram
 dsh plugin --profile <name> add dsh-acp-resume
 
 # 方式 2：离线环境从预构建的 .tgz 包安装
-npm install -g --prefix /opt/dsh ./dsh-acp-resume-1.9.1.tgz
+npm install -g --prefix /opt/dsh ./dsh-acp-resume-1.9.2.tgz
 # 或安装到 profile
-dsh plugin --profile <name> add ./dsh-acp-resume-1.9.1.tgz
+dsh plugin --profile <name> add ./dsh-acp-resume-1.9.2.tgz
 ```
 
 > ⚠️ **不要直接从 Git 地址安装源码仓库。** 仓库不含预编译 `lib/` 产物，离线部署请使用 `pnpm build && npm pack` 生成的 `.tgz` 包。
