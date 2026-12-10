@@ -33,6 +33,8 @@ export interface WorkflowRework {
   readonly reason: string
   readonly attempt: number
   readonly supplement?: string
+  /** When true, the target step's role session(s) are reset before re-running. */
+  readonly freshSession?: boolean
 }
 
 /** A step that halted on worker feedback and returned control to the calling agent. */
@@ -198,7 +200,8 @@ function parse(raw: string): WorkflowCheckpoint | undefined {
         typeof rework !== 'object' || rework === null ||
         typeof rework['targetStep'] !== 'string' ||
         typeof rework['reason'] !== 'string' ||
-        typeof rework['attempt'] !== 'number'
+        typeof rework['attempt'] !== 'number' ||
+        (rework['freshSession'] !== undefined && typeof rework['freshSession'] !== 'boolean')
       ) return undefined
     }
     if (record['attempts'] !== undefined) {

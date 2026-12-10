@@ -1237,7 +1237,7 @@ export function chatWorkflowResumeTool(
   runtime?: WorkflowRuntime,
 ): ToolDefinitionOf {
   const prepare = (
-    args: { readonly runId: string; readonly gateId: string; readonly action?: string; readonly choice?: string; readonly text?: string; readonly cardId?: string | number; readonly targetStep?: string },
+    args: { readonly runId: string; readonly gateId: string; readonly action?: string; readonly choice?: string; readonly text?: string; readonly cardId?: string | number; readonly targetStep?: string; readonly freshSession?: boolean },
     agent: Agent | undefined,
   ) => {
     if (runtime === undefined) throw new Error('acp_workflow_resume needs workflow runtime storage')
@@ -1282,6 +1282,7 @@ export function chatWorkflowResumeTool(
         throw new Error(`step ${targetStep} reached maxRework limit (${limit}); ask the person or reject instead`)
       }
       const attempts = { ...(checkpoint.attempts ?? {}), [targetStep]: nextAttempt }
+      const useFreshSession = args.freshSession === true || (args.freshSession !== false && nextAttempt >= 2)
       resume = {
         ...baseCheckpoint,
         done: checkpoint.done.filter(step => template.steps.findIndex(candidate => candidate.id === step.id) < index),
@@ -1289,7 +1290,13 @@ export function chatWorkflowResumeTool(
         nextStepId: target.id,
         answers,
         attempts,
-        rework: { targetStep, reason: freeText === '' ? choice : freeText, attempt: nextAttempt, ...(freeText === '' ? {} : { supplement: choice }) },
+        rework: {
+          targetStep,
+          reason: freeText === '' ? choice : freeText,
+          attempt: nextAttempt,
+          ...(freeText === '' ? {} : { supplement: choice }),
+          ...(useFreshSession ? { freshSession: true } : {}),
+        },
         updatedAt: Date.now(),
       }
     } else if (action === 'rerun') {
@@ -1322,6 +1329,7 @@ export function chatWorkflowResumeTool(
       text: { type: 'string', description: 'Optional free-text answer or supplement (the rework reason).' },
       cardId: { type: 'string', description: 'Optional caller card/decision id exposed as {<stepId>_card_id}.' },
       targetStep: { type: 'string', description: 'For action rework: the step id to re-run from; its and downstream results are discarded.' },
+      freshSession: { type: 'boolean', description: 'For action rework: reset the target step role session(s) before re-running so prior failed turns do not pollute context. Automatically enabled from attempt 2 onward unless set to false.' },
     },
     output: SEND_OUTPUT,
     isConcurrencySafe: () => false,
@@ -1392,23 +1400,28 @@ export function chatWorkflowResumeTool(
               target_step: prepared.checkpoint.rework?.targetStep,
               attempt: prepared.checkpoint.rework?.attempt,
               reason: prepared.checkpoint.rework?.reason,
+              ...(prepared.checkpoint.rework?.freshSession === true ? { fresh_session: true } : {}),
               ...(prepared.checkpoint.rework?.supplement === undefined ? {} : { supplement: prepared.checkpoint.rework.supplement }),
             },
           })
         }
         return {
           runId,
-          done: runWorkflow(pool, prepared.template, prepared.checkpoint.params, prepared.context, controller.signal, observer, permissionResolver, {
-            runId,
-            meta: prepared.checkpoint.meta,
-            checkpoint: prepared.checkpoint,
-            answers: prepared.checkpoint.answers,
-            attempts: prepared.checkpoint.attempts,
-            onCheckpoint: checkpoint => runtime?.checkpoints.save(checkpoint),
-          }).then(result => {
+          done: (async () => {
+            if (prepared.action === 'rework' && prepared.checkpoint.rework?.freshSession === true) {
+              await resetReworkTargetRoles(pool, prepared.template, prepared.checkpoint.rework.targetStep, prepared.context.ownerSessionId)
+            }
+            const result = await runWorkflow(pool, prepared.template, prepared.checkpoint.params, prepared.context, controller.signal, observer, permissionResolver, {
+              runId,
+              meta: prepared.checkpoint.meta,
+              checkpoint: prepared.checkpoint,
+              answers: prepared.checkpoint.answers,
+              attempts: prepared.checkpoint.attempts,
+              onCheckpoint: checkpoint => runtime?.checkpoints.save(checkpoint),
+            })
             finish(result)
             return result
-          }),
+          })(),
         }
       }
       if (jobs === undefined) {
@@ -1459,6 +1472,7 @@ export async function resumeWorkflowFromCheckpoint(
   permissionResolver?: PermissionRequestResolver,
   cardId?: string,
   targetStep?: string,
+  freshSession?: boolean,
 ): Promise<WorkflowResult> {
   const context: RoleCallContext = { ownerSessionId: checkpoint.ownerSessionId, workspaceDir: checkpoint.workspaceDir }
   const template = pool.templateFor(checkpoint.template, context)
@@ -1515,6 +1529,7 @@ export async function resumeWorkflowFromCheckpoint(
       throw new Error(`step ${trimmedTarget} reached maxRework limit (${limit}); ask the person or reject instead`)
     }
     const attempts = { ...(checkpoint.attempts ?? {}), [trimmedTarget]: nextAttempt }
+    const useFreshSession = freshSession === true || (freshSession !== false && nextAttempt >= 2)
     resume = {
       ...baseCheckpoint,
       done: checkpoint.done.filter(step => template.steps.findIndex(candidate => candidate.id === step.id) < index),
@@ -1522,7 +1537,13 @@ export async function resumeWorkflowFromCheckpoint(
       nextStepId: target.id,
       answers,
       attempts,
-      rework: { targetStep: trimmedTarget, reason: text.trim() === '' ? trimmedChoice : text.trim(), attempt: nextAttempt, ...(text.trim() === '' ? {} : { supplement: trimmedChoice }) },
+      rework: {
+        targetStep: trimmedTarget,
+        reason: text.trim() === '' ? trimmedChoice : text.trim(),
+        attempt: nextAttempt,
+        ...(text.trim() === '' ? {} : { supplement: trimmedChoice }),
+        ...(useFreshSession ? { freshSession: true } : {}),
+      },
       updatedAt: Date.now(),
     }
   } else if (action === 'rerun') {
@@ -1574,9 +1595,13 @@ export async function resumeWorkflowFromCheckpoint(
         target_step: resume.rework?.targetStep,
         attempt: resume.rework?.attempt,
         reason: resume.rework?.reason,
+        ...(resume.rework?.freshSession === true ? { fresh_session: true } : {}),
         ...(resume.rework?.supplement === undefined ? {} : { supplement: resume.rework.supplement }),
       },
     })
+  }
+  if (action === 'rework' && resume.rework?.freshSession === true) {
+    await resetReworkTargetRoles(pool, template, resume.rework.targetStep, context.ownerSessionId)
   }
   const result = await runWorkflow(pool, template, checkpoint.params, context, controller.signal, observer, permissionResolver, {
     runId,
@@ -1588,6 +1613,29 @@ export async function resumeWorkflowFromCheckpoint(
   })
   finish(result)
   return result
+}
+
+async function resetReworkTargetRoles(
+  pool: AcpSessionPool,
+  template: { readonly steps: readonly import('./team-config.js').Step[] },
+  targetStepId: string,
+  ownerSessionId: string,
+): Promise<void> {
+  if (typeof pool.releaseRole !== 'function') return
+  const step = template.steps.find(candidate => candidate.id === targetStepId)
+  if (step === undefined) return
+  const roles = 'parallel' in step
+    ? step.parallel.map(member => member.role)
+    : step.merge.mode === 'role'
+      ? [step.merge.role]
+      : []
+  for (const role of new Set(roles)) {
+    try {
+      await pool.releaseRole(role, ownerSessionId, true)
+    } catch {
+      /* role may not have a provisioned chat yet; fresh send will provision it */
+    }
+  }
 }
 
 /**

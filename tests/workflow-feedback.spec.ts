@@ -265,4 +265,49 @@ templates:
       ),
     ).rejects.toThrow(/maxRework limit \(1\)/)
   })
+
+  it('resets target role sessions on freshSession=true and automatically from attempt 2 onward', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'acp-fresh-'))
+    tempDirs.push(dir)
+    const runtime = new WorkflowRuntime(dir)
+    const tpl = templateOf(TEAM.replace('maxRework: 1', 'maxRework: 3'), 'pipeline')
+    const released: Array<{ role: string; owner: string; purge: boolean }> = []
+    let genCalls = 0
+    const pool = makePool((role) => {
+      if (role === 'analyst') return 'intel'
+      if (role === 'generator') {
+        genCalls += 1
+        if (genCalls <= 2) return JSON.stringify({ status: 'blocked', reason: `still blocked #${genCalls}` })
+        return JSON.stringify({ ok: true })
+      }
+      return 'verified'
+    })
+    const fakePool = Object.assign(pool, {
+      templateFor: () => tpl,
+      trackWorkflow: () => ({ runId: 'run-fresh', observer: {}, finish: () => {} }),
+      async releaseRole(role: string, owner: string, purge: boolean) {
+        released.push({ role, owner, purge })
+        return `released-${role}`
+      },
+    }) as unknown as AcpSessionPool
+
+    let saved: WorkflowCheckpoint | undefined
+    await runWorkflow(fakePool, tpl, { target: 'cve-7' }, CONTEXT, new AbortController().signal, {}, undefined, {
+      runId: 'run-fresh',
+      onCheckpoint: (cp) => {
+        saved = cp
+        runtime.checkpoints.save(cp)
+      },
+    })
+
+    // Attempt 1 without freshSession keeps the warm role session
+    await resumeWorkflowFromCheckpoint(fakePool, runtime, saved!, 'rework', '', '第一次返工', undefined, undefined, 'generate')
+    expect(released).toEqual([])
+
+    // Attempt 2 automatically purges the polluted role session before re-running
+    const cp2 = runtime.checkpoints.load('run-fresh')!
+    const final = await resumeWorkflowFromCheckpoint(fakePool, runtime, cp2, 'rework', '', '第二次返工', undefined, undefined, 'generate')
+    expect(final.status).toBe('completed')
+    expect(released).toEqual([{ role: 'generator', owner: 'sess-1', purge: true }])
+  })
 })
