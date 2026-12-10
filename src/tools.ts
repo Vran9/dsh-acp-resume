@@ -962,12 +962,16 @@ export const WORKFLOW_TOOL = 'acp_workflow'
 /** Resume a workflow that stopped at an ask boundary. */
 export const WORKFLOW_RESUME_TOOL = 'acp_workflow_resume'
 
+/** Default per-step rework cap when neither the step nor template declares `maxRework`. */
+export const DEFAULT_MAX_REWORK = 3
+
 /** Workflow status → the official run stop reason. */
 const RUN_STOP_REASON: Readonly<Record<WorkflowResult['status'], RunStopReason>> = {
   completed: 'completed',
   failed: 'error',
   aborted: 'cancelled',
   suspended: 'completed',
+  blocked: 'completed',
 }
 
 /**
@@ -1080,6 +1084,9 @@ function workflowObserver(
       suspended: (ask) => {
         emit({ type: 'workflow.suspended', stepId: ask.sourceStep, data: { ask } })
       },
+      blocked: (blocked, ask) => {
+        emit({ type: 'workflow.blocked', stepId: blocked.stepId, ...(blocked.role === undefined ? {} : { role: blocked.role }), data: { blocked, ask } })
+      },
     },
     finish: (result) => {
       tracker.finish(result)
@@ -1090,11 +1097,12 @@ function workflowObserver(
           status: result.status,
           ...(result.error === undefined ? {} : { error: result.error }),
           steps: result.steps,
+          ...(result.blocked === undefined ? {} : { blocked: result.blocked }),
           ...(result.pendingAsk === undefined ? {} : { pendingAsk: result.pendingAsk }),
         },
       })
       runtime?.unregister(runId)
-      if (result.status !== 'suspended') runtime?.checkpoints.remove(runId)
+      if (result.status !== 'suspended' && result.status !== 'blocked') runtime?.checkpoints.remove(runId)
     },
   }
 }
@@ -1200,7 +1208,7 @@ export function chatWorkflowTool(
             }).then((result): JobOutcome => {
               finish(result)
               job.append(workflowText(result))
-              if (result.status === 'completed' || result.status === 'suspended') return { status: 'completed' }
+              if (result.status === 'completed' || result.status === 'suspended' || result.status === 'blocked') return { status: 'completed' }
               return { status: result.status === 'aborted' ? 'killed' : 'failed', detail: result.error ?? result.status }
             }),
             cancel: (reason) => { controller.abort(new Error(reason ?? 'acp-resume: workflow job killed')) },
@@ -1259,36 +1267,44 @@ export function chatWorkflowResumeTool(
       ...(choice === '' ? {} : { [`${stepId}_choice`]: choice }),
       ...(cardId === '' ? {} : { [`${stepId}_card_id`]: cardId }),
     }
-    let resume = checkpoint
+    const { blocked: _clearedBlocked, ...baseCheckpoint } = checkpoint
+    let resume: WorkflowCheckpoint = baseCheckpoint
     if (action === 'rework') {
       const targetStep = typeof args.targetStep === 'string' ? args.targetStep.trim() : ''
       if (targetStep === '') throw new Error('rework needs a targetStep: the step id to re-run from')
       const index = template.steps.findIndex(step => step.id === targetStep)
       if (index < 0) throw new Error(`workflow ${args.runId} has no step ${targetStep}`)
       if (freeText === '' && choice === '') throw new Error('rework needs a reason: pass text (why the step is being re-run)')
-      const attempts = { ...(checkpoint.attempts ?? {}) }
-      attempts[targetStep] = (attempts[targetStep] ?? 0) + 1
+      const target = template.steps[index]!
+      const limit = target.maxRework ?? template.maxRework ?? DEFAULT_MAX_REWORK
+      const nextAttempt = (checkpoint.attempts?.[targetStep] ?? 0) + 1
+      if (nextAttempt > limit) {
+        throw new Error(`step ${targetStep} reached maxRework limit (${limit}); ask the person or reject instead`)
+      }
+      const attempts = { ...(checkpoint.attempts ?? {}), [targetStep]: nextAttempt }
       resume = {
-        ...checkpoint,
+        ...baseCheckpoint,
         done: checkpoint.done.filter(step => template.steps.findIndex(candidate => candidate.id === step.id) < index),
         nextStepIndex: index,
+        nextStepId: target.id,
         answers,
         attempts,
-        rework: { targetStep, reason: freeText === '' ? choice : freeText, attempt: attempts[targetStep]!, ...(freeText === '' ? {} : { supplement: choice }) },
+        rework: { targetStep, reason: freeText === '' ? choice : freeText, attempt: nextAttempt, ...(freeText === '' ? {} : { supplement: choice }) },
         updatedAt: Date.now(),
       }
     } else if (action === 'rerun') {
       const index = template.steps.findIndex(step => step.id === stepId)
       if (index < 0) throw new Error(`workflow ${args.runId} has no step ${stepId}`)
       resume = {
-        ...checkpoint,
+        ...baseCheckpoint,
         done: checkpoint.done.filter(step => step.id !== stepId),
         nextStepIndex: index,
+        nextStepId: stepId,
         answers,
         updatedAt: Date.now(),
       }
     } else {
-      resume = { ...checkpoint, answers, updatedAt: Date.now() }
+      resume = { ...baseCheckpoint, answers, updatedAt: Date.now() }
     }
     return { checkpoint: resume, context, template, action, answer, choice, cardId, stepId }
   }
@@ -1413,7 +1429,7 @@ export function chatWorkflowResumeTool(
           return {
             done: done.then((result): JobOutcome => {
               job.append(workflowText(result))
-              if (result.status === 'completed' || result.status === 'suspended') return { status: 'completed' }
+              if (result.status === 'completed' || result.status === 'suspended' || result.status === 'blocked') return { status: 'completed' }
               return { status: result.status === 'aborted' ? 'killed' : 'failed', detail: result.error ?? result.status }
             }),
             cancel: (reason) => { controller.abort(new Error(reason ?? 'acp-resume: workflow resume killed')) },
@@ -1484,36 +1500,44 @@ export async function resumeWorkflowFromCheckpoint(
       answers,
     }
   }
-  let resume = checkpoint
+  const { blocked: _clearedBlocked, ...baseCheckpoint } = checkpoint
+  let resume: WorkflowCheckpoint = baseCheckpoint
   if (action === 'rework') {
     const trimmedTarget = (targetStep ?? '').trim()
     if (trimmedTarget === '') throw new Error('rework needs a targetStep: the step id to re-run from')
     const index = template.steps.findIndex(step => step.id === trimmedTarget)
     if (index < 0) throw new Error(`workflow ${checkpoint.runId} has no step ${trimmedTarget}`)
     if (text.trim() === '' && trimmedChoice === '') throw new Error('rework needs a reason: pass text (why the step is being re-run)')
-    const attempts = { ...(checkpoint.attempts ?? {}) }
-    attempts[trimmedTarget] = (attempts[trimmedTarget] ?? 0) + 1
+    const target = template.steps[index]!
+    const limit = target.maxRework ?? template.maxRework ?? DEFAULT_MAX_REWORK
+    const nextAttempt = (checkpoint.attempts?.[trimmedTarget] ?? 0) + 1
+    if (nextAttempt > limit) {
+      throw new Error(`step ${trimmedTarget} reached maxRework limit (${limit}); ask the person or reject instead`)
+    }
+    const attempts = { ...(checkpoint.attempts ?? {}), [trimmedTarget]: nextAttempt }
     resume = {
-      ...checkpoint,
+      ...baseCheckpoint,
       done: checkpoint.done.filter(step => template.steps.findIndex(candidate => candidate.id === step.id) < index),
       nextStepIndex: index,
+      nextStepId: target.id,
       answers,
       attempts,
-      rework: { targetStep: trimmedTarget, reason: text.trim() === '' ? trimmedChoice : text.trim(), attempt: attempts[trimmedTarget]!, ...(text.trim() === '' ? {} : { supplement: trimmedChoice }) },
+      rework: { targetStep: trimmedTarget, reason: text.trim() === '' ? trimmedChoice : text.trim(), attempt: nextAttempt, ...(text.trim() === '' ? {} : { supplement: trimmedChoice }) },
       updatedAt: Date.now(),
     }
   } else if (action === 'rerun') {
     const index = template.steps.findIndex(step => step.id === checkpoint.pendingAsk.sourceStep)
     if (index < 0) throw new Error(`workflow ${checkpoint.runId} has no step ${checkpoint.pendingAsk.sourceStep}`)
     resume = {
-      ...checkpoint,
+      ...baseCheckpoint,
       done: checkpoint.done.filter(step => step.id !== checkpoint.pendingAsk.sourceStep),
       nextStepIndex: index,
+      nextStepId: checkpoint.pendingAsk.sourceStep,
       answers,
       updatedAt: Date.now(),
     }
   } else {
-    resume = { ...checkpoint, answers, updatedAt: Date.now() }
+    resume = { ...baseCheckpoint, answers, updatedAt: Date.now() }
   }
   const controller = new AbortController()
   const { observer, finish, runId } = workflowObserver(

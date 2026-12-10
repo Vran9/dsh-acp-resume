@@ -35,6 +35,13 @@ export interface WorkflowRework {
   readonly supplement?: string
 }
 
+/** A step that halted on worker feedback and returned control to the calling agent. */
+export interface WorkflowBlocked {
+  readonly stepId: string
+  readonly reason: string
+  readonly role?: string
+}
+
 export interface WorkflowCheckpoint {
   readonly v: 1
   readonly runId: string
@@ -45,7 +52,11 @@ export interface WorkflowCheckpoint {
   readonly meta?: Readonly<Record<string, unknown>>
   readonly done: readonly StepResult[]
   readonly nextStepIndex: number
+  /** Stable step id anchor for `nextStepIndex`; protects resume across template edits. */
+  readonly nextStepId?: string
   readonly pendingAsk: PendingAsk
+  /** Present when the run paused on worker `status: "blocked"` feedback for coordinator decision. */
+  readonly blocked?: WorkflowBlocked
   readonly answers: Readonly<Record<string, string>>
   readonly startedAt: number
   readonly updatedAt: number
@@ -171,6 +182,16 @@ function parse(raw: string): WorkflowCheckpoint | undefined {
       typeof record['answers'] !== 'object' ||
       record['answers'] === null
     ) return undefined
+    if (record['nextStepId'] !== undefined && typeof record['nextStepId'] !== 'string') return undefined
+    if (record['blocked'] !== undefined) {
+      const blocked = record['blocked'] as Record<string, unknown>
+      if (
+        typeof blocked !== 'object' || blocked === null ||
+        typeof blocked['stepId'] !== 'string' ||
+        typeof blocked['reason'] !== 'string' ||
+        (blocked['role'] !== undefined && typeof blocked['role'] !== 'string')
+      ) return undefined
+    }
     if (record['rework'] !== undefined) {
       const rework = record['rework'] as Record<string, unknown>
       if (

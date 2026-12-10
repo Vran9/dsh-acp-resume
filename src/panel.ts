@@ -239,7 +239,7 @@ export interface WorkflowRunView {
   readonly runId: string
   readonly template?: string
   readonly ownerSessionId?: string
-  readonly status: 'running' | 'completed' | 'failed' | 'aborted' | 'suspended' | 'interrupted' | 'unknown'
+  readonly status: 'running' | 'completed' | 'failed' | 'aborted' | 'suspended' | 'blocked' | 'interrupted' | 'unknown'
   readonly startedAt?: number
   readonly endedAt?: number
   readonly error?: string
@@ -503,7 +503,7 @@ export class AcpResumePanelService extends TypertRemoteService {
         runId,
         template: checkpoint.template,
         ownerSessionId: checkpoint.ownerSessionId,
-        status: 'suspended',
+        status: checkpoint.blocked !== undefined ? 'blocked' : 'suspended',
         startedAt: checkpoint.startedAt,
         endedAt: checkpoint.updatedAt,
         steps: checkpoint.done.map(step => ({

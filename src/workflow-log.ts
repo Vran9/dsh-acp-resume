@@ -28,8 +28,8 @@ export interface WorkflowStepSummary {
   readonly members: readonly { readonly role: string; readonly chatId?: string; readonly outcome?: MemberOutcome }[]
 }
 
-/** A finished run can also be `suspended`: it stopped at an ask boundary and has a checkpoint. */
-export type WorkflowRunStatus = 'completed' | 'failed' | 'aborted' | 'suspended'
+/** A finished run can also be `suspended` or `blocked`: it stopped at a checkpoint. */
+export type WorkflowRunStatus = 'completed' | 'failed' | 'aborted' | 'suspended' | 'blocked'
 
 interface RunStartLine {
   readonly v: 1

@@ -16,6 +16,7 @@ export type AcpEventType =
   | 'workflow.member.started'
   | 'workflow.member.finished'
   | 'workflow.step.finished'
+  | 'workflow.blocked'
   | 'workflow.suspended'
   | 'workflow.resumed'
   | 'workflow.rework'

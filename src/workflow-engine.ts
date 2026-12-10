@@ -29,7 +29,7 @@ import type { PoolSendHooks, PoolSendResult, RoleCallContext, RoleSendOptions } 
 import type { AskCondition, AskConfig, AskExpectation, Step, Template } from './team-config.js'
 import type { MemberOutcome } from './workflow-record.js'
 import type { PermissionRequestResolver } from './permission-request.js'
-import type { PendingAsk, WorkflowCheckpoint } from './workflow-checkpoint.js'
+import type { PendingAsk, WorkflowBlocked, WorkflowCheckpoint } from './workflow-checkpoint.js'
 
 /** One planned member node, emitted before the first step so the panel can show the whole pipeline. */
 export interface WorkflowPlanItem {
@@ -100,6 +100,7 @@ export interface WorkflowObserver {
   memberEnd?(seq: number, outcome: MemberOutcome, chatId?: string, detail?: WorkflowMemberDetail): void
   stepEnd?(stepId: string, result: StepResult): void
   suspended?(ask: PendingAsk): void
+  blocked?(blocked: WorkflowBlocked, pendingAsk: PendingAsk): void
 }
 
 /** What the engine needs from the pool. */
@@ -122,14 +123,16 @@ export type StepResult =
 /** The run's structured output (the job output, as JSON). */
 export interface WorkflowResult {
   readonly template: string
-  readonly status: 'completed' | 'failed' | 'aborted' | 'suspended'
-  /** Why the run stopped early; absent when completed or suspended. */
+  readonly status: 'completed' | 'failed' | 'aborted' | 'suspended' | 'blocked'
+  /** Why the run stopped early; absent when completed, suspended, or blocked. */
   readonly error?: string
   readonly steps: readonly StepResult[]
-  /** Present when the caller supplied a run id, or when the run suspended. */
+  /** Present when the caller supplied a run id, or when the run paused/suspended. */
   readonly runId?: string
-  /** Present only when the run suspended on an ask boundary. */
+  /** Present when the run paused (`blocked` or `suspended`), carrying `gateId` for `acp_workflow_resume`. */
   readonly pendingAsk?: PendingAsk
+  /** Present only when the run halted on worker `status: "blocked"` feedback for calling-agent decision. */
+  readonly blocked?: WorkflowBlocked
   /** Present when resuming a run that declared params, so callers see the original inputs. */
   readonly params?: Readonly<Record<string, string>>
   /** Present when resuming a run that collected ask answers. */
@@ -285,7 +288,7 @@ export async function runWorkflow(
   const checkpoint = options.checkpoint
   const done: StepResult[] = checkpoint === undefined ? [] : [...checkpoint.done]
   const reported: StepResult[] = [...done]
-  const startIndex = checkpoint?.nextStepIndex ?? 0
+  const startIndex = resolveStartIndex(template, checkpoint)
   const answers: Record<string, string> = { ...(checkpoint?.answers ?? {}), ...(options.answers ?? {}) }
   const attempts: Record<string, number> = { ...(options.attempts ?? {}) }
   const rework = checkpoint?.rework
@@ -328,12 +331,67 @@ export async function runWorkflow(
     if (step.onError === 'fail_fast' && outcome.failedMember === true) {
       return stop('failed', `step ${step.id}: one or more roles failed`)
     }
-    const ask = await askForStep(askSend, step, outcome, params, done, answers, runMeta, runId, now)
+    const feedback = outcome.result === undefined ? undefined : extractStepFeedback(step, outcome.result)
+    if (feedback?.kind === 'failed') {
+      return stop('failed', `step ${step.id}: ${feedback.reason}`)
+    }
+    if (feedback?.kind === 'blocked') {
+      const reworkCleared = rework !== undefined && rework.targetStep === step.id
+      const blocked: WorkflowBlocked = {
+        stepId: step.id,
+        reason: feedback.reason,
+        ...(feedback.role === undefined ? {} : { role: feedback.role }),
+      }
+      const config = askConfigOf(step)
+      const pendingAsk = normalizeAsk(feedback.rawAsk, step, config, params, done, answers, runMeta, runId, now)
+        ?? blockedPendingAsk(step, feedback.reason, config, params, done, answers, runMeta, runId, now)
+      const nextStepIndex = index + 1
+      const nextStepId = template.steps[nextStepIndex]?.id
+      const saved: WorkflowCheckpoint = {
+        v: 1,
+        runId,
+        ownerSessionId: context.ownerSessionId,
+        workspaceDir: context.workspaceDir,
+        template: template.name,
+        params,
+        ...(Object.keys(runMeta).length === 0 ? {} : { meta: runMeta }),
+        done: [...done],
+        nextStepIndex,
+        ...(nextStepId === undefined ? {} : { nextStepId }),
+        pendingAsk,
+        blocked,
+        answers,
+        startedAt,
+        updatedAt: now(),
+        ...(reworkCleared || rework === undefined ? {} : { rework }),
+        ...(Object.keys(attempts).length === 0 ? {} : { attempts }),
+      }
+      try {
+        options.onCheckpoint?.(saved)
+      } catch {
+        /* a checkpoint observer cannot break the run */
+      }
+      contained(() => observer.blocked?.(blocked, pendingAsk))
+      return {
+        template: template.name,
+        status: 'blocked',
+        steps: reported,
+        runId,
+        blocked,
+        pendingAsk,
+      }
+    }
+    const ask = feedback?.kind === 'needs_input'
+      ? (normalizeAsk(feedback.rawAsk, step, askConfigOf(step), params, done, answers, runMeta, runId, now)
+        ?? blockedPendingAsk(step, feedback.reason, askConfigOf(step), params, done, answers, runMeta, runId, now))
+      : await askForStep(askSend, step, outcome, params, done, answers, runMeta, runId, now)
     if (ask !== undefined) {
       // `resume: step` re-runs the gate itself so its role sees the answer.
       const rerunStep = askConfigOf(step).resume === 'step' && done.at(-1)?.id === step.id
       // The target step re-completed: the rework is over; its attempt count stays.
       const reworkCleared = rework !== undefined && rework.targetStep === step.id
+      const nextStepIndex = rerunStep ? index : index + 1
+      const nextStepId = template.steps[nextStepIndex]?.id
       const saved: WorkflowCheckpoint = {
         v: 1,
         runId,
@@ -343,7 +401,8 @@ export async function runWorkflow(
         params,
         ...(Object.keys(runMeta).length === 0 ? {} : { meta: runMeta }),
         done: rerunStep ? done.slice(0, -1) : [...done],
-        nextStepIndex: rerunStep ? index : index + 1,
+        nextStepIndex,
+        ...(nextStepId === undefined ? {} : { nextStepId }),
         pendingAsk: ask,
         answers,
         startedAt,
@@ -378,6 +437,115 @@ export async function runWorkflow(
 }
 
 /** Add creation receipts only to the caller's JSON. Later workers receive the original answers. */
+function resolveStartIndex(template: Template, checkpoint: WorkflowCheckpoint | undefined): number {
+  if (checkpoint === undefined) return 0
+  if (
+    checkpoint.rework !== undefined &&
+    template.steps[checkpoint.nextStepIndex]?.id === checkpoint.rework.targetStep
+  ) {
+    return checkpoint.nextStepIndex
+  }
+  if (checkpoint.nextStepId !== undefined && checkpoint.nextStepId !== '') {
+    const anchored = template.steps.findIndex(step => step.id === checkpoint.nextStepId)
+    if (anchored >= 0) return anchored
+  }
+  return checkpoint.nextStepIndex
+}
+
+type StepFeedback =
+  | { readonly kind: 'blocked'; readonly reason: string; readonly role?: string; readonly rawAsk?: unknown }
+  | { readonly kind: 'needs_input'; readonly reason: string; readonly role?: string; readonly rawAsk?: unknown }
+  | { readonly kind: 'failed'; readonly reason: string; readonly role?: string }
+
+function feedbackReason(value: Record<string, unknown>, stepId: string, status: string): string {
+  for (const key of ['reason', 'error', 'message', 'detail'] as const) {
+    const candidate = value[key]
+    if (typeof candidate === 'string' && candidate.trim() !== '') return candidate.trim()
+  }
+  const ask = value['ask'] ?? value['pendingAsk']
+  if (typeof ask === 'object' && ask !== null && !Array.isArray(ask)) {
+    const text = (ask as Record<string, unknown>)['text']
+    if (typeof text === 'string' && text.trim() !== '') return text.trim()
+  }
+  return `step ${stepId} reported status ${status}`
+}
+
+/**
+ * Inspect domain-agnostic worker feedback (`status: "blocked" | "needs_input" | "failed"`).
+ * Workers only report facts about their own step and never name a `target_step`.
+ */
+function extractStepFeedback(step: Step, result: StepResult): StepFeedback | undefined {
+  const entries: Array<{ role?: string; text: string }> = []
+  if ('results' in result) {
+    for (const [role, value] of Object.entries(result.results)) {
+      if (typeof value === 'string') entries.push({ role, text: value })
+    }
+  } else if ('result' in result) {
+    const role = 'merge' in step && step.merge.mode === 'role' ? step.merge.role : undefined
+    entries.push({ ...(role === undefined ? {} : { role }), text: result.result })
+  }
+  for (const entry of entries) {
+    for (const value of jsonObjectCandidates(entry.text)) {
+      const status = typeof value['status'] === 'string' ? value['status'].trim() : ''
+      if (status === 'blocked') {
+        return {
+          kind: 'blocked',
+          reason: feedbackReason(value, step.id, status),
+          ...(entry.role === undefined ? {} : { role: entry.role }),
+          rawAsk: value['ask'] ?? value['pendingAsk'],
+        }
+      }
+      if (status === 'needs_input') {
+        return {
+          kind: 'needs_input',
+          reason: feedbackReason(value, step.id, status),
+          ...(entry.role === undefined ? {} : { role: entry.role }),
+          rawAsk: value['ask'] ?? value['pendingAsk'],
+        }
+      }
+      if (status === 'failed') {
+        return {
+          kind: 'failed',
+          reason: feedbackReason(value, step.id, status),
+          ...(entry.role === undefined ? {} : { role: entry.role }),
+        }
+      }
+    }
+  }
+  return undefined
+}
+
+function blockedPendingAsk(
+  step: Step,
+  reason: string,
+  config: AskConfig,
+  params: Readonly<Record<string, string>>,
+  done: readonly StepResult[],
+  answers: Readonly<Record<string, string>>,
+  runMeta: Readonly<Record<string, unknown>>,
+  runId: string,
+  now: () => number,
+): PendingAsk {
+  const label = step.title?.trim() || step.id
+  const customOptions = configuredOptions(config, params, done, answers)
+  const about = config.about !== undefined ? fillTemplate(config.about, params, done, answers).trim() : ''
+  const key = config.key !== undefined ? fillTemplate(config.key, params, done, answers).trim() : ''
+  return {
+    gateId: randomUUID(),
+    runId,
+    sourceStep: step.id,
+    title: `${label}需要处理`,
+    text: reason,
+    options: customOptions,
+    recommend: Math.min(config.recommend ?? 0, Math.max(0, customOptions.length - 1)),
+    allowFreeText: config.allowFreeText ?? true,
+    ...(about === '' ? {} : { about }),
+    ...(key === '' ? {} : { key }),
+    createdAt: now(),
+    meta: askMeta(step, runMeta),
+  }
+}
+
 function memberReport(step: Step, outcome: { result?: StepResult; fatal?: string }, notices: ReadonlyMap<string, string>): StepResult | undefined {
   const { result } = outcome
   if (notices.size === 0) return result

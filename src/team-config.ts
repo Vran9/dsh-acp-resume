@@ -141,6 +141,8 @@ export interface ParallelStep {
   readonly ask?: StepAsk
   /** `continue` (default) keeps partial failures; `fail_fast` stops on the first failed member. */
   readonly onError?: StepErrorPolicy
+  /** Maximum rework attempts allowed when targeting this step (overrides template `maxRework`). */
+  readonly maxRework?: number
 }
 
 /**
@@ -155,6 +157,8 @@ export interface MergeStep {
   readonly meta?: Readonly<Record<string, unknown>>
   readonly ask?: StepAsk
   readonly onError?: StepErrorPolicy
+  /** Maximum rework attempts allowed when targeting this step (overrides template `maxRework`). */
+  readonly maxRework?: number
 }
 
 export type Step = ParallelStep | MergeStep
@@ -165,6 +169,8 @@ export interface Template {
   readonly params: readonly string[]
   readonly steps: readonly Step[]
   readonly meta?: Readonly<Record<string, unknown>>
+  /** Default maximum rework attempts per step for this template. */
+  readonly maxRework?: number
 }
 
 export interface TeamConfig {
@@ -462,7 +468,7 @@ export function parseTeamConfig(text: string, root: string): TeamConfig {
   const roles = list(top['roles'], 'roles').map((raw, i) => role(record(raw, `roles[${i}]`, ['name', 'backend', 'cwd', 'summary', 'seeding', 'meta']), `roles[${i}]`, root))
   unique(roles.map(r => r.name), 'role name')
   const known = new Set(roles.map(r => r.name))
-  const templates = list(top['templates'], 'templates').map((raw, i) => template(record(raw, `templates[${i}]`, ['name', 'description', 'params', 'steps', 'meta']), `templates[${i}]`, known))
+  const templates = list(top['templates'], 'templates').map((raw, i) => template(record(raw, `templates[${i}]`, ['name', 'description', 'params', 'steps', 'meta', 'maxRework']), `templates[${i}]`, known))
   unique(templates.map(t => t.name), 'template name')
   return { root, ...(label === undefined || label === '' ? {} : { label }), roles, templates }
 }
@@ -490,7 +496,7 @@ function template(raw: Record<string, unknown>, at: string, roles: ReadonlySet<s
   const name = str(raw['name'], `${at}.name`, true) as string
   const params = list(raw['params'], `${at}.params`).map((p, i) => placeholderName(str(p, `${at}.params[${i}]`, true) as string, `${at}.params[${i}]`))
   unique(params, `param in ${at}`)
-  const steps = list(raw['steps'], `${at}.steps`).map((s, i) => step(record(s, `${at}.steps[${i}]`, ['id', 'parallel', 'prompt', 'merge', 'title', 'meta', 'ask', 'onError']), `${at}.steps[${i}]`, roles))
+  const steps = list(raw['steps'], `${at}.steps`).map((s, i) => step(record(s, `${at}.steps[${i}]`, ['id', 'parallel', 'prompt', 'merge', 'title', 'meta', 'ask', 'onError', 'maxRework']), `${at}.steps[${i}]`, roles))
   if (steps.length === 0) throw new Error(`${at}.steps must not be empty`)
   unique(steps.map(s => s.id), `step id in ${at}`)
   // One namespace for {name} placeholders: a param and a step id may not share a name.
@@ -501,7 +507,23 @@ function template(raw: Record<string, unknown>, at: string, roles: ReadonlySet<s
     }
   })
   const meta = metaValue(raw['meta'], `${at}.meta`)
-  return { name, description: str(raw['description'], `${at}.description`) ?? '', params, steps, ...(meta === undefined ? {} : { meta }) }
+  const maxRework = nonNegativeInt(raw['maxRework'], `${at}.maxRework`)
+  return {
+    name,
+    description: str(raw['description'], `${at}.description`) ?? '',
+    params,
+    steps,
+    ...(meta === undefined ? {} : { meta }),
+    ...(maxRework === undefined ? {} : { maxRework }),
+  }
+}
+
+function nonNegativeInt(value: unknown, at: string): number | undefined {
+  if (value === undefined || value === null) return undefined
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+    throw new Error(`${at} must be a non-negative integer`)
+  }
+  return value
 }
 
 function step(raw: Record<string, unknown>, at: string, roles: ReadonlySet<string>): Step {
@@ -510,11 +532,13 @@ function step(raw: Record<string, unknown>, at: string, roles: ReadonlySet<strin
   const meta = metaValue(raw['meta'], `${at}.meta`)
   const ask = askPolicy(raw['ask'], `${at}.ask`)
   const onError = errorPolicy(raw['onError'], `${at}.onError`)
+  const maxRework = nonNegativeInt(raw['maxRework'], `${at}.maxRework`)
   const common = {
     ...(title === undefined ? {} : { title }),
     ...(meta === undefined ? {} : { meta }),
     ...(ask === undefined ? {} : { ask }),
     ...(onError === undefined ? {} : { onError }),
+    ...(maxRework === undefined ? {} : { maxRework }),
   }
   const knownRole = (name: string, where: string): string => {
     if (!roles.has(name)) throw new Error(`${where} names unknown role ${name}`)
