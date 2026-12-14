@@ -44,6 +44,7 @@ import { COMMAND_NOT_FOUND_GUIDANCE, isCommandNotFound } from './command-not-fou
 import { classifyFailure, type FailureKind } from './failure-class.js'
 import { permissionWasAllowed, resolvePermissionRequest, type PermissionRequestResolver } from './permission-request.js'
 import { deliverEvent, type PlanEntry, type ToolContent, type ToolLocation, type ToolPatch, type TurnContentBlock, type TurnEvent, type TurnEventSink } from './turn-events.js'
+import { redactSecrets, truncateUtf8 } from './redact.js'
 
 export type { PermissionPolicy }
 
@@ -67,6 +68,8 @@ export type AcpSessionSpec = AcpRunSpec & {
   effortOptionId?: 'effortLevel' | 'thought_level'
   /** Steer transport: `'ext'` (default `_session/steer`), `'prompt-handoff'` (agy >= 1.5.0), or `'unsupported'`. */
   steerMode?: AcpSteerMode
+  /** Hard wall-clock cap for one prompt turn; defaults to 10 minutes. */
+  turnTimeoutMs?: number
 }
 
 export type AcpStartupStage = 'initialize' | 'new-session' | 'load-session'
@@ -132,6 +135,9 @@ const INTERNAL_ERROR = -32603
  */
 const EFFORT_ATTEMPTS = 20
 const EFFORT_RETRY_MS = 50
+const MAX_LINE_BYTES = Math.max(64 * 1024, Number.parseInt(process.env.ACP_MAX_LINE_BYTES ?? '', 10) || 1024 * 1024)
+const TURN_TEXT_MAX_BYTES = Math.max(64 * 1024, Number.parseInt(process.env.ACP_TURN_TEXT_MAX_BYTES ?? '', 10) || 512 * 1024)
+const DEFAULT_TURN_TIMEOUT_MS = Math.max(0, Number.parseInt(process.env.ACP_TURN_TIMEOUT_MS ?? '', 10) || 600_000)
 
 /** `currentValue` of config option `id` in a `set_config_option` reply; `null` = the reply lists options without it; `undefined` = the reply lists none. */
 function configOptionValue(reply: unknown, id: string): string | null | undefined {
@@ -587,6 +593,11 @@ function normalizeAcpInbound(
   let pending = ''
   const normalize = (chunk: Uint8Array, controller: TransformStreamDefaultController<Uint8Array>, flush = false): void => {
     pending += decoder.decode(chunk, { stream: !flush })
+    if (Buffer.byteLength(pending, 'utf8') > MAX_LINE_BYTES) {
+      onDrop?.(`inbound ACP line exceeded ${MAX_LINE_BYTES} bytes`)
+      controller.error(new Error(`acp-resume: inbound line exceeded ${MAX_LINE_BYTES} bytes`))
+      return
+    }
     const lines = pending.split('\n')
     pending = flush ? '' : (lines.pop() ?? '')
     for (const line of lines) {
@@ -846,6 +857,8 @@ export async function openAcpConnection(spec: AcpSessionSpec, open: AcpOpenMode,
   // Turn-scoped text: reset at each prompt start so a pooled connection reports
   // THIS turn's answer, not the connection's accumulated history.
   let turnText = ''
+  let turnTextTruncated = false
+  let turnTextTruncatedNotice = false
   // Turn isolation: ACP update notifications carry no turn identity, so chunks
   // arriving AFTER a settled turn (a cancelled turn's late tail) must not enter
   // the next turn's output. Only chunks observed while a turn is in flight accumulate.
@@ -894,8 +907,22 @@ export async function openAcpConnection(spec: AcpSessionSpec, open: AcpOpenMode,
         observeSessionInfo(update)
       }
       if (!acceptingUpdates) return Promise.resolve()
-      const text = update.sessionUpdate === 'agent_message_chunk' ? acpContentText(update.content) : ''
-      turnText += text
+      const text = update.sessionUpdate === 'agent_message_chunk' ? redactSecrets(acpContentText(update.content)) : ''
+      if (text !== '') {
+        const used = Buffer.byteLength(turnText, 'utf8')
+        if (used < TURN_TEXT_MAX_BYTES) {
+          const room = TURN_TEXT_MAX_BYTES - used
+          const piece = truncateUtf8(text, room)
+          turnText += piece.text
+          if (piece.truncated) turnTextTruncated = true
+        } else {
+          turnTextTruncated = true
+        }
+        if (turnTextTruncated && !turnTextTruncatedNotice) {
+          turnTextTruncatedNotice = true
+          turnText = `${turnText}\n[truncated: turn output exceeded ${TURN_TEXT_MAX_BYTES} bytes]`
+        }
+      }
       // Structured observers see the event before the text observer sees its chunk,
       // so a viewer opened from the text observer already holds that chunk.
       const eventObserver = turnEventObserver
@@ -1321,11 +1348,16 @@ export async function openAcpConnection(spec: AcpSessionSpec, open: AcpOpenMode,
       flags.cancelled = false
       latestPermission = undefined
       turnText = ''
+      turnTextTruncated = false
+      turnTextTruncatedNotice = false
       turnTextObserver = onText
       turnEventObserver = onEvent
       turnEventSeq = 0
       activePermissionResolver = permissionResolver
-      activePermissionSignal = promptSignal
+      const turnTimeoutMs = Math.max(0, Math.trunc(spec.turnTimeoutMs ?? DEFAULT_TURN_TIMEOUT_MS))
+      const timeoutSignal = turnTimeoutMs > 0 ? AbortSignal.timeout(turnTimeoutMs) : undefined
+      const effectiveSignal = timeoutSignal === undefined ? promptSignal : AbortSignal.any([promptSignal, timeoutSignal])
+      activePermissionSignal = effectiveSignal
       acceptingUpdates = true
       let turnCancelled = false
       let turnCancelSettled!: () => void
@@ -1335,8 +1367,8 @@ export async function openAcpConnection(spec: AcpSessionSpec, open: AcpOpenMode,
         turnCancelSettled()
         requestCancel()
       }
-      promptSignal.addEventListener('abort', onTurnAbort, { once: true })
-      if (promptSignal.aborted) onTurnAbort()
+      effectiveSignal.addEventListener('abort', onTurnAbort, { once: true })
+      if (effectiveSignal.aborted) onTurnAbort()
       let turn: ActiveTurn | undefined
       const settleTurn = (): void => {
         acceptingUpdates = false
@@ -1420,7 +1452,7 @@ export async function openAcpConnection(spec: AcpSessionSpec, open: AcpOpenMode,
         if (turnCancelled || flags.cancelled) {
           return { output: turnOutput(), stopReason: 'aborted', diagnostic }
         }
-        const outcome = await observeOutcome(promptSignal)
+        const outcome = await observeOutcome(effectiveSignal)
         // A cancel arriving while exit facts were awaited still owns the turn.
         if (turnCancelled || flags.cancelled) {
           return { output: turnOutput(), stopReason: 'aborted', diagnostic }
@@ -1443,7 +1475,7 @@ export async function openAcpConnection(spec: AcpSessionSpec, open: AcpOpenMode,
         try { spec.onError?.(reportedError, 'error') } catch { /* sink cannot replace the failure */ }
         return { output: turnOutput(), stopReason: 'error', diagnostic, ...(failureKind === undefined ? {} : { failureKind }) }
       } finally {
-        promptSignal.removeEventListener('abort', onTurnAbort)
+        effectiveSignal.removeEventListener('abort', onTurnAbort)
       }
     },
   }

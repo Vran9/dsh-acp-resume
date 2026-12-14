@@ -12,6 +12,7 @@
 
 import { appendFileSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { redactDeep } from './redact.js'
 import type { MemberOutcome } from './workflow-record.js'
 import type { PendingAsk } from './workflow-checkpoint.js'
 
@@ -148,10 +149,11 @@ export class WorkflowLog {
       let raw = ''
       try { raw = readFileSync(file, 'utf8') } catch (error: unknown) { if (code(error) !== 'ENOENT') throw error }
       // A line cut off by a crash: start the new record on its own line.
-      appendFileSync(file, `${raw !== '' && !raw.endsWith('\n') ? '\n' : ''}${JSON.stringify(line)}\n`)
+      const safeLine = redactDeep(line)
+      appendFileSync(file, `${raw !== '' && !raw.endsWith('\n') ? '\n' : ''}${JSON.stringify(safeLine)}\n`)
       this.cache.delete(ownerSessionId)
       if (line.kind === 'run-start') {
-        const lines = this.parse(`${raw}\n${JSON.stringify(line)}`)
+        const lines = this.parse(`${raw}\n${JSON.stringify(safeLine)}`)
         if (lines.filter(l => l.kind === 'run-start').length > TRIM_ABOVE_RUNS) this.trim(file, lines)
       }
     } catch (error: unknown) {

@@ -10,6 +10,7 @@
 
 import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { redactDeep } from './redact.js'
 
 /** One member's full result. `blocks` is the normalized turn timeline, when available. */
 export interface WorkflowMemberOutput {
@@ -72,7 +73,7 @@ export class OutputStore {
       mkdirSync(dir, { recursive: true })
       const file = join(dir, `${encoded(record.stepId)}__${encoded(record.role)}.json`)
       const temporary = `${file}.${process.pid}.tmp`
-      writeFileSync(temporary, JSON.stringify(record), { mode: 0o600 })
+      writeFileSync(temporary, JSON.stringify(redactDeep(record)), { mode: 0o600 })
       renameSync(temporary, file)
       this.prune()
     } catch (error: unknown) {

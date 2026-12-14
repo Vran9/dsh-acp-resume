@@ -34,6 +34,7 @@
 
 import { appendFileSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { redactDeep } from './redact.js'
 import type { FailureKind } from './failure-class.js'
 import { base64Size, elidedTool, ERROR_NOTE_MAX, hasElidableBody, head, stripRawBinary, type BlocksOmitted, type ToolContent, type TurnBlock, type TurnContentBlock, type TurnPlan, type TurnUsage } from './turn-events.js'
 
@@ -261,7 +262,7 @@ export class TurnLog {
     try {
       const file = this.fileFor(chatId)
       const counter = this.counterFor(chatId, file)
-      const record = this.shape(counter.next, input)
+      const record = redactDeep(this.shape(counter.next, input))
       mkdirSync(this.dir, { recursive: true })
       appendFileSync(file, `${counter.needsNewline ? '\n' : ''}${JSON.stringify(record)}\n`)
       counter.needsNewline = false

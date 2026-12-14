@@ -11,6 +11,7 @@
 
 import { randomUUID } from 'node:crypto'
 import type { AcpEvent, AcpEventBus } from './event-bus.js'
+import { redactDeep } from './redact.js'
 
 export interface EventSinkRetry {
   readonly maxAttempts?: number
@@ -72,7 +73,7 @@ function expand(value: string): string {
 function payloadFor(event: AcpEvent, sink: EventSinkConfig): AcpEvent {
   const includeOutput = sink.includeOutput !== false
   const includeTraceBlocks = sink.includeTraceBlocks !== false
-  if (includeOutput && includeTraceBlocks) return event
+  if (includeOutput && includeTraceBlocks) return redactDeep(event)
   const data = { ...event.data }
   if (!includeOutput) {
     delete data['output']
@@ -84,7 +85,7 @@ function payloadFor(event: AcpEvent, sink: EventSinkConfig): AcpEvent {
     delete data['blocks']
     delete data['traceBlocks']
   }
-  return { ...event, data }
+  return redactDeep({ ...event, data })
 }
 
 export class EventSinkDispatcher {
