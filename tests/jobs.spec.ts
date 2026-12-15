@@ -389,7 +389,7 @@ describe('apply: the send variant follows ctx.jobs', () => {
     ctx.jobs.attachController('jobs-spec')
     await until(() => /background job id/.test(sendDescription(ctx) ?? ''), 'the job-backed send')
     const tools = (ctx.get('tools') as unknown as StubTools).registered
-    expect([...tools.keys()].sort()).toEqual(['acp_backend_status', 'acp_chat_close', 'acp_chat_list', 'acp_chat_send', 'acp_chat_start', 'acp_chat_steer', 'acp_chat_stop', 'acp_team_list', 'acp_workflow', 'acp_workflow_resume'])
+    expect([...tools.keys()].sort()).toEqual(['acp_backend_status', 'acp_chat_close', 'acp_chat_list', 'acp_chat_send', 'acp_chat_start', 'acp_chat_steer', 'acp_chat_stop', 'acp_team_list', 'acp_workflow', 'acp_workflow_call', 'acp_workflow_context', 'acp_workflow_resume'])
     expect(sendDescription(ctx)).toContain('job_output with wait on a running turn is refused')
     // acp_workflow follows the registry like send: job-backed now, inline again below.
     expect(tools.get('acp_workflow')!.description).toMatch(/background job id/)

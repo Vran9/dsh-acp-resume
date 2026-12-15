@@ -166,7 +166,6 @@ export type Step = ParallelStep | MergeStep
 export interface Template {
   readonly name: string
   readonly description: string
-  readonly params: readonly string[]
   readonly steps: readonly Step[]
   readonly meta?: Readonly<Record<string, unknown>>
   /** Default maximum rework attempts per step for this template. */
@@ -447,7 +446,7 @@ export function describeTeamConfig(read: TeamConfigRead, templates: boolean): st
   if (read.kind === 'invalid') return `workspace config error: ${read.path}: ${read.error}`
   const roles = read.config.roles.map(r => r.name).join(', ') || '(none)'
   if (!templates) return `workspace roles: ${roles}`
-  const named = read.config.templates.map(t => `${t.name}(${t.params.join(', ')})`).join(', ') || '(none)'
+  const named = read.config.templates.map(t => t.name).join(', ') || '(none)'
   return `workspace roles: ${roles}; templates: ${named}`
 }
 
@@ -468,7 +467,7 @@ export function parseTeamConfig(text: string, root: string): TeamConfig {
   const roles = list(top['roles'], 'roles').map((raw, i) => role(record(raw, `roles[${i}]`, ['name', 'backend', 'cwd', 'summary', 'seeding', 'meta']), `roles[${i}]`, root))
   unique(roles.map(r => r.name), 'role name')
   const known = new Set(roles.map(r => r.name))
-  const templates = list(top['templates'], 'templates').map((raw, i) => template(record(raw, `templates[${i}]`, ['name', 'description', 'params', 'steps', 'meta', 'maxRework']), `templates[${i}]`, known))
+  const templates = list(top['templates'], 'templates').map((raw, i) => template(record(raw, `templates[${i}]`, ['name', 'description', 'steps', 'meta', 'maxRework']), `templates[${i}]`, known))
   unique(templates.map(t => t.name), 'template name')
   return { root, ...(label === undefined || label === '' ? {} : { label }), roles, templates }
 }
@@ -494,13 +493,9 @@ function role(raw: Record<string, unknown>, at: string, root: string): RoleBluep
 
 function template(raw: Record<string, unknown>, at: string, roles: ReadonlySet<string>): Template {
   const name = str(raw['name'], `${at}.name`, true) as string
-  const params = list(raw['params'], `${at}.params`).map((p, i) => placeholderName(str(p, `${at}.params[${i}]`, true) as string, `${at}.params[${i}]`))
-  unique(params, `param in ${at}`)
   const steps = list(raw['steps'], `${at}.steps`).map((s, i) => step(record(s, `${at}.steps[${i}]`, ['id', 'parallel', 'prompt', 'merge', 'title', 'meta', 'ask', 'onError', 'maxRework']), `${at}.steps[${i}]`, roles))
   if (steps.length === 0) throw new Error(`${at}.steps must not be empty`)
   unique(steps.map(s => s.id), `step id in ${at}`)
-  // One namespace for {name} placeholders: a param and a step id may not share a name.
-  for (const s of steps) if (params.includes(s.id)) throw new Error(`${at}: step id ${s.id} collides with a param of the same name`)
   steps.forEach((s, i) => {
     if ('merge' in s && s.merge.mode === 'return_to_model' && i !== steps.length - 1) {
       throw new Error(`${at}.steps[${i}]: a return_to_model merge must be the last step`)
@@ -511,7 +506,6 @@ function template(raw: Record<string, unknown>, at: string, roles: ReadonlySet<s
   return {
     name,
     description: str(raw['description'], `${at}.description`) ?? '',
-    params,
     steps,
     ...(meta === undefined ? {} : { meta }),
     ...(maxRework === undefined ? {} : { maxRework }),

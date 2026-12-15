@@ -24,12 +24,35 @@
  * @module dsh-acp-resume/workflow-engine
  */
 
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import type { PoolSendHooks, PoolSendResult, RoleCallContext, RoleSendOptions } from './pool.js'
 import type { AskCondition, AskConfig, AskExpectation, Step, Template } from './team-config.js'
 import type { MemberOutcome } from './workflow-record.js'
 import type { PermissionRequestResolver } from './permission-request.js'
-import type { PendingAsk, WorkflowBlocked, WorkflowCheckpoint } from './workflow-checkpoint.js'
+import { DEFAULT_WORKFLOW_LIMITS, type CheckpointPlan, type PendingAsk, type SelectionCandidate, type WorkflowBlocked, type WorkflowCheckpoint, type WorkflowLimits } from './workflow-checkpoint.js'
+import { artifactsForStep, renderLedgerPrompt, stepKeyFor, summarizeContext, workflowIdFor, type ContextArtifact, type ContextDecision, type ContextInput, type ContextSummary } from './workflow-context.js'
+
+/** Stable SHA-256 digest of a template snapshot. Key order follows the parsed Template shape. */
+export function templateDigest(template: Template): string {
+  return createHash('sha256').update(JSON.stringify(template)).digest('hex')
+}
+
+function planSnapshot(template: Template): CheckpointPlan {
+  const templateCopy = JSON.parse(JSON.stringify(template)) as Template
+  return { name: template.name, digest: templateDigest(templateCopy), template: templateCopy }
+}
+
+function transientFailure(error: unknown, result?: PoolSendResult): boolean {
+  const text = [
+    result?.diagnostic ?? '',
+    typeof error === 'string' ? error : error instanceof Error ? error.message : '',
+  ].join(' ').toLowerCase()
+  return /\b(busy|temporar|rate.?limit|429|503|unavailable|timeout|timed out|overload)\b/.test(text)
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, ms))
+}
 
 /** One planned member node, emitted before the first step so the panel can show the whole pipeline. */
 export interface WorkflowPlanItem {
@@ -119,6 +142,7 @@ export type StepResult =
   | { readonly id: string; readonly results: Readonly<Record<string, RoleResult>> }
   | { readonly id: string; readonly result: string }
   | { readonly id: string; readonly mode: 'return_to_model' }
+  | { readonly id: string; readonly mode: 'skipped'; readonly reason: string }
 
 /** The run's structured output (the job output, as JSON). */
 export interface WorkflowResult {
@@ -133,10 +157,19 @@ export interface WorkflowResult {
   readonly pendingAsk?: PendingAsk
   /** Present only when the run halted on worker `status: "blocked"` feedback for calling-agent decision. */
   readonly blocked?: WorkflowBlocked
-  /** Present when resuming a run that declared params, so callers see the original inputs. */
-  readonly params?: Readonly<Record<string, string>>
+  /** Suspended boundary type: human approval vs DSH optional selection. */
+  readonly pauseKind?: 'human' | 'selection'
+  /** Present when a node with optional members waits for DSH selection. */
+  readonly selection?: {
+    readonly decisionId: string
+    readonly checkpointRevision: number
+    readonly stepId: string
+    readonly candidates: readonly SelectionCandidate[]
+  }
   /** Present when resuming a run that collected ask answers. */
   readonly answers?: Readonly<Record<string, string>>
+  /** Present in ledger mode: compact view of inputs/artifacts/decisions. */
+  readonly context?: ContextSummary
 }
 
 /** Extra run-level inputs for resume, metadata, checkpoint persistence, and the run's cwd. */
@@ -147,6 +180,8 @@ export interface WorkflowRunOptions {
   readonly cwd?: string
   /** Caller metadata merged over the template's `meta` for events and asks. */
   readonly meta?: Readonly<Record<string, unknown>>
+  /** Run-start context items for ledger-mode templates. */
+  readonly inputs?: readonly ContextInput[]
   /** Answers collected from earlier asks, keyed by step id or `<stepId>_answer`. */
   readonly answers?: Readonly<Record<string, string>>
   /** Previous checkpoint; `nextStepIndex` and `done` resume the run. */
@@ -157,29 +192,8 @@ export interface WorkflowRunOptions {
   readonly attempts?: Readonly<Record<string, number>>
   /** Injectable clock for tests. */
   readonly now?: () => number
-}
-
-/**
- * Check the call's params against the template: every declared param present,
- * nothing undeclared, values strings or finite numbers or booleans.
- * @returns the params as strings.
- * @throws a model-facing reason naming the offending param.
- */
-export function bindParams(template: Template, params: unknown): Readonly<Record<string, string>> {
-  const given = params === undefined || params === null ? {} : params
-  if (typeof given !== 'object' || Array.isArray(given)) throw new Error('params must be an object of name → value')
-  // Null prototype: a declared param named `constructor` or `__proto__` must not resolve to an Object.prototype member.
-  const bound: Record<string, string> = Object.create(null) as Record<string, string>
-  for (const [name, value] of Object.entries(given)) {
-    if (!template.params.includes(name)) {
-      throw new Error(`template ${template.name} has no param ${name}; its params: ${template.params.join(', ') || '(none)'}`)
-    }
-    if (typeof value === 'string' || typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))) bound[name] = String(value)
-    else throw new Error(`param ${name} must be a string, number, or boolean`)
-  }
-  const missing = template.params.filter(name => !Object.hasOwn(bound, name))
-  if (missing.length > 0) throw new Error(`template ${template.name} needs params: ${missing.join(', ')}`)
-  return bound
+  /** Optional tighter/looser workflow budgets; persisted with the checkpoint. */
+  readonly limits?: Partial<WorkflowLimits>
 }
 
 /** Render a step's results as prompt context. */
@@ -194,62 +208,53 @@ export function renderStep(step: StepResult): string {
   return ''
 }
 
-const PLACEHOLDER = /\{([A-Za-z_][A-Za-z0-9_-]{0,63})\}/g
-
-/** A gate that was skipped leaves its answer keys absent; render them as empty text. */
-function missingAnswerPlaceholder(name: string): boolean {
-  return name.endsWith('_answer') || name.endsWith('_choice') || name.endsWith('_action')
-}
-
-/**
- * Fill `{name}` placeholders without appending previous step results.
- * Used for declarative ask fields (title/text/options/about/key).
- */
-export function fillTemplate(
-  text: string,
-  params: Readonly<Record<string, string>>,
-  done: readonly StepResult[],
-  answers: Readonly<Record<string, string>> = {},
-): string {
-  const byId = new Map(done.map(step => [step.id, step]))
-  return text.replace(PLACEHOLDER, (whole, name: string) => {
-    if (Object.hasOwn(answers, name)) return answers[name] as string
-    if (Object.hasOwn(params, name)) return params[name] as string
-    const step = byId.get(name)
-    if (step === undefined) return missingAnswerPlaceholder(name) ? '' : whole
-    return renderStep(step)
-  })
-}
-
-/**
- * Fill `{name}` placeholders: answers first, then params, then earlier step
- * results. Unknown names stay as written (prompts may hold literal braces).
- * Without any `{stepId}` reference, the previous step's results are appended.
- */
-export function fillPrompt(
-  prompt: string,
-  params: Readonly<Record<string, string>>,
-  done: readonly StepResult[],
-  answers: Readonly<Record<string, string>> = {},
-): string {
-  const byId = new Map(done.map(step => [step.id, step]))
-  let referencedStep = false
-  const filled = prompt.replace(PLACEHOLDER, (whole, name: string) => {
-    // Own maps only: `{constructor}` or `{toString}` must not pick up Object.prototype members.
-    if (Object.hasOwn(answers, name)) return answers[name] as string
-    if (Object.hasOwn(params, name)) return params[name] as string
-    const step = byId.get(name)
-    if (step === undefined) return missingAnswerPlaceholder(name) ? '' : whole
-    referencedStep = true
-    return renderStep(step)
-  })
-  const previous = done.at(-1)
-  if (referencedStep || previous === undefined) return filled
-  return `${filled}\n\nResults of the previous step:\n\n${renderStep(previous)}`
-}
-
 /** Instruction for a merging role without its own prompt. */
 const DEFAULT_MERGE_PROMPT = 'Merge the results below into one answer: reconcile agreements, call out disagreements, and keep anything only one source found.'
+
+interface StepSelectionMember {
+  readonly memberId: string
+  readonly stepId: string
+  readonly role: string
+  readonly title: string
+  readonly stepKey: string
+  readonly applicability?: string
+  readonly required: boolean
+}
+
+function selectionMembers(step: Step): readonly StepSelectionMember[] {
+  if ('parallel' in step) {
+    return step.parallel.map(ref => {
+      const meta = { ...(step.meta ?? {}), ...(ref.meta ?? {}) }
+      const str = (key: string): string => typeof meta[key] === 'string' ? (meta[key] as string).trim() : ''
+      const memberId = str('member_id') || `${step.id}:${ref.role}`
+      const required = str('selection') !== 'optional'
+      return {
+        memberId, stepId: step.id, role: ref.role,
+        title: str('title') || step.title?.trim() || step.id,
+        stepKey: str('step_key') || step.id,
+        ...(str('applicability') === '' ? {} : { applicability: str('applicability') }),
+        required,
+      }
+    })
+  }
+  if (!('merge' in step) || step.merge.mode !== 'role') return []
+  const meta = step.meta ?? {}
+  const str = (key: string): string => typeof meta[key] === 'string' ? (meta[key] as string).trim() : ''
+  const memberId = str('member_id') || `${step.id}:${step.merge.role}`
+  const required = str('selection') !== 'optional'
+  return [{
+    memberId, stepId: step.id, role: step.merge.role,
+    title: str('title') || step.title?.trim() || step.id,
+    stepKey: str('step_key') || step.id,
+    ...(str('applicability') === '' ? {} : { applicability: str('applicability') }),
+    required,
+  }]
+}
+
+function hasOptionalMembers(step: Step): boolean {
+  const members = selectionMembers(step)
+  return members.some(member => !member.required)
+}
 
 function turnError(result: PoolSendResult): string | undefined {
   if (result.stopReason === 'completed') return undefined
@@ -264,9 +269,10 @@ function message(error: unknown): string {
  * Run `template` to its end, its first fatal step, its first `fail_fast`
  * member failure, or an `ask` boundary. Never rejects: a cancelled run ends
  * `aborted`, a fatal step `failed`, and an ask boundary `suspended`.
+ * Every template uses the single standard context envelope: callers supply
+ * structured run inputs; the engine attaches prior artifacts and decisions.
  * @param pool - role sends (auto-provisioning included).
  * @param template - a validated workspace template.
- * @param params - bound params from {@link bindParams}.
  * @param context - the calling session and its working directory.
  * @param signal - cancels every in-flight send.
  * @param observer - optional progress observer.
@@ -276,7 +282,6 @@ function message(error: unknown): string {
 export async function runWorkflow(
   pool: WorkflowPool,
   template: Template,
-  params: Readonly<Record<string, string>>,
   context: RoleCallContext,
   signal: AbortSignal,
   observer: WorkflowObserver = {},
@@ -288,27 +293,131 @@ export async function runWorkflow(
   const checkpoint = options.checkpoint
   const done: StepResult[] = checkpoint === undefined ? [] : [...checkpoint.done]
   const reported: StepResult[] = [...done]
+  const plan = planSnapshot(template)
+  if (checkpoint?.plan !== undefined) {
+    if (checkpoint.plan.digest !== plan.digest || templateDigest(checkpoint.plan.template) !== checkpoint.plan.digest) {
+      return {
+        template: template.name,
+        status: 'failed',
+        error: `immutable plan digest mismatch for ${template.name}; resume the original snapshot instead of the edited template`,
+        steps: reported,
+        ...(options.runId === undefined ? {} : { runId }),
+      }
+    }
+  } else if (checkpoint?.v === 2) {
+    return { template: template.name, status: 'failed', error: `checkpoint ${runId} is missing its immutable plan snapshot`, steps: reported, ...(options.runId === undefined ? {} : { runId }) }
+  }
+  const limits: WorkflowLimits = { ...DEFAULT_WORKFLOW_LIMITS, ...(checkpoint?.limits ?? {}), ...(options.limits ?? {}) }
   const startIndex = resolveStartIndex(template, checkpoint)
+  if (startIndex < 0) return { template: template.name, status: 'failed', error: `checkpoint step ${checkpoint?.nextStepId ?? ''} is not present in the immutable plan`, steps: reported, ...(options.runId === undefined ? {} : { runId }) }
   const answers: Record<string, string> = { ...(checkpoint?.answers ?? {}), ...(options.answers ?? {}) }
   const attempts: Record<string, number> = { ...(options.attempts ?? {}) }
   const rework = checkpoint?.rework
   const startedAt = checkpoint?.startedAt ?? now()
   const runMeta = { ...(template.meta ?? {}), ...(options.meta ?? {}) }
   const exposeRunId = options.runId !== undefined
+  const inputs: readonly ContextInput[] = [...(checkpoint?.inputs ?? options.inputs ?? [])]
+  const decisions: ContextDecision[] = [...(checkpoint?.decisions ?? [])]
+  const artifacts: ContextArtifact[] = [...(checkpoint?.artifacts ?? (checkpoint === undefined ? [] : artifactsFromDone(template, done)))]
+  const workflowId = workflowIdFor(runMeta, inputs, runId)
+  const ledgerEnv: LedgerRunEnv = { workflowId, inputs, artifacts, decisions }
+  const contextSummary = (): ContextSummary => summarizeContext(inputs, artifacts, decisions)
+  let callsThisRun = 0
+  const savedCounters = () => ({
+    dynamicCalls: checkpoint?.counters?.dynamicCalls ?? 0,
+    decisions: decisions.filter(decision => decision.valid !== false).length,
+    calls: (checkpoint?.counters?.calls ?? 0) + callsThisRun,
+    startedAt: checkpoint?.counters?.startedAt ?? startedAt,
+  })
+  const nextRevision = () => (checkpoint?.revision ?? 0) + 1
   const stop = (status: 'failed' | 'aborted', error: string): WorkflowResult => ({
     template: template.name,
     status,
     error,
     steps: reported,
     ...(exposeRunId ? { runId } : {}),
+    context: contextSummary(),
   })
 
   for (let index = startIndex; index < template.steps.length; index += 1) {
     const step = template.steps[index]!
     if (signal.aborted) return stop('aborted', 'the workflow was cancelled')
+    if (now() - startedAt > limits.maxDurationMs) return stop('failed', `workflow exceeded maxDurationMs (${limits.maxDurationMs})`)
+    if ((checkpoint?.counters?.calls ?? 0) + callsThisRun >= limits.maxCalls) return stop('failed', `workflow exceeded maxCalls (${limits.maxCalls})`)
+    let selectedForStep: Set<string> | undefined
+    if (hasOptionalMembers(step)) {
+      const members = selectionMembers(step)
+      const decision = decisions.find(item => item.kind === 'selection' && item.stepId === step.id && item.valid !== false)
+      if (decision === undefined) {
+        const decisionId = randomUUID()
+        const candidates: SelectionCandidate[] = members.map(member => ({
+          memberId: member.memberId, stepId: member.stepId, role: member.role, title: member.title,
+          stepKey: member.stepKey, ...(member.applicability === undefined ? {} : { applicability: member.applicability }),
+          required: member.required,
+        }))
+        const nextStepId = step.id
+        const revision = nextRevision()
+        const saved: WorkflowCheckpoint = {
+          v: 2, runId, plan, revision: nextRevision(),
+          ownerSessionId: context.ownerSessionId, workspaceDir: context.workspaceDir,
+          template: template.name,
+          ...(Object.keys(runMeta).length === 0 ? {} : { meta: runMeta }),
+          done: [...done], nextStepIndex: index, nextStepId,
+          boundary: { kind: 'selection' },
+          pendingSelection: { decisionId, stepId: step.id, candidates },
+          answers,
+          inputs: [...inputs], artifacts: [...artifacts], decisions: [...decisions],
+          startedAt, updatedAt: now(),
+          ...(rework === undefined ? {} : { rework }),
+          ...(Object.keys(attempts).length === 0 ? {} : { attempts }),
+          counters: savedCounters(), limits,
+          ...(checkpoint?.requests === undefined ? {} : { requests: checkpoint.requests }),
+        }
+        try {
+          options.onCheckpoint?.(saved)
+        } catch (error: unknown) {
+          return stop('failed', `checkpoint save failed: ${message(error)}`)
+        }
+        return {
+          template: template.name, status: 'suspended', steps: reported, runId,
+          pauseKind: 'selection',
+          selection: { decisionId, checkpointRevision: revision, stepId: step.id, candidates },
+          context: summarizeContext(inputs, saved.artifacts ?? artifacts, saved.decisions ?? decisions),
+        }
+      }
+      selectedForStep = new Set(decision.selectedMemberIds ?? [])
+      const noRequired = members.every(member => !member.required)
+      const noneSelected = members.every(member => !member.required && !selectedForStep!.has(member.memberId))
+      if (noRequired && selectedForStep.size === 0 || noneSelected) {
+        const skipped: StepResult = { id: step.id, mode: 'skipped', reason: decision.reason?.trim() || '未选择任何可选工作' }
+        done.push(skipped)
+        reported.push(skipped)
+        contained(() => observer.stepEnd?.(step.id, skipped))
+        continue
+      }
+    }
     contained(() => observer.stepStart?.(step.id, step.title))
     const notices = new Map<string, string>()
-    const send = observedSend(pool, observer, context, signal, permissionResolver, notices, options.cwd)
+    const baseSend = observedSend(pool, observer, context, signal, permissionResolver, notices, options.cwd)
+    const send: StepSend = async (role, stepId, prompt, meta) => {
+      let lastError: unknown
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        callsThisRun += 1
+        try {
+          const sent = await baseSend(role, stepId, prompt, meta)
+          if (sent.stopReason !== 'completed' && transientFailure(undefined, sent) && attempt < 2) {
+            await delay(25 * (attempt + 1))
+            continue
+          }
+          return sent
+        } catch (error: unknown) {
+          lastError = error
+          if (!transientFailure(error) || attempt >= 2) throw error
+          await delay(25 * (attempt + 1))
+        }
+      }
+      throw lastError instanceof Error ? lastError : new Error(String(lastError))
+    }
     // A summarizer turn is not a pipeline member, so it sends directly instead
     // of going through observedSend and adding a phantom node to the run.
     const askSend: StepSend = (role, _stepId, prompt) => pool.sendByRole(
@@ -319,14 +428,17 @@ export async function runWorkflow(
       permissionResolver === undefined ? {} : { permissionResolver },
       options.cwd === undefined ? {} : { cwd: options.cwd },
     )
-    const outcome = await runStep(send, step, params, done, answers, rework, step.id)
+    const outcome = await runStep(send, step, rework, step.id, ledgerEnv, selectedForStep)
     const report = memberReport(step, outcome, notices)
     if (outcome.result !== undefined) {
       done.push(outcome.result)
       reported.push(report ?? outcome.result)
+      artifacts.push(...artifactsForStep(step, outcome.result, now()).map(artifact => ({ ...artifact, callId: step.id, attempt: (attempts[step.id] ?? 0) + 1, round: (attempts[step.id] ?? 0) + 1, valid: true })))
       contained(() => observer.stepEnd?.(step.id, report ?? (outcome.result as StepResult)))
     }
     if (signal.aborted) return stop('aborted', 'the workflow was cancelled')
+    if (now() - startedAt > limits.maxDurationMs) return stop('failed', `workflow exceeded maxDurationMs (${limits.maxDurationMs})`)
+    if ((checkpoint?.counters?.calls ?? 0) + callsThisRun >= limits.maxCalls) return stop('failed', `workflow exceeded maxCalls (${limits.maxCalls})`)
     if (outcome.fatal !== undefined) return stop('failed', `step ${step.id}: ${outcome.fatal}`)
     if (step.onError === 'fail_fast' && outcome.failedMember === true) {
       return stop('failed', `step ${step.id}: one or more roles failed`)
@@ -343,17 +455,22 @@ export async function runWorkflow(
         ...(feedback.role === undefined ? {} : { role: feedback.role }),
       }
       const config = askConfigOf(step)
-      const pendingAsk = normalizeAsk(feedback.rawAsk, step, config, params, done, answers, runMeta, runId, now)
-        ?? blockedPendingAsk(step, feedback.reason, config, params, done, answers, runMeta, runId, now)
+      const pendingAsk = normalizeAsk(feedback.rawAsk, step, config, runMeta, runId, now)
+        ?? blockedPendingAsk(step, feedback.reason, config, runMeta, runId, now)
       const nextStepIndex = index + 1
       const nextStepId = template.steps[nextStepIndex]?.id
       const saved: WorkflowCheckpoint = {
-        v: 1,
+        v: 2,
         runId,
+        plan,
+        revision: nextRevision(),
+        counters: savedCounters(),
+        limits,
+        ...(checkpoint?.requests === undefined ? {} : { requests: checkpoint.requests }),
+        ...(checkpoint?.pendingAsk === undefined ? {} : {}),
         ownerSessionId: context.ownerSessionId,
         workspaceDir: context.workspaceDir,
         template: template.name,
-        params,
         ...(Object.keys(runMeta).length === 0 ? {} : { meta: runMeta }),
         done: [...done],
         nextStepIndex,
@@ -361,6 +478,9 @@ export async function runWorkflow(
         pendingAsk,
         blocked,
         answers,
+        inputs: [...inputs],
+        artifacts: [...artifacts],
+        decisions: [...decisions],
         startedAt,
         updatedAt: now(),
         ...(reworkCleared || rework === undefined ? {} : { rework }),
@@ -368,8 +488,8 @@ export async function runWorkflow(
       }
       try {
         options.onCheckpoint?.(saved)
-      } catch {
-        /* a checkpoint observer cannot break the run */
+      } catch (error: unknown) {
+        return stop('failed', `checkpoint save failed: ${message(error)}`)
       }
       contained(() => observer.blocked?.(blocked, pendingAsk))
       return {
@@ -379,12 +499,13 @@ export async function runWorkflow(
         runId,
         blocked,
         pendingAsk,
+        context: contextSummary(),
       }
     }
     const ask = feedback?.kind === 'needs_input'
-      ? (normalizeAsk(feedback.rawAsk, step, askConfigOf(step), params, done, answers, runMeta, runId, now)
-        ?? blockedPendingAsk(step, feedback.reason, askConfigOf(step), params, done, answers, runMeta, runId, now))
-      : await askForStep(askSend, step, outcome, params, done, answers, runMeta, runId, now)
+      ? (normalizeAsk(feedback.rawAsk, step, askConfigOf(step), runMeta, runId, now)
+        ?? blockedPendingAsk(step, feedback.reason, askConfigOf(step), runMeta, runId, now))
+      : await askForStep(askSend, step, outcome, done, runMeta, runId, now)
     if (ask !== undefined) {
       // `resume: step` re-runs the gate itself so its role sees the answer.
       const rerunStep = askConfigOf(step).resume === 'step' && done.at(-1)?.id === step.id
@@ -392,19 +513,28 @@ export async function runWorkflow(
       const reworkCleared = rework !== undefined && rework.targetStep === step.id
       const nextStepIndex = rerunStep ? index : index + 1
       const nextStepId = template.steps[nextStepIndex]?.id
+      const savedArtifacts = rerunStep ? artifacts.filter(artifact => artifact.stepId !== step.id) : [...artifacts]
       const saved: WorkflowCheckpoint = {
-        v: 1,
+        v: 2,
         runId,
+        plan,
+        revision: nextRevision(),
+        counters: savedCounters(),
+        limits,
+        ...(checkpoint?.requests === undefined ? {} : { requests: checkpoint.requests }),
+        ...(checkpoint?.pendingAsk === undefined ? {} : {}),
         ownerSessionId: context.ownerSessionId,
         workspaceDir: context.workspaceDir,
         template: template.name,
-        params,
         ...(Object.keys(runMeta).length === 0 ? {} : { meta: runMeta }),
         done: rerunStep ? done.slice(0, -1) : [...done],
         nextStepIndex,
         ...(nextStepId === undefined ? {} : { nextStepId }),
         pendingAsk: ask,
         answers,
+        inputs: [...inputs],
+        artifacts: savedArtifacts,
+        decisions: [...decisions],
         startedAt,
         updatedAt: now(),
         ...(reworkCleared || rework === undefined ? {} : { rework }),
@@ -412,8 +542,8 @@ export async function runWorkflow(
       }
       try {
         options.onCheckpoint?.(saved)
-      } catch {
-        /* a checkpoint observer cannot break the run */
+      } catch (error: unknown) {
+        return stop('failed', `checkpoint save failed: ${message(error)}`)
       }
       contained(() => observer.suspended?.(ask))
       return {
@@ -422,6 +552,7 @@ export async function runWorkflow(
         steps: reported,
         runId,
         pendingAsk: ask,
+        context: summarizeContext(inputs, savedArtifacts, decisions),
       }
     }
   }
@@ -430,10 +561,20 @@ export async function runWorkflow(
     status: 'completed',
     steps: reported,
     ...(exposeRunId ? { runId } : {}),
-    ...(checkpoint !== undefined && Object.keys(params).length > 0 ? { params } : {}),
     ...(checkpoint !== undefined && Object.keys(answers).length > 0 ? { answers } : {}),
+    context: contextSummary(),
   }
   return completed
+}
+
+function artifactsFromDone(template: Template, done: readonly StepResult[]): ContextArtifact[] {
+  const byId = new Map(template.steps.map(step => [step.id, step]))
+  const out: ContextArtifact[] = []
+  for (const result of done) {
+    const step = byId.get(result.id)
+    if (step !== undefined) out.push(...artifactsForStep(step, result, 0))
+  }
+  return out
 }
 
 /** Add creation receipts only to the caller's JSON. Later workers receive the original answers. */
@@ -447,9 +588,9 @@ function resolveStartIndex(template: Template, checkpoint: WorkflowCheckpoint | 
   }
   if (checkpoint.nextStepId !== undefined && checkpoint.nextStepId !== '') {
     const anchored = template.steps.findIndex(step => step.id === checkpoint.nextStepId)
-    if (anchored >= 0) return anchored
+    return anchored
   }
-  return checkpoint.nextStepIndex
+  return checkpoint.nextStepIndex <= template.steps.length ? checkpoint.nextStepIndex : -1
 }
 
 type StepFeedback =
@@ -515,21 +656,23 @@ function extractStepFeedback(step: Step, result: StepResult): StepFeedback | und
   return undefined
 }
 
+function computedAskKey(config: AskConfig, step: Step, runId: string): string {
+  const prefix = config.key?.trim() ?? ''
+  return prefix === '' || prefix.includes('{') ? `${runId}:${step.id}` : `${prefix}:${runId}:${step.id}`
+}
+
 function blockedPendingAsk(
   step: Step,
   reason: string,
   config: AskConfig,
-  params: Readonly<Record<string, string>>,
-  done: readonly StepResult[],
-  answers: Readonly<Record<string, string>>,
   runMeta: Readonly<Record<string, unknown>>,
   runId: string,
   now: () => number,
 ): PendingAsk {
   const label = step.title?.trim() || step.id
-  const customOptions = configuredOptions(config, params, done, answers)
-  const about = config.about !== undefined ? fillTemplate(config.about, params, done, answers).trim() : ''
-  const key = config.key !== undefined ? fillTemplate(config.key, params, done, answers).trim() : ''
+  const customOptions = configuredOptions(config)
+  const about = config.about?.trim() ?? ''
+  const key = computedAskKey(config, step, runId)
   return {
     gateId: randomUUID(),
     runId,
@@ -540,7 +683,7 @@ function blockedPendingAsk(
     recommend: Math.min(config.recommend ?? 0, Math.max(0, customOptions.length - 1)),
     allowFreeText: config.allowFreeText ?? true,
     ...(about === '' ? {} : { about }),
-    ...(key === '' ? {} : { key }),
+    key,
     createdAt: now(),
     meta: askMeta(step, runMeta),
   }
@@ -645,14 +788,20 @@ function observedSend(
   }
 }
 
+interface LedgerRunEnv {
+  readonly workflowId: string
+  readonly inputs: readonly ContextInput[]
+  readonly artifacts: readonly ContextArtifact[]
+  readonly decisions: readonly ContextDecision[]
+}
+
 async function runStep(
   send: StepSend,
   step: Step,
-  params: Readonly<Record<string, string>>,
-  done: readonly StepResult[],
-  answers: Readonly<Record<string, string>>,
-  rework?: Readonly<WorkflowCheckpoint['rework']>,
-  reworkTargetId?: string,
+  rework: Readonly<WorkflowCheckpoint['rework']> | undefined,
+  reworkTargetId: string,
+  ledger: LedgerRunEnv,
+  selectedMembers?: ReadonlySet<string>,
 ): Promise<{ readonly result?: StepResult; readonly fatal?: string; readonly failedMember?: boolean }> {
   // A rework run re-enters at the target step; the reason/supplement ride into
   // the prompt so the role knows what to fix instead of repeating itself.
@@ -661,8 +810,17 @@ async function runStep(
     : ''
   if ('merge' in step) {
     if (step.merge.mode === 'return_to_model') return { result: { id: step.id, mode: 'return_to_model' } }
-    const context_ = done.map(renderStep).filter(text => text !== '').join('\n\n')
-    const prompt = `${reworkPrefix}${fillPrompt(step.merge.prompt ?? DEFAULT_MERGE_PROMPT, params, [], answers)}\n\n${context_}`
+    const basePrompt = step.merge.prompt ?? DEFAULT_MERGE_PROMPT
+    const prompt = renderLedgerPrompt({
+      task: basePrompt,
+      stepId: step.id,
+      stepKey: stepKeyFor(step),
+      workflowId: ledger.workflowId,
+      inputs: ledger.inputs,
+      artifacts: ledger.artifacts,
+      decisions: ledger.decisions,
+      reworkPrefix,
+    })
     try {
       const sent = await send(step.merge.role, step.id, prompt, step.meta)
       const error = turnError(sent)
@@ -673,8 +831,26 @@ async function runStep(
       return { fatal: `merge role ${step.merge.role}: ${message(error)}`, failedMember: true }
     }
   }
-  const settled = await Promise.all(step.parallel.map(async (ref): Promise<[string, RoleResult]> => {
-    const prompt = `${reworkPrefix}${fillPrompt(ref.prompt ?? step.prompt ?? '', params, done, answers)}`
+  const activeMembers = step.parallel.filter(ref => {
+    if (selectedMembers === undefined) return true
+    const meta = { ...(step.meta ?? {}), ...(ref.meta ?? {}) }
+    const selection = typeof meta['selection'] === 'string' ? meta['selection'].trim() : ''
+    if (selection !== 'optional') return true
+    const memberId = typeof meta['member_id'] === 'string' && meta['member_id'].trim() !== '' ? meta['member_id'].trim() : `${step.id}:${ref.role}`
+    return selectedMembers.has(memberId)
+  })
+  const settled = await Promise.all(activeMembers.map(async (ref): Promise<[string, RoleResult]> => {
+    const basePrompt = ref.prompt ?? step.prompt ?? ''
+    const prompt = renderLedgerPrompt({
+      task: basePrompt,
+      stepId: step.id,
+      stepKey: stepKeyFor(step, ref.meta),
+      workflowId: ledger.workflowId,
+      inputs: ledger.inputs,
+      artifacts: ledger.artifacts,
+      decisions: ledger.decisions,
+      reworkPrefix,
+    })
     try {
       const sent = await send(ref.role, step.id, prompt, { ...(step.meta ?? {}), ...(ref.meta ?? {}) })
       const error = turnError(sent)
@@ -764,9 +940,7 @@ async function askForStep(
   send: StepSend,
   step: Step,
   outcome: { readonly result?: StepResult; readonly fatal?: string },
-  params: Readonly<Record<string, string>>,
   done: readonly StepResult[],
-  answers: Readonly<Record<string, string>>,
   runMeta: Readonly<Record<string, unknown>>,
   runId: string,
   now: () => number,
@@ -774,19 +948,19 @@ async function askForStep(
   const config = askConfigOf(step)
   if (config.policy === 'never' || outcome.result === undefined) return undefined
   if (config.when !== undefined && !conditionMet(config.when, done)) return undefined
-  const asked = extractAsk(outcome.result, step, config, params, done, answers, runMeta, runId, now)
+  const asked = extractAsk(outcome.result, step, config, runMeta, runId, now)
   if (asked !== undefined) return asked
   if (config.expect !== undefined) {
     const failed = expectationFailure(config.expect, outcome.result)
     if (failed !== undefined) {
-      const generated = await askFromModel(send, outcome.result, step, config, params, done, answers, runMeta, runId, now)
+      const generated = await askFromModel(send, outcome.result, step, config, runMeta, runId, now)
       if (generated !== undefined) return generated
       return synthesizeAsk(outcome.result, step, {
         ...config,
         title: config.title ?? '需要补充信息',
         text: config.text ?? failed,
         allowFreeText: config.allowFreeText ?? true,
-      }, params, done, answers, runMeta, runId, now)
+      }, runMeta, runId, now)
     }
   }
   if (config.policy === 'auto') return undefined
@@ -795,10 +969,10 @@ async function askForStep(
   // title+text in the template wins over the summarizer.
   const configuredCopy = (config.title ?? '').trim() !== '' && (config.text ?? '').trim() !== ''
   if (!configuredCopy) {
-    const generated = await askFromModel(send, outcome.result, step, config, params, done, answers, runMeta, runId, now)
+    const generated = await askFromModel(send, outcome.result, step, config, runMeta, runId, now)
     if (generated !== undefined) return generated
   }
-  return synthesizeAsk(outcome.result, step, config, params, done, answers, runMeta, runId, now)
+  return synthesizeAsk(outcome.result, step, config, runMeta, runId, now)
 }
 
 /**
@@ -811,9 +985,6 @@ async function askFromModel(
   result: StepResult,
   step: Step,
   config: AskConfig,
-  params: Readonly<Record<string, string>>,
-  done: readonly StepResult[],
-  answers: Readonly<Record<string, string>>,
   runMeta: Readonly<Record<string, unknown>>,
   runId: string,
   now: () => number,
@@ -835,7 +1006,7 @@ async function askFromModel(
     const value = parseJsonObject(sent.output)
     if (value === undefined) return undefined
     const candidate = value['ask'] ?? value['pendingAsk']
-    return normalizeAsk(candidate, step, config, params, done, answers, runMeta, runId, now)
+    return normalizeAsk(candidate, step, config, runMeta, runId, now)
   } catch {
     return undefined
   }
@@ -853,9 +1024,6 @@ function extractAsk(
   result: StepResult,
   step: Step,
   config: AskConfig,
-  params: Readonly<Record<string, string>>,
-  done: readonly StepResult[],
-  answers: Readonly<Record<string, string>>,
   runMeta: Readonly<Record<string, unknown>>,
   runId: string,
   now: () => number,
@@ -872,23 +1040,16 @@ function extractAsk(
     // otherwise a valid trailing {"ask": ...} is thrown away with the prose.
     for (const value of jsonObjectCandidates(text)) {
       const candidate = value['ask'] ?? value['pendingAsk']
-      const ask = normalizeAsk(candidate, step, config, params, done, answers, runMeta, runId, now)
+      const ask = normalizeAsk(candidate, step, config, runMeta, runId, now)
       if (ask !== undefined) return ask
     }
   }
   return undefined
 }
 
-function configuredOptions(
-  config: AskConfig,
-  params: Readonly<Record<string, string>>,
-  done: readonly StepResult[],
-  answers: Readonly<Record<string, string>>,
-): string[] {
+function configuredOptions(config: AskConfig): string[] {
   if (config.options === undefined) return []
-  return config.options
-    .map(option => fillTemplate(option, params, done, answers))
-    .filter(option => option.trim() !== '')
+  return config.options.filter(option => option.trim() !== '')
 }
 
 function mergeAskAbout(configAbout: string, sourceAbout: string): string {
@@ -903,9 +1064,6 @@ function normalizeAsk(
   value: unknown,
   step: Step,
   config: AskConfig,
-  params: Readonly<Record<string, string>>,
-  done: readonly StepResult[],
-  answers: Readonly<Record<string, string>>,
   runMeta: Readonly<Record<string, unknown>>,
   runId: string,
   now: () => number,
@@ -924,7 +1082,7 @@ function normalizeAsk(
   const sourceOptions = Array.isArray(source['options'])
     ? source['options'].filter((option): option is string => typeof option === 'string' && option.trim() !== '')
     : []
-  const options = sourceOptions.length > 0 ? sourceOptions : configuredOptions(config, params, done, answers)
+  const options = sourceOptions.length > 0 ? sourceOptions : configuredOptions(config)
   const rawRecommend = typeof source['recommend'] === 'number' && Number.isSafeInteger(source['recommend']) && source['recommend'] >= 0
     ? source['recommend']
     : (config.recommend ?? 0)
@@ -933,15 +1091,13 @@ function normalizeAsk(
     ? source['allowFreeText']
     : (config.allowFreeText ?? false)
   const sourceAbout = typeof source['about'] === 'string' ? source['about'].trim() : ''
-  const configAbout = config.about !== undefined ? fillTemplate(config.about, params, done, answers).trim() : ''
+  const configAbout = config.about?.trim() ?? ''
   // Config about carries routing markers such as gate=delivery. An expert's
   // about is useful context, but it must never replace the marker.
   const rawAbout = mergeAskAbout(configAbout, sourceAbout)
   const rawKey = typeof source['key'] === 'string' && source['key'].trim() !== ''
     ? source['key'].trim()
-    : config.key !== undefined
-      ? fillTemplate(config.key, params, done, answers).trim()
-      : ''
+    : computedAskKey(config, step, runId)
   return {
     gateId: randomUUID(),
     runId,
@@ -962,14 +1118,11 @@ function synthesizeAsk(
   result: StepResult,
   step: Step,
   config: AskConfig,
-  params: Readonly<Record<string, string>>,
-  done: readonly StepResult[],
-  answers: Readonly<Record<string, string>>,
   runMeta: Readonly<Record<string, unknown>>,
   runId: string,
   now: () => number,
 ): PendingAsk {
-  const filledTitle = config.title !== undefined ? fillTemplate(config.title, params, done, answers) : ''
+  const filledTitle = config.title ?? ''
   // The summary field is written by the expert (AI), so the engine only passes
   // it through. When the output carries none, keep the card short rather than
   // dumping the rendered step report or running string heuristics on it.
@@ -982,18 +1135,18 @@ function synthesizeAsk(
       : step.title === undefined || step.title.trim() === ''
         ? `需要你确认：${step.id}`
         : `需要你确认：${step.title.trim()}`
-  const filledText = config.text !== undefined ? fillTemplate(config.text, params, done, answers) : ''
+  const filledText = config.text ?? ''
   const text = filledText.trim() !== ''
     ? filledText
     : summary !== ''
       ? summary
       : `“${step.title?.trim() || step.id}”已完成，请确认是否继续。`
-  const customOptions = configuredOptions(config, params, done, answers)
+  const customOptions = configuredOptions(config)
   const options = customOptions.length > 0 ? customOptions : ['继续执行', '终止流程']
   const recommend = Math.min(config.recommend ?? 0, Math.max(0, options.length - 1))
   const allowFreeText = config.allowFreeText ?? true
-  const about = config.about !== undefined ? fillTemplate(config.about, params, done, answers) : ''
-  const key = config.key !== undefined ? fillTemplate(config.key, params, done, answers).trim() : ''
+  const about = config.about ?? ''
+  const key = computedAskKey(config, step, runId)
   return {
     gateId: randomUUID(),
     runId,
@@ -1004,7 +1157,7 @@ function synthesizeAsk(
     recommend,
     allowFreeText,
     ...(about.trim() === '' ? {} : { about }),
-    ...(key === '' ? {} : { key }),
+    key,
     createdAt: now(),
     meta: askMeta(step, runMeta),
   }

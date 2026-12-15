@@ -16,9 +16,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { AcpSessionPool, type PoolSendResult, type RoleCallContext } from '../src/pool.ts'
-import { parseTeamConfig, type Template } from '../src/team-config.ts'
+import { parseTeamConfig, readTeamConfig, type Template } from '../src/team-config.ts'
 import { chatWorkflowTool, registerChatTools, type ToolsRegistryFace } from '../src/tools.ts'
-import { bindParams, fillPrompt, runWorkflow, workflowPlan, type WorkflowPool } from '../src/workflow-engine.ts'
+import { runWorkflow, workflowPlan, type WorkflowPool } from '../src/workflow-engine.ts'
 import { WorkflowRecorder } from '../src/workflow-record.ts'
 import { nodeSpawn } from './helpers/node-spawn.ts'
 
@@ -46,22 +46,20 @@ roles:
 templates:
   - name: dual_review
     description: two independent reviews, then a merge
-    params: [target, dimensions]
     steps:
       - id: independent
-        parallel: [reviewerA, { role: reviewerB, prompt: "B reviews {target}" }]
-        prompt: "review {target} on {dimensions}"
+        parallel: [reviewerA, { role: reviewerB, prompt: "B reviews" }]
+        prompt: "review target on dimensions"
       - id: merge
-        merge: { mode: role, role: merger, prompt: "merge reviews of {target}" }
+        merge: { mode: role, role: merger, prompt: "merge reviews" }
   - name: chain
-    params: [target]
     steps:
       - id: first
         parallel: [reviewerA]
-        prompt: "draft {target}"
+        prompt: "draft target"
       - id: second
         parallel: [reviewerB]
-        prompt: "check this: {first}"
+        prompt: "check this: first"
       - id: third
         parallel: [merger]
         prompt: "finalize"
@@ -98,21 +96,22 @@ describe('workflow engine (D27)', () => {
     expect(plan.every(item => item.step_key !== '' && item.title !== '')).toBe(true)
   })
 
-  it('runs a parallel step and a role merge, filling params, with the documented result shape', async () => {
+  it('runs a parallel step and a role merge with the standard input envelope', async () => {
     const pool = fakePool()
-    const params = bindParams(template('dual_review'), { target: 'src/pool.ts', dimensions: 'safety' })
-    const result = await runWorkflow(pool, template('dual_review'), params, CONTEXT, new AbortController().signal)
-    expect(result).toEqual({
-      template: 'dual_review',
-      status: 'completed',
-      steps: [
-        { id: 'independent', results: { reviewerA: 'reviewerA saw: review src/pool.ts on safety', reviewerB: 'reviewerB saw: B reviews src/pool.ts' } },
-        { id: 'merge', result: 'merger saw: merge reviews of src/pool.ts' },
-      ],
-    })
-    // The merging role receives every earlier result.
-    expect(pool.prompts.get('merger')).toContain('### Step independent\n#### reviewerA\nreviewerA saw: review src/pool.ts on safety')
-    expect(pool.prompts.get('merger')).toContain('#### reviewerB\nreviewerB saw: B reviews src/pool.ts')
+    const inputs = [
+      { key: 'target', title: '目标', format: 'json' as const, data: { target: 'src/pool.ts' } },
+      { key: 'dimensions', title: '维度', format: 'json' as const, data: { dimensions: 'safety' } },
+    ]
+    const result = await runWorkflow(pool, template('dual_review'), CONTEXT, new AbortController().signal, {}, undefined, { inputs })
+    expect(result.status).toBe('completed')
+    expect(result.steps[0]).toMatchObject({ id: 'independent', results: { reviewerA: expect.stringContaining('reviewerA saw: [wf:'), reviewerB: expect.stringContaining('reviewerB saw: [wf:') } })
+    expect(result.steps[1]).toMatchObject({ id: 'merge', result: expect.stringContaining('merger saw: [wf:') })
+    // The merging role receives the standard envelope with every earlier artifact and run input.
+    expect(pool.prompts.get('merger')).toContain('## 运行输入')
+    expect(pool.prompts.get('merger')).toContain('"target": "src/pool.ts"')
+    expect(pool.prompts.get('merger')).toContain('## 上游产物')
+    expect(pool.prompts.get('merger')).toContain('reviewerA saw: [wf:')
+    expect(pool.prompts.get('merger')).toContain('reviewerB saw: [wf:')
   })
 
   it('annotates only rerouted members in the workflow JSON, leaving subsequent worker prompts unchanged', async () => {
@@ -124,11 +123,9 @@ describe('workflow engine (D27)', () => {
         return base.sendByRole(role, message, context, signal, hooks)
       },
     }
-    const result = await runWorkflow(pool, template('dual_review'), { target: 'T', dimensions: 'D' }, CONTEXT, new AbortController().signal)
-    expect(result.steps).toEqual([
-      { id: 'independent', results: { reviewerA: `[${notice}]\nreviewerA saw: review T on D`, reviewerB: 'reviewerB saw: B reviews T' } },
-      { id: 'merge', result: `[${notice}]\nmerger saw: merge reviews of T` },
-    ])
+    const result = await runWorkflow(pool, template('dual_review'), CONTEXT, new AbortController().signal)
+    expect(result.steps[0]).toMatchObject({ id: 'independent', results: { reviewerA: expect.stringContaining(`[${notice}]\nreviewerA saw: [wf:`), reviewerB: expect.stringContaining('reviewerB saw: [wf:') } })
+    expect(result.steps[1]).toMatchObject({ id: 'merge', result: expect.stringContaining(`[${notice}]\nmerger saw: [wf:`) })
     expect(base.prompts.get('merger')).not.toContain(notice)
   })
 
@@ -140,54 +137,58 @@ describe('workflow engine (D27)', () => {
         return { chatId: `chat-${role}`, remoteSessionId: 'r', output: `${role}: ${message.split('\n')[0]}`, stopReason: 'completed', freshSession: false, freshSessionReason: undefined, diagnostic: undefined }
       },
     }
-    const params = bindParams(template('dual_review'), { target: 'T', dimensions: 'D' })
-    await runWorkflow(recording, template('dual_review'), params, CONTEXT, new AbortController().signal, {}, undefined, { cwd: '/tasks/x' })
+    await runWorkflow(recording, template('dual_review'), CONTEXT, new AbortController().signal, {}, undefined, { cwd: '/tasks/x' })
     expect(seen.sort(([a], [b]) => a.localeCompare(b))).toEqual([['merger', { cwd: '/tasks/x' }], ['reviewerA', { cwd: '/tasks/x' }], ['reviewerB', { cwd: '/tasks/x' }]])
     seen.length = 0
-    await runWorkflow(recording, template('dual_review'), params, CONTEXT, new AbortController().signal)
+    await runWorkflow(recording, template('dual_review'), CONTEXT, new AbortController().signal)
     expect(seen.map(([, options]) => options)).toEqual([{}, {}, {}])
   })
 
-  it('injects an earlier step through {stepId}, appends the previous step when none is named, and ends on return_to_model', async () => {
+  it('attaches all earlier artifacts to later steps and ends on return_to_model', async () => {
     const pool = fakePool()
-    const result = await runWorkflow(pool, template('chain'), { target: 'X' }, CONTEXT, new AbortController().signal)
-    expect(pool.prompts.get('reviewerB')).toBe('check this: ### Step first\n#### reviewerA\nreviewerA saw: draft X')
-    expect(pool.prompts.get('merger')).toBe('finalize\n\nResults of the previous step:\n\n### Step second\n#### reviewerB\nreviewerB saw: check this: ### Step first')
+    const result = await runWorkflow(pool, template('chain'), CONTEXT, new AbortController().signal)
+    expect(pool.prompts.get('reviewerB')).toContain('[wf:')
+    expect(pool.prompts.get('reviewerB')).toContain('## 上游产物')
+    expect(pool.prompts.get('reviewerB')).toContain('reviewerA saw:')
+    expect(pool.prompts.get('merger')).toContain('finalize')
+    expect(pool.prompts.get('merger')).toContain('reviewerB saw:')
     expect(result.status).toBe('completed')
     expect(result.steps.at(-1)).toEqual({ id: 'done', mode: 'return_to_model' })
     expect(result.steps.map(s => s.id)).toEqual(['first', 'second', 'third', 'done'])
   })
 
   it('records a failing role as { error } and lets the others carry on; a step where every role failed stops the run', async () => {
-    const partial = await runWorkflow(fakePool({ reviewerB: 'error' }), template('dual_review'), { target: 't', dimensions: 'd' }, CONTEXT, new AbortController().signal)
+    const partial = await runWorkflow(fakePool({ reviewerB: 'error' }), template('dual_review'), CONTEXT, new AbortController().signal)
     expect(partial.status).toBe('completed')
-    expect(partial.steps[0]).toEqual({ id: 'independent', results: { reviewerA: 'reviewerA saw: review t on d', reviewerB: { error: 'turn ended error: boom' } } })
-    const dead = await runWorkflow(fakePool({ reviewerA: 'throw', reviewerB: 'error' }), template('dual_review'), { target: 't', dimensions: 'd' }, CONTEXT, new AbortController().signal)
+    expect(partial.steps[0]).toMatchObject({ id: 'independent', results: { reviewerA: expect.stringContaining('reviewerA saw: [wf:'), reviewerB: { error: 'turn ended error: boom' } } })
+    const dead = await runWorkflow(fakePool({ reviewerA: 'throw', reviewerB: 'error' }), template('dual_review'), CONTEXT, new AbortController().signal)
     expect(dead).toMatchObject({ status: 'failed', error: 'step independent: every role failed' })
     expect(dead.steps).toHaveLength(1)
-    const mergeDown = await runWorkflow(fakePool({ merger: 'throw' }), template('dual_review'), { target: 't', dimensions: 'd' }, CONTEXT, new AbortController().signal)
+    const mergeDown = await runWorkflow(fakePool({ merger: 'throw' }), template('dual_review'), CONTEXT, new AbortController().signal)
     expect(mergeDown).toMatchObject({ status: 'failed', error: 'step merge: merge role merger: merger could not be provisioned' })
   })
 
-  it('checks params: every declared one present, nothing undeclared, scalar values only', () => {
-    expect(() => bindParams(template('dual_review'), { target: 'x' })).toThrow('template dual_review needs params: dimensions')
-    expect(() => bindParams(template('dual_review'), { target: 'x', dimensions: 'y', extra: 1 })).toThrow('template dual_review has no param extra')
-    expect(() => bindParams(template('dual_review'), { target: { a: 1 }, dimensions: 'y' })).toThrow('param target must be a string, number, or boolean')
-    expect(bindParams(template('chain'), { target: 3 })).toEqual({ target: '3' })
-    // Unknown placeholders stay literal (prompts may carry braces).
-    expect(fillPrompt('keep {unknown} and {target}', { target: 'T' }, [])).toBe('keep {unknown} and T')
+  it('rejects old templates that still declare params, naming the field and file', async () => {
+    const oldYaml = 'roles:\n  - name: a\ntemplates:\n  - name: t\n    params: [target]\n    steps:\n      - id: s\n        parallel: [a]\n'
+    expect(() => parseTeamConfig(oldYaml, '/ws')).toThrow('templates[0] has unknown field params')
+    const root = tempDir('acp-resume-old-team-')
+    mkdirSync(join(root, '.agents'))
+    writeFileSync(join(root, '.agents', 'acp-team.yml'), oldYaml)
+    const read = readTeamConfig(root)
+    expect(read.kind).toBe('invalid')
+    if (read.kind === 'invalid') {
+      expect(read.path).toContain('acp-team.yml')
+      expect(read.error).toContain('templates[0] has unknown field params')
+    }
   })
 
-  it('does not fill {constructor}, {toString} or {__proto__} from Object.prototype', () => {
-    expect(fillPrompt('{constructor} {toString} {__proto__} {hasOwnProperty}', { target: 'T' }, [])).toBe('{constructor} {toString} {__proto__} {hasOwnProperty}')
-    expect(fillPrompt('{constructor}', bindParams(template('chain'), { target: 'T' }), [])).toBe('{constructor}')
-  })
-
-  it('reports a declared __proto__ or constructor param as missing when not given, and binds it when given', () => {
-    const [proto] = parseTeamConfig('roles:\n  - name: a\ntemplates:\n  - name: t\n    params: [__proto__, constructor]\n    steps:\n      - id: s\n        parallel: [a]\n', '/ws').templates as [Template]
-    expect(() => bindParams(proto, {})).toThrow('template t needs params: __proto__, constructor')
-    const bound = bindParams(proto, JSON.parse('{"__proto__": "P", "constructor": "C"}'))
-    expect(fillPrompt('{__proto__}/{constructor}', bound, [])).toBe('P/C')
+  it('rejects the removed context_mode switch and keeps literal braces in prompts', async () => {
+    expect(() => parseTeamConfig('roles:\n  - name: a\ntemplates:\n  - name: t\n    context_mode: ledger\n    steps:\n      - id: s\n        parallel: [a]\n', '/ws'))
+      .toThrow('unknown field context_mode')
+    const literal = parseTeamConfig('roles:\n  - name: a\ntemplates:\n  - name: t\n    steps:\n      - id: s\n        parallel: [{ role: a, prompt: "keep {target} {constructor}" }]\n', '/ws').templates[0]!
+    const pool = fakePool()
+    await runWorkflow(pool, literal, CONTEXT, new AbortController().signal)
+    expect(pool.prompts.get('a')).toContain('keep {target} {constructor}')
   })
 
   it('stops between steps once cancelled and reports aborted', async () => {
@@ -198,16 +199,16 @@ describe('workflow engine (D27)', () => {
         return { chatId: role, remoteSessionId: 'r', output: 'x', stopReason: 'completed', freshSession: false, freshSessionReason: undefined, diagnostic: undefined }
       },
     }
-    const result = await runWorkflow(pool, template('chain'), { target: 'X' }, CONTEXT, controller.signal)
+    const result = await runWorkflow(pool, template('chain'), CONTEXT, controller.signal)
     expect(result).toMatchObject({ status: 'aborted' })
     expect(result.steps.map(s => s.id)).toEqual(['first'])
   })
 
   it('rejects templates that misuse return_to_model, repeat a role in one step, or reuse a param name as a step id', () => {
-    const base = 'roles:\n  - name: a\n  - name: b\ntemplates:\n  - name: t\n    params: [p]\n    steps:\n'
+    const base = 'roles:\n  - name: a\n  - name: b\ntemplates:\n  - name: t\n    steps:\n'
     expect(() => parseTeamConfig(`${base}      - id: m\n        merge: { mode: return_to_model }\n      - id: s\n        parallel: [a]\n`, '/ws')).toThrow('a return_to_model merge must be the last step')
     expect(() => parseTeamConfig(`${base}      - id: s\n        parallel: [a, a]\n`, '/ws')).toThrow('duplicate role in')
-    expect(() => parseTeamConfig(`${base}      - id: p\n        parallel: [a]\n`, '/ws')).toThrow('step id p collides with a param')
+    expect(() => parseTeamConfig(`${base}      - id: s\n        parallel: [a]\n      - id: s\n        parallel: [b]\n`, '/ws')).toThrow('duplicate step id in templates[0] s')
   })
 })
 
@@ -235,11 +236,14 @@ describe('acp_workflow and steer by role (D27)', () => {
 
   it('runs a template end to end over real role chats and returns the JSON result', async () => {
     const { call, pool } = mount()
-    const { text } = await call('acp_workflow', { template: 'dual_review', params: { target: 'T', dimensions: 'D' } })
+    const { text } = await call('acp_workflow', { template: 'dual_review', inputs: [{ key: 'target', format: 'json', data: { target: 'T' } }] })
     const result = JSON.parse(text) as { status: string; steps: [{ results: Record<string, string> }, { result: string }] }
     expect(result.status).toBe('completed')
-    expect(result.steps[0].results).toEqual({ reviewerA: 'echo:review T on D', reviewerB: 'echo:B reviews T' })
-    expect(result.steps[1].result).toMatch(/^echo:merge reviews of T\n\n### Step independent\n#### reviewerA\necho:review T on D/)
+    expect(result.steps[0].results.reviewerA).toContain('echo:[wf:')
+    expect(result.steps[0].results.reviewerA).toContain('review target on dimensions')
+    expect(result.steps[0].results.reviewerB).toContain('B reviews')
+    expect(result.steps[1].result).toContain('echo:[wf:')
+    expect(result.steps[1].result).toContain('## 上游产物')
     // The roles were provisioned into this session's roster.
     expect(pool.listRoster('session-a').map(e => e.role).sort()).toEqual(['merger', 'reviewerA', 'reviewerB'])
   })
@@ -248,8 +252,7 @@ describe('acp_workflow and steer by role (D27)', () => {
     const dir = tempDir('acp-member-live-'), gate = join(dir, 'next')
     const { pool, root } = mount({ MOCK_NEXT_CHUNK_GATE: gate })
     const events: string[] = []
-    const result = runWorkflow(pool, { name: 'one', params: [], steps: [{ id: 'step', parallel: [{ role: 'reviewerA', prompt: 'work' }] }] },
-      {}, { ...CONTEXT, workspaceDir: root }, new AbortController().signal, {
+    const result = runWorkflow(pool, { name: 'one', steps: [{ id: 'step', parallel: [{ role: 'reviewerA', prompt: 'work' }] }] }, { ...CONTEXT, workspaceDir: root }, new AbortController().signal, {
         stepStart() { events.push('stepStart'); throw Error('step observer') },
         memberStart() { events.push('memberStart'); return 7 },
         memberEnd() { events.push('memberEnd'); throw Error('member observer') },
@@ -267,23 +270,23 @@ describe('acp_workflow and steer by role (D27)', () => {
           const left = deadline - Date.now()
           if (left <= 0) throw new Error(`no live frame containing ${JSON.stringify(text)} within 5s`)
           const frame = (await Promise.race([it.next(), new Promise<undefined>(r => setTimeout(() => r(undefined), left))]))?.value
-          if (frame !== undefined && frame.kind === 'snapshot' && frame.text === text) return
+          if (frame !== undefined && frame.kind === 'snapshot' && frame.text.includes(text)) return
         }
       }
       try {
-        await nextWith('echo:work')
+        await nextWith('work')
         writeFileSync(gate, '')
-        await nextWith('echo:work + next')
+        await nextWith('work + next')
       } finally { sub.close() }
     } finally { writeFileSync(gate, ''); writeFileSync(gate + '.finish', ''); await result }
     expect((await result).status).toBe('completed')
     expect(events).toEqual(['stepStart', 'memberStart', 'memberEnd'])
   })
 
-  it('refuses an unknown template and missing params before running anything', async () => {
+  it('refuses an unknown template before running anything', async () => {
     const { call, pool } = mount()
     await expect(call('acp_workflow', { template: 'nope' })).rejects.toThrow(/unknown template nope; templates defined in .*: dual_review, chain/)
-    await expect(call('acp_workflow', { template: 'dual_review', params: { target: 'T' } })).rejects.toThrow('template dual_review needs params: dimensions')
+    
     expect(pool.listChats()).toEqual([])
   })
 
@@ -313,7 +316,7 @@ describe('acp_workflow and steer by role (D27)', () => {
       return { outcome: { outcome: 'selected' as const, optionId: 'yes' } }
     }
     const one = pool.templateFor('one', { ownerSessionId: 'session-a', workspaceDir: root })
-    const result = await runWorkflow(pool, one, {}, { ownerSessionId: 'session-a', workspaceDir: root }, new AbortController().signal, {}, allow as never)
+    const result = await runWorkflow(pool, one, { ownerSessionId: 'session-a', workspaceDir: root }, new AbortController().signal, {}, allow as never)
     expect(result).toMatchObject({ status: 'completed', steps: [{ id: 's', results: { asker: 'approved answer' } }] })
     // One question for the seeding turn, one for the step's turn.
     expect(asked).toEqual(['mock side effect', 'mock side effect'])
@@ -325,7 +328,7 @@ describe('acp_workflow and steer by role (D27)', () => {
   it('runs every role of the run in the passed cwd: each chat is created there and the card data carries it (D65-B)', async () => {
     const { call, pool, tools } = mount({ MOCK_ECHO_CWD: '1' })
     const task = tempDir('acp-resume-wf-task-')
-    const args = { template: 'dual_review', params: { target: 'T', dimensions: 'D' }, cwd: `${task}/` }
+    const args = { template: 'dual_review', inputs: [{ key: 'target', format: 'json', data: { target: 'T' } }], cwd: `${task}/` }
     const { text } = await call('acp_workflow', args)
     const result = JSON.parse(text) as { status: string; steps: [{ results: Record<string, string> }, { result: string }] }
     expect(result.status).toBe('completed')
@@ -351,8 +354,7 @@ describe('acp_workflow and steer by role (D27)', () => {
 
     // Engine level: one step with only that role; observer events stay paired and ordered.
     const events: string[] = []
-    const single = await runWorkflow(pool, { name: 'one', params: [], steps: [{ id: 'step', parallel: [{ role: 'reviewerA', prompt: 'work' }] }] } as unknown as Template,
-      {}, { ...CONTEXT, workspaceDir: root }, new AbortController().signal, {
+    const single = await runWorkflow(pool, { name: 'one', steps: [{ id: 'step', parallel: [{ role: 'reviewerA', prompt: 'work' }] }] } as unknown as Template, { ...CONTEXT, workspaceDir: root }, new AbortController().signal, {
         stepStart(id) { events.push(`stepStart:${id}`) },
         memberStart(role) { events.push(`memberStart:${role}`); return 1 },
         memberEnd(_seq, outcome) { events.push(`memberEnd:${outcome}`) },
@@ -363,7 +365,7 @@ describe('acp_workflow and steer by role (D27)', () => {
     expect(events).toEqual(['stepStart:step', 'memberStart:reviewerA', 'memberEnd:failed'])
 
     // Tool level: the other roles of the step carry on in the new directory; the bound chat is untouched.
-    const { text } = await call('acp_workflow', { template: 'dual_review', params: { target: 'T', dimensions: 'D' }, cwd: taskB })
+    const { text } = await call('acp_workflow', { template: 'dual_review', inputs: [{ key: 'target', format: 'json', data: { target: 'T' } }], cwd: taskB })
     const result = JSON.parse(text) as { status: string; steps: [{ results: Record<string, string | { error: string }> }, { result: string }] }
     expect(result.status).toBe('completed')
     expect(result.steps[0].results.reviewerA).toEqual({ error: `acp-resume: ${mismatch}` })
@@ -375,12 +377,12 @@ describe('acp_workflow and steer by role (D27)', () => {
 
   it('keeps each role\'s own directory without cwd, and refuses a relative cwd before running anything (D65-B)', async () => {
     const { call, pool, root } = mount({ MOCK_ECHO_CWD: '1' })
-    await expect(call('acp_workflow', { template: 'dual_review', params: { target: 'T', dimensions: 'D' }, cwd: 'tasks/x' }))
+    await expect(call('acp_workflow', { template: 'dual_review', inputs: [{ key: 'target', format: 'json', data: { target: 'T' } }], cwd: 'tasks/x' }))
       .rejects.toThrow('acp_workflow cwd must be an absolute path: tasks/x')
-    await expect(call('acp_workflow', { template: 'dual_review', params: { target: 'T', dimensions: 'D' }, cwd: join(root, 'missing') }))
+    await expect(call('acp_workflow', { template: 'dual_review', inputs: [{ key: 'target', format: 'json', data: { target: 'T' } }], cwd: join(root, 'missing') }))
       .rejects.toThrow(/acp_workflow cwd is not an accessible directory/)
     expect(pool.listChats()).toEqual([])
-    const { text } = await call('acp_workflow', { template: 'dual_review', params: { target: 'T', dimensions: 'D' } })
+    const { text } = await call('acp_workflow', { template: 'dual_review', inputs: [{ key: 'target', format: 'json', data: { target: 'T' } }] })
     const result = JSON.parse(text) as { steps: [{ results: Record<string, string> }] }
     expect(sessionCwd(result.steps[0].results.reviewerA!)).toBe(root)
     expect(pool.chatInfo(pool.resolveRole('reviewerA', 'session-a')!)?.cwd).toBe(root)
@@ -433,7 +435,7 @@ describe('workflow progress records (D27, 2026-11-20)', () => {
     const { session, records } = sink()
     const recorder = new WorkflowRecorder(session)
     const runId = recorder.start('dual_review')
-    const result = await runWorkflow(fakePool({ reviewerB: 'error' }), template('dual_review'), { target: 't', dimensions: 'd' }, CONTEXT, new AbortController().signal, observe(recorder))
+    const result = await runWorkflow(fakePool({ reviewerB: 'error' }), template('dual_review'), CONTEXT, new AbortController().signal, observe(recorder))
     recorder.finish('completed')
     expect(result.status).toBe('completed')
     expect(records.map(r => r.type)).toEqual([
@@ -463,14 +465,14 @@ describe('workflow progress records (D27, 2026-11-20)', () => {
         return { chatId: role, remoteSessionId: 'r', output: '', stopReason: 'aborted', freshSession: false, freshSessionReason: undefined, diagnostic: undefined }
       },
     }
-    const result = await runWorkflow(pool, template('chain'), { target: 'X' }, CONTEXT, controller.signal, observe(recorder))
+    const result = await runWorkflow(pool, template('chain'), CONTEXT, controller.signal, observe(recorder))
     recorder.finish('cancelled')
     expect(result.status).toBe('aborted')
     expect(records.filter(r => r.type === 'tool-workflow/agent-end').map(r => r.data['outcome'])).toEqual(['cancelled'])
     expect(records.at(-1)?.data['stopReason']).toBe('cancelled')
     const full = sink()
     const second = new WorkflowRecorder(full.session)
-    await runWorkflow(fakePool(), template('chain'), { target: 'X' }, CONTEXT, new AbortController().signal, observe(second))
+    await runWorkflow(fakePool(), template('chain'), CONTEXT, new AbortController().signal, observe(second))
     expect(full.records.filter(r => r.type === 'tool-workflow/agent-start').map(r => r.data['phase'])).toEqual(['first', 'second', 'third'])
   })
 
@@ -479,7 +481,7 @@ describe('workflow progress records (D27, 2026-11-20)', () => {
     let calls = 0
     const recorder = new WorkflowRecorder({ append: () => { calls += 1; if (calls === 2) throw new Error('disk full') } }, (m) => { warnings.push(m) })
     recorder.start('dual_review')
-    const result = await runWorkflow(fakePool(), template('dual_review'), { target: 't', dimensions: 'd' }, CONTEXT, new AbortController().signal, observe(recorder))
+    const result = await runWorkflow(fakePool(), template('dual_review'), CONTEXT, new AbortController().signal, observe(recorder))
     recorder.finish('completed')
     expect(result.status).toBe('completed')
     expect(result.steps).toHaveLength(2)
@@ -506,7 +508,7 @@ describe('workflow progress records (D27, 2026-11-20)', () => {
       },
     }
     const tool = chatWorkflowTool(pool, { workspaceDirFor: () => root }, jobs as never)
-    const receipt = await tool.execute({ template: 'chain', params: { target: 'X' } }, { signal: new AbortController().signal, agent: { id: 'session-a', session: sink().session } } as unknown as ToolRunContext) as { text: string }
+    const receipt = await tool.execute({ template: 'chain', inputs: [{ key: 'target', format: 'json', data: { target: 'X' } }] }, { signal: new AbortController().signal, agent: { id: 'session-a', session: sink().session } } as unknown as ToolRunContext) as { text: string }
     await done
     expect(receipt.text).toBe('workflow chain started as background job job-1. You are woken in-session when it finishes. '
       + 'Send any other independent tasks. If available, wait_agent can wait in this turn for the completion notice or new user input. After the notice, read the result with job_output without wait.')
@@ -514,7 +516,7 @@ describe('workflow progress records (D27, 2026-11-20)', () => {
     const direct = sink()
     const nested = sink()
     const run = async (session: ReturnType<typeof sink>['session'], parent?: unknown): Promise<void> => {
-      await tool.execute({ template: 'dual_review', params: { target: 'T', dimensions: 'D' } }, { signal: new AbortController().signal, agent: { id: 'session-a', session }, ...(parent === undefined ? {} : { parent }) } as unknown as ToolRunContext)
+      await tool.execute({ template: 'dual_review', inputs: [{ key: 'target', format: 'json', data: { target: 'T' } }] }, { signal: new AbortController().signal, agent: { id: 'session-a', session }, ...(parent === undefined ? {} : { parent }) } as unknown as ToolRunContext)
       await done
     }
     await run(direct.session)

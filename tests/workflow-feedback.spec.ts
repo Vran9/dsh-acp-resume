@@ -24,7 +24,6 @@ roles:
 templates:
   - name: pipeline
     maxRework: 1
-    params: [target]
     steps:
       - id: analyze
         parallel: [analyst]
@@ -89,7 +88,7 @@ describe('workflow worker feedback protocol', () => {
 
     let saved: WorkflowCheckpoint | undefined
     let observedBlocked: WorkflowBlocked | undefined
-    const result = await runWorkflow(pool, tpl, { target: 'cve-1' }, CONTEXT, new AbortController().signal, {
+    const result = await runWorkflow(pool, tpl, CONTEXT, new AbortController().signal, {
       blocked: (b) => { observedBlocked = b },
     }, undefined, {
       runId: 'run-blocked-1',
@@ -119,7 +118,7 @@ describe('workflow worker feedback protocol', () => {
       return JSON.stringify({ status: 'completed', ok: true })
     })
 
-    const result = await runWorkflow(pool, tpl, { target: 'cve-2' }, CONTEXT, new AbortController().signal)
+    const result = await runWorkflow(pool, tpl, CONTEXT, new AbortController().signal)
     expect(result.status).toBe('completed')
     expect(pool.sent.map(s => s.role)).toEqual(['analyst', 'generator', 'verifier'])
   })
@@ -134,7 +133,7 @@ describe('workflow worker feedback protocol', () => {
       })
     })
 
-    const result = await runWorkflow(pool, tpl, { target: 'cve-3' }, CONTEXT, new AbortController().signal, {}, undefined, {
+    const result = await runWorkflow(pool, tpl, CONTEXT, new AbortController().signal, {}, undefined, {
       runId: 'run-input-1',
     })
     expect(result.status).toBe('suspended')
@@ -149,13 +148,13 @@ describe('workflow worker feedback protocol', () => {
       return 'should not run'
     })
 
-    const result = await runWorkflow(pool, tpl, { target: 'cve-4' }, CONTEXT, new AbortController().signal)
+    const result = await runWorkflow(pool, tpl, CONTEXT, new AbortController().signal)
     expect(result.status).toBe('failed')
     expect(result.error).toContain('情报源不可用')
     expect(pool.sent.map(s => s.role)).toEqual(['analyst'])
   })
 
-  it('uses nextStepId anchor when an earlier step is inserted before resume', async () => {
+  it('stops when the template changed after the checkpoint was written (immutable plan)', async () => {
     const original = templateOf(TEAM, 'pipeline')
     const pool = makePool((role) => {
       if (role === 'analyst') return 'intel'
@@ -163,7 +162,7 @@ describe('workflow worker feedback protocol', () => {
       return 'verified'
     })
     let saved: WorkflowCheckpoint | undefined
-    await runWorkflow(pool, original, { target: 'cve-5' }, CONTEXT, new AbortController().signal, {}, undefined, {
+    await runWorkflow(pool, original, CONTEXT, new AbortController().signal, {}, undefined, {
       runId: 'run-anchor-1',
       onCheckpoint: (cp) => { saved = cp },
     })
@@ -176,7 +175,6 @@ roles:
   - name: verifier
 templates:
   - name: pipeline
-    params: [target]
     steps:
       - id: precheck
         parallel: [analyst]
@@ -191,12 +189,13 @@ templates:
 `
     const updated = templateOf(updatedYaml, 'pipeline')
     const resumedPool = makePool(() => 'verified-after-insert')
-    const resumed = await runWorkflow(resumedPool, updated, { target: 'cve-5' }, CONTEXT, new AbortController().signal, {}, undefined, {
+    const resumed = await runWorkflow(resumedPool, updated, CONTEXT, new AbortController().signal, {}, undefined, {
       runId: 'run-anchor-1',
       checkpoint: saved,
     })
-    expect(resumed.status).toBe('completed')
-    expect(resumedPool.sent.map(s => s.role)).toEqual(['verifier'])
+    expect(resumed.status).toBe('failed')
+    expect(resumed.error).toContain('immutable plan digest mismatch')
+    expect(resumedPool.sent).toEqual([])
   })
 
   it('enforces maxRework cap when coordinator reworks the same step repeatedly', async () => {
@@ -223,7 +222,7 @@ templates:
     }) as unknown as AcpSessionPool
 
     let saved: WorkflowCheckpoint | undefined
-    const first = await runWorkflow(fakePool, tpl, { target: 'cve-6' }, CONTEXT, new AbortController().signal, {}, undefined, {
+    const first = await runWorkflow(fakePool, tpl, CONTEXT, new AbortController().signal, {}, undefined, {
       runId: 'run-rework-cap',
       onCheckpoint: (cp) => {
         saved = cp
@@ -292,7 +291,7 @@ templates:
     }) as unknown as AcpSessionPool
 
     let saved: WorkflowCheckpoint | undefined
-    await runWorkflow(fakePool, tpl, { target: 'cve-7' }, CONTEXT, new AbortController().signal, {}, undefined, {
+    await runWorkflow(fakePool, tpl, CONTEXT, new AbortController().signal, {}, undefined, {
       runId: 'run-fresh',
       onCheckpoint: (cp) => {
         saved = cp

@@ -169,7 +169,6 @@ export interface TeamConfigView {
 export interface TeamTemplateView {
   readonly name: string
   readonly description: string
-  readonly params: readonly string[]
   readonly meta?: Readonly<Record<string, unknown>>
   readonly steps: readonly TeamTemplateStepView[]
 }
@@ -215,7 +214,6 @@ function teamTemplateView(template: Template): TeamTemplateView {
   return {
     name: template.name,
     description: template.description,
-    params: template.params,
     ...(template.meta === undefined ? {} : { meta: template.meta }),
     steps: template.steps.map(teamTemplateStep),
   }
@@ -544,7 +542,7 @@ export class AcpResumePanelService extends TypertRemoteService {
         ownerSessionId: checkpoint.ownerSessionId,
         runId,
         template: checkpoint.template,
-        stepId: checkpoint.pendingAsk.sourceStep,
+        stepId: checkpoint.pendingAsk?.sourceStep,
         data: { status: 'aborted', reason: 'cancelled by the user' },
       })
     }
@@ -573,7 +571,7 @@ export class AcpResumePanelService extends TypertRemoteService {
     }
     const checkpoint = this.workflowRuntime.checkpoints.load(runId)
     if (checkpoint === undefined) throw new RemoteError('gateway/bad-request', `acp-resume: workflow ${runId} has no suspended checkpoint`, {})
-    if (checkpoint.pendingAsk.gateId !== gateId) throw new RemoteError('gateway/bad-request', `acp-resume: workflow ${runId} is waiting on a different gate`, {})
+    if (checkpoint.pendingAsk?.gateId !== gateId) throw new RemoteError('gateway/bad-request', `acp-resume: workflow ${runId} is waiting on a different gate`, {})
     if (sessionId !== undefined && sessionId !== '' && checkpoint.ownerSessionId !== sessionId) {
       throw new RemoteError('gateway/bad-request', `acp-resume: workflow ${runId} belongs to another DSH session`, {})
     }

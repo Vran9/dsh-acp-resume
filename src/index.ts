@@ -29,7 +29,7 @@ import { isAbsolute } from 'node:path'
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
 import { acpConfigurationFailure, type AcpRunSpec, DEFAULT_DISPOSE_EOF_GRACE_MS, DEFAULT_DISPOSE_GRACE_MS, type PermissionPolicy, startAcpRun } from './run.js'
 import { AcpSessionPool, DEFAULT_BACKEND, type BackendSpec } from './pool.js'
-import { backendStatusTool, chatSendTool, chatStaticTools, chatUsageTool, chatWorkflowResumeTool, chatWorkflowTool, teamListName, teamListTool, type ChatJobsFace, type RoleSupport } from './tools.js'
+import { backendStatusTool, chatSendTool, chatStaticTools, chatUsageTool, chatWorkflowCallTool, chatWorkflowContextTool, chatWorkflowResumeTool, chatWorkflowTool, teamListName, teamListTool, type ChatJobsFace, type RoleSupport } from './tools.js'
 import { UsageService } from './usage.js'
 import { registerTeamPrompt } from './team-prompt.js'
 import { AcpResumeInfoService, AcpResumePanelService } from './panel.js'
@@ -690,6 +690,8 @@ export function apply(ctx: Context, config: LiveConfig): void {
               : [
                   chatWorkflowTool(chatPool, roles, jobs, permissionResolverFor, workflowRuntime),
                   chatWorkflowResumeTool(chatPool, roles, jobs, permissionResolverFor, workflowRuntime),
+                  chatWorkflowContextTool(workflowRuntime),
+                  chatWorkflowCallTool(chatPool, permissionResolverFor, workflowRuntime),
                 ])]
           const revokers = definitions.map(tool => toolScope.tools.register(tool))
           unregister = () => { for (const revoke of revokers) revoke() }

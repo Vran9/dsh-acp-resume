@@ -61,7 +61,7 @@ import type { PermissionRequestResolver } from './permission-request.js'
 import type { DispatchRoute } from './backend-readiness.js'
 import { Roster, entryTeam, toRosterTable, type RosterBinding, type RosterEntry, type RosterStore, type RosterTable } from './roster.js'
 import { projectChatTeamView, type LatestTurnSummary } from './team-view.js'
-import { DEFAULT_TEAM_ID, TeamConfigWarnDeduper, normalizeInstanceName, readWorkspaceTeams, seedingWithTeam, TEAM_CONFIG_FILE, type NamedTeamConfig, type RoleBlueprint, type Template, type WorkspaceTeamsRead } from './team-config.js'
+import { DEFAULT_TEAM_ID, TeamConfigWarnDeduper, normalizeInstanceName, parseTeamConfig, readWorkspaceTeams, seedingWithTeam, TEAM_CONFIG_FILE, type NamedTeamConfig, type RoleBlueprint, type Template, type WorkspaceTeamsRead } from './team-config.js'
 import { WorkflowLog, type WorkflowRunRecord, type WorkflowStepSummary } from './workflow-log.js'
 import type { WorkflowObserver, WorkflowResult } from './workflow-engine.js'
 import type { MemberOutcome } from './workflow-record.js'
@@ -1802,7 +1802,8 @@ export class AcpSessionPool {
   }
 
   /** The active team's template `name` seen from the caller's working directory; throws a model-facing reason when there is none. */
-  templateFor(name: string, context: RoleCallContext): Template {
+  templateFor(name: string, context: RoleCallContext, versionNum?: number, manifestHash?: string): Template {
+    if (versionNum !== undefined && versionNum > 0) return this.versionedTemplateFor(name, context, versionNum, manifestHash)
     const { workspace, team } = this.activeWorkspaceTeam(`template ${name}`, context)
     const template = team.templates.find(t => t.name === name)
     if (template === undefined) {
@@ -1812,6 +1813,30 @@ export class AcpSessionPool {
       const scope = workspace.teams.length > 1 || team.id !== DEFAULT_TEAM_ID ? ` in active team ${team.id}` : ''
       throw new Error(`acp-resume: unknown template ${name}${scope}${hint}; templates defined in ${team.path}: ${names === '' ? '(none)' : names}`)
     }
+    return template
+  }
+
+  /** Resolve a managed template from an immutable published version directory. */
+  private versionedTemplateFor(name: string, context: RoleCallContext, versionNum: number, manifestHash?: string): Template {
+    const root = resolve(context.workspaceDir, '.agents', 'orchestrate-versions', `v${versionNum}`)
+    const teamPath = join(root, 'acp-team.yml')
+    let config: ReturnType<typeof parseTeamConfig>
+    try {
+      const raw = readFileSync(teamPath, 'utf8')
+      config = parseTeamConfig(raw, resolve(context.workspaceDir))
+    } catch (error: unknown) {
+      throw new Error(`acp-resume: versioned template v${versionNum} is not available at ${teamPath}: ${error instanceof Error ? error.message : String(error)}`)
+    }
+    if (manifestHash !== undefined && manifestHash !== '') {
+      try {
+        const manifest = JSON.parse(readFileSync(join(root, 'manifest.json'), 'utf8')) as { manifest_hash?: string }
+        if (manifest.manifest_hash !== manifestHash) throw new Error('manifest_hash mismatch')
+      } catch (error: unknown) {
+        throw new Error(`acp-resume: versioned template v${versionNum} confirmation failed: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+    const template = config.templates.find(t => t.name === name)
+    if (template === undefined) throw new Error(`acp-resume: unknown template ${name} in version v${versionNum}`)
     return template
   }
 

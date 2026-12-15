@@ -9,7 +9,7 @@
 
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
@@ -56,11 +56,10 @@ roles:
 templates:
   - name: double-review
     description: two reviews, merged by the model
-    params: [target]
     steps:
       - id: review
-        parallel: [reviewer, { role: scout, prompt: "scan {target}" }]
-        prompt: "review {target}"
+        parallel: [reviewer, { role: scout, prompt: "scan target" }]
+        prompt: "review target"
       - id: merge
         merge: { mode: return_to_model }
 `
@@ -94,12 +93,11 @@ function workspace(team = TEAM): string {
 describe('team config (D27)', () => {
   it('parses roles and templates, resolving role cwd against the workspace root', () => {
     const config = parseTeamConfig(`${TEAM}\n`.replace('  - name: scout', '  - name: scout\n    cwd: sub\n    backend: review'), '/ws')
-    expect(config.roles).toEqual([{ name: 'reviewer', cwd: '/ws', seeding: '你是审阅者' }, { name: 'scout', cwd: '/ws/sub', backend: 'review' }])
+    expect(config.roles).toEqual([{ name: 'reviewer', cwd: resolve('/ws'), seeding: '你是审阅者' }, { name: 'scout', cwd: resolve('/ws/sub'), backend: 'review' }])
     expect(config.templates[0]).toMatchObject({
       name: 'double-review',
-      params: ['target'],
       steps: [
-        { id: 'review', parallel: [{ role: 'reviewer' }, { role: 'scout', prompt: 'scan {target}' }], prompt: 'review {target}' },
+        { id: 'review', parallel: [{ role: 'reviewer' }, { role: 'scout', prompt: 'scan target' }], prompt: 'review target' },
         { id: 'merge', merge: { mode: 'return_to_model' } },
       ],
     })
@@ -429,7 +427,7 @@ describe('AcpSessionPool roles (D27)', () => {
     expect(pool.listRoster('session-a')).toEqual([])
     rmSync(crash)
     expect(() => { pool.assertRoleSendable('ghost', ctx(root)) }).toThrow(/unknown role ghost; roles defined in .*: reviewer, scout/)
-    expect(() => { pool.assertRoleSendable('reviewer', ctx(tempDir('acp-resume-team-empty-'))) }).toThrow(/unknown role reviewer: no workspace team config \(\.agents\/acp-team\.yml\) found from .*; pass chatId instead; roles need an \.agents\/acp-team\.yml in the workspace$/)
+    expect(() => { pool.assertRoleSendable('reviewer', ctx(tempDir('acp-resume-team-empty-'))) }).toThrow(/unknown role reviewer: no workspace team config \([^)]*acp-team\.yml\) found from .*; pass chatId instead; roles need an [^ ]*acp-team\.yml in the workspace$/)
     const running = pool.sendByRole('reviewer', 'p', ctx(root))
     await expect(pool.sendByRole('reviewer', 'p2', ctx(root))).rejects.toThrow(/role reviewer is still being set up/)
     // Send-path refusals name the steer tool (D51); a release refused during provisioning must not.
@@ -680,13 +678,13 @@ describe('chat tools with roles (D27)', () => {
 
   it('ends the list with the workspace roles and templates, and adds nothing without a team file', async () => {
     const { call } = mount(workspace())
-    expect((await call('list', {})).text).toBe('no persistent chats\nworkspace roles: reviewer, scout; templates: double-review(target)')
+    expect((await call('list', {})).text).toBe('no persistent chats\nworkspace roles: reviewer, scout; templates: double-review')
     // D33: with the workflow tool off (Config workflow: false) the line names roles only, and so does the description.
     const rolesOnly = mount(workspace(), true, false)
     expect((await rolesOnly.call('list', {})).text).toBe('no persistent chats\nworkspace roles: reviewer, scout')
     expect(rolesOnly.tools.get('acp_chat_list')?.description).toMatch(/names the workspace roles defined in/)
     expect(rolesOnly.tools.get('acp_chat_list')?.description).not.toMatch(/templates/)
-    expect(mount(workspace()).tools.get('acp_chat_list')?.description).toMatch(/names the workspace roles and templates \(with their params\) defined in/)
+    expect(mount(workspace()).tools.get('acp_chat_list')?.description).toMatch(/names the workspace roles and templates defined in/)
     const bare = mount(tempDir('acp-resume-team-bare-'))
     expect((await bare.call('list', {})).text).toBe('no persistent chats')
     expect((await mount(workspace(), false).call('list', {})).text).toBe('no persistent chats')
