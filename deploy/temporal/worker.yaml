@@ -1,0 +1,49 @@
+# Independent Node Worker consuming the orchestration-execution task queue.
+# Replace the image tag and WORK_AGENT_GATEWAY_URL with the target environment values.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: temporal-execution-worker
+  namespace: work
+  labels:
+    app: temporal-execution-worker
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: temporal-execution-worker
+  template:
+    metadata:
+      labels:
+        app: temporal-execution-worker
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: worker
+          image: dockerhub.venuscloud.cn:5000/vsm/services/dsh-acp-execution-worker:v3-local
+          imagePullPolicy: IfNotPresent
+          env:
+            - { name: TEMPORAL_ADDRESS, value: "temporal-frontend.work.svc.cluster.local:7233" }
+            - { name: TEMPORAL_NAMESPACE, value: "default" }
+            - { name: TEMPORAL_TASK_QUEUE, value: "orchestration-execution" }
+            - { name: WORK_AGENT_GATEWAY_URL, value: "http://work-agent-gateway.work.svc.cluster.local:8090" }
+            - { name: AD_DISPATCH_EXECUTION_EVENTS_URL, value: "http://ad-dispatch.work.svc.cluster.local/api/v1/ad-dispatch/execution/events" }
+            - name: WORK_AGENT_GATEWAY_TOKEN
+              valueFrom: { secretKeyRef: { name: temporal-worker-credentials, key: WORK_AGENT_GATEWAY_TOKEN, optional: true } }
+            - name: AD_DISPATCH_TOKEN
+              valueFrom: { secretKeyRef: { name: temporal-worker-credentials, key: AD_DISPATCH_TOKEN, optional: true } }
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }
+          resources:
+            requests: { cpu: "100m", memory: "256Mi" }
+            limits: { cpu: "1", memory: "512Mi" }

@@ -43,6 +43,7 @@ import { WORKFLOW_REQUIRES_ROLES, AGY_EFFORT_LEVELS, KIRO_EFFORT_LEVELS, command
 import { verifyBackend } from './backend-verification.js'
 import { EventSinkDispatcher, type EventSinkConfig } from './event-sinks.js'
 import { WorkflowRuntime, workflowDirFor } from './workflow-runtime.js'
+import { createTemporalBridge } from './temporal-bridge.js'
 
 // Cordis exposes an ambient const enum; pin its active value at compile time.
 const FIBER_ACTIVE = 2 satisfies FiberState.ACTIVE
@@ -270,6 +271,7 @@ export const Config = z.object({
     heartbeatIntervalMs: z.number().min(1000).max(MAX_TIMER_DELAY_MS),
     timeoutMs: z.number().min(1).max(60000).default(8000),
     retry: z.object({ maxAttempts: z.number().min(1).max(10).default(3), backoffMs: z.number().min(0).max(60000).default(1000) }),
+    receipt: z.union(['generic', 'ad-dispatch-v2', 'v3-receipt'] as const).default('generic'),
   })).default([]),
   heartbeatIntervalMs: z.number().min(1000).max(MAX_TIMER_DELAY_MS).default(30000),
   retainWorkflowOutputs: z.number().min(1).max(1000).default(100),
@@ -583,6 +585,7 @@ export function apply(ctx: Context, config: LiveConfig): void {
     onWarn: message => { ctx.logger.warn(message) },
     retainOutputs: resolved.retainWorkflowOutputs,
   })
+  const temporalBridge = createTemporalBridge({ stateDir: workflowDirFor(registryPath) })
   const eventSinks = new EventSinkDispatcher(resolved.eventSinks ?? [], {
     onWarn: message => { ctx.logger.warn(message) },
   })
@@ -688,8 +691,8 @@ export function apply(ctx: Context, config: LiveConfig): void {
             ...(roles === undefined || !resolved.workflow.get()
               ? []
               : [
-                  chatWorkflowTool(chatPool, roles, jobs, permissionResolverFor, workflowRuntime),
-                  chatWorkflowResumeTool(chatPool, roles, jobs, permissionResolverFor, workflowRuntime),
+                  chatWorkflowTool(chatPool, roles, jobs, permissionResolverFor, workflowRuntime, temporalBridge),
+                  chatWorkflowResumeTool(chatPool, roles, jobs, permissionResolverFor, workflowRuntime, temporalBridge),
                   chatWorkflowContextTool(workflowRuntime),
                   chatWorkflowCallTool(chatPool, permissionResolverFor, workflowRuntime),
                 ])]

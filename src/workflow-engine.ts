@@ -901,13 +901,21 @@ export function managedTaskMeta(
   const agentId = typeof meta['agent_id'] === 'string' && meta['agent_id'].trim() !== '' ? meta['agent_id'] : role
   const agentVersion = typeof meta['agent_version'] === 'number' ? meta['agent_version'] : 0
   const jobId = typeof meta['job_id'] === 'string' && meta['job_id'].trim() !== '' ? meta['job_id'] : (typeof meta['step_key'] === 'string' ? meta['step_key'] : stepId)
+  // V3 identity: an executor may pre-reserve call_id/attempt/member_id in the
+  // frozen member metadata. Without it the legacy role-based identity stays
+  // byte-compatible for old runs.
+  const preReservedCallId = typeof meta['call_id'] === 'string' && meta['call_id'].trim() !== '' ? meta['call_id'].trim() : ''
+  const memberId = typeof meta['member_id'] === 'string' && meta['member_id'].trim() !== '' ? meta['member_id'].trim() : ''
+  const callId = preReservedCallId !== '' ? preReservedCallId : (memberId !== '' ? `${runId}:${stepId}:${memberId}` : `${runId}:${stepId}:${role}`)
+  const attempt = typeof meta['attempt'] === 'number' && Number.isInteger(meta['attempt']) && meta['attempt'] >= 1 ? meta['attempt'] : 1
   return {
     structured_result_v1: {
       task: {
         protocol_version: '1.0',
         run_id: runId,
-        call_id: `${runId}:${stepId}:${role}`,
-        attempt: 1,
+        call_id: callId,
+        attempt,
+        ...(memberId === '' ? {} : { member_id: memberId }),
         agent_id: agentId,
         agent_version: agentVersion,
         job_id: jobId,

@@ -1,0 +1,94 @@
+# Self-hosted Temporal Server (single auto-setup pod for dev/first validation).
+# Engine DB (dedicated MySQL 8 instance) is reachable only by Temporal Server; AD keeps its own MySQL pool.
+apiVersion: v1
+kind: Service
+metadata:
+  name: temporal-frontend
+  namespace: work
+  labels:
+    app: temporal-server
+spec:
+  type: ClusterIP
+  selector:
+    app: temporal-server
+  ports:
+    - name: frontend
+      port: 7233
+      targetPort: frontend
+      protocol: TCP
+    - name: history
+      port: 7234
+      targetPort: history
+      protocol: TCP
+    - name: matching
+      port: 7235
+      targetPort: matching
+      protocol: TCP
+    - name: worker
+      port: 7239
+      targetPort: worker
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: temporal-server
+  namespace: work
+  labels:
+    app: temporal-server
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: temporal-server
+  template:
+    metadata:
+      labels:
+        app: temporal-server
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: temporal
+          image: temporalio/auto-setup:1.28.0
+          imagePullPolicy: IfNotPresent
+          env:
+            - { name: DB, value: mysql8 }
+            - { name: DB_PORT, value: "3306" }
+            - { name: MYSQL_SEEDS, value: temporal-mysql.work.svc.cluster.local }
+            - name: MYSQL_USER
+              valueFrom: { secretKeyRef: { name: temporal-db-credentials, key: MYSQL_USER } }
+            - name: MYSQL_PWD
+              valueFrom: { secretKeyRef: { name: temporal-db-credentials, key: MYSQL_PASSWORD } }
+            - { name: DYNAMIC_CONFIG_FILE_PATH, value: config/dynamicconfig/development-sql.yaml }
+            - { name: TEMPORAL_ADDRESS, value: temporal-frontend.work.svc.cluster.local:7233 }
+            - { name: BIND_ON_IP, value: "0.0.0.0" }
+            - { name: TZ, value: Asia/Shanghai }
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }
+          ports:
+            - { name: frontend, containerPort: 7233, protocol: TCP }
+            - { name: history, containerPort: 7234, protocol: TCP }
+            - { name: matching, containerPort: 7235, protocol: TCP }
+            - { name: worker, containerPort: 7239, protocol: TCP }
+          readinessProbe:
+            tcpSocket: { port: frontend }
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            failureThreshold: 12
+          livenessProbe:
+            tcpSocket: { port: frontend }
+            initialDelaySeconds: 30
+            periodSeconds: 15
+          resources:
+            requests: { cpu: "250m", memory: "512Mi" }
+            limits: { cpu: "2", memory: "2Gi" }

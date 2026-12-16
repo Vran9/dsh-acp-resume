@@ -36,6 +36,8 @@ import type { UsageService } from './usage.js'
 import { describeBackendSnapshot, type BackendStatusService } from './backend-readiness.js'
 import { DEFAULT_WORKFLOW_LIMITS, type CheckpointRequest, type PendingAsk, type WorkflowCheckpoint } from './workflow-checkpoint.js'
 import type { WorkflowRuntime } from './workflow-runtime.js'
+import type { Template } from './team-config.js'
+import type { TemporalWorkflowBridge } from './temporal-bridge.js'
 
 declare module '@deepseek-ai/dsh-jobs' {
   interface JobKindMap {
@@ -1149,9 +1151,9 @@ function remainingDecisionBudget(checkpoint: WorkflowCheckpoint): number {
   return limit - (checkpoint.decisions ?? []).filter(decision => decision.valid !== false).length
 }
 
-function validateResumeAction(raw: unknown): 'approve' | 'rerun' | 'reject' | 'rework' | 'select' {
-  if (raw === 'approve' || raw === 'rerun' || raw === 'reject' || raw === 'rework' || raw === 'select') return raw
-  throw new Error('acp_workflow_resume action is required and must be approve, rerun, reject, rework, or select')
+function validateResumeAction(raw: unknown): 'approve' | 'rerun' | 'reject' | 'rework' | 'select' | 'pause' {
+  if (raw === 'approve' || raw === 'rerun' || raw === 'reject' || raw === 'rework' || raw === 'select' || raw === 'pause') return raw
+  throw new Error('acp_workflow_resume action is required and must be approve, rerun, reject, rework, select, or pause')
 }
 
 
@@ -1233,12 +1235,25 @@ function invalidateDecisionsForRework(
  * @param jobs - the job registry, when the host composes one.
  * @param permissionResolverFor - binds one call's user-confirmation bridge for `permission: ask` backends.
  */
+export function temporalRoleMetaForTemplate(workspaceDir: string, templateName: string): Record<string, Record<string, unknown>> {
+  try {
+    const workspace = readWorkspaceTeams(workspaceDir)
+    const team = workspace.teams.find(candidate => candidate.templates.some(template => template.name === templateName)) ?? workspace.teams[0]
+    const result: Record<string, Record<string, unknown>> = {}
+    for (const role of team?.roles ?? []) result[role.name] = { ...(role.meta ?? {}) }
+    return result
+  } catch {
+    return {}
+  }
+}
+
 export function chatWorkflowTool(
   pool: AcpSessionPool,
   roles: RoleSupport,
   jobs?: ChatJobsFace,
   permissionResolverFor?: (agent: Agent | undefined) => PermissionRequestResolver | undefined,
   runtime?: WorkflowRuntime,
+  temporal?: TemporalWorkflowBridge,
 ): ToolDefinitionOf {
   const prepare = (args: { readonly template: string; readonly inputs?: unknown; readonly meta?: unknown; readonly cwd?: string; readonly version?: number; readonly manifestHash?: string }, agent: Agent | undefined) => {
     if (agent === undefined) throw new Error('acp_workflow needs a calling DSH session (rosters are per session)')
@@ -1284,6 +1299,40 @@ export function chatWorkflowTool(
       const { context, template, inputs, meta, cwd } = prepare(args, exec.agent)
       const permissionResolver = permissionResolverFor?.(exec.agent)
       const controller = new AbortController()
+      const rawInputs = Array.isArray(args.inputs) ? args.inputs as readonly unknown[] : []
+      const contextHint = rawInputs
+        .map(item => item && typeof item === 'object' ? (item as Record<string, unknown>)['data_file'] : undefined)
+        .find((value): value is string => typeof value === 'string' && /(^|[\\/])context\.json$/i.test(value))
+      const temporalMeta = contextHint && meta['context_file'] === undefined ? { ...meta, context_file: contextHint } : meta
+      if (temporal !== undefined && await temporal.appliesTo(temporalMeta) === true) {
+        const roleMeta = temporalRoleMetaForTemplate(context.workspaceDir, template.name)
+        const startPromise = temporal.start({ template, meta: temporalMeta, inputs, roleMeta }, controller.signal)
+        if (jobs === undefined) {
+          const result = await startPromise
+          if (result.status === 'failed' || result.status === 'aborted') {
+            throw new Error(`workflow ${template.name} ${result.status}: ${result.error ?? ''}\n${workflowText(result)}`)
+          }
+          return { text: workflowText(result) }
+        }
+        const jobId = jobs.start({
+          kind: 'acp-chat',
+          label: jobLabel(`workflow ${template.name}`, ''),
+          toolCall: { callId: exec.callId, rootCallId: exec.rootCallId },
+          ...(exec.agent === undefined ? {} : { owner: exec.agent.id }),
+          run: (job) => ({
+            done: startPromise.then((result): JobOutcome => {
+              job.append(workflowText(result))
+              if (result.status === 'completed' || result.status === 'suspended' || result.status === 'blocked') return { status: 'completed' }
+              return { status: result.status === 'aborted' ? 'killed' : 'failed', detail: result.error ?? result.status }
+            }),
+            cancel: (reason) => { controller.abort(new Error(reason ?? 'acp-resume: workflow job killed')) },
+          }),
+        })
+        return {
+          text: `workflow ${template.name} started as background job ${jobId}. You are woken in-session when it finishes. ${BACKGROUND_RECEIPT_GUIDANCE}`,
+          jobId,
+        }
+      }
       if (jobs === undefined) {
         const { observer, finish, runId } = workflowObserver(pool, template.name, exec, context.ownerSessionId, roles.onWarn, undefined, runtime, meta, undefined, false, workflowPlan(template))
         runtime?.register(runId, controller)
@@ -1347,6 +1396,7 @@ export function chatWorkflowResumeTool(
   jobs?: ChatJobsFace,
   permissionResolverFor?: (agent: Agent | undefined) => PermissionRequestResolver | undefined,
   runtime?: WorkflowRuntime,
+  temporal?: TemporalWorkflowBridge,
 ): ToolDefinitionOf {
   const prepare = (
     args: { readonly runId: string; readonly gateId?: string; readonly decisionId?: string; readonly selectedMemberIds?: readonly string[]; readonly reason?: string; readonly action?: string; readonly choice?: string; readonly text?: string; readonly cardId?: string | number; readonly targetStep?: string; readonly freshSession?: boolean; readonly requestId?: string },
@@ -1360,6 +1410,7 @@ export function chatWorkflowResumeTool(
     const context: RoleCallContext = { ownerSessionId: checkpoint.ownerSessionId, workspaceDir: checkpoint.workspaceDir }
     const template = resumeTemplate(checkpoint, pool, context)
     const action = validateResumeAction(args.action)
+    if (action === 'pause') throw new Error('pause is only supported by the temporal execution engine')
     if (remainingDecisionBudget(checkpoint) <= 0) throw new Error(`workflow ${args.runId} reached the decision limit (${checkpoint.limits?.maxDecisions ?? DEFAULT_WORKFLOW_LIMITS.maxDecisions})`)
     if (action === 'select') {
       const pending = checkpoint.pendingSelection
@@ -1493,8 +1544,9 @@ export function chatWorkflowResumeTool(
       decisionId: { type: 'string', description: 'Selection boundary decisionId returned by a pauseKind=selection suspension.' },
       selectedMemberIds: { type: 'array', items: { type: 'string' }, description: 'For action select: candidate member IDs chosen from the selection boundary.' },
       reason: { type: 'string', description: 'For action select: public short reason (required when selecting nothing).' },
-      action: { type: 'string', enum: ['approve', 'rerun', 'reject', 'rework', 'select'], description: 'Required action: approve, rerun, reject, rework, or select. Missing actions are rejected.' },
+      action: { type: 'string', enum: ['approve', 'rerun', 'reject', 'rework', 'select', 'pause'], description: 'Required action: approve, rerun, reject, rework, select, or pause (Temporal execution pause). Missing actions are rejected.' },
       requestId: { type: 'string', description: 'Optional caller-supplied idempotency key; duplicates reuse the completed result and conflicting concurrent requests are rejected.' },
+      expectedGeneration: { type: 'number', description: 'Optional frozen execution generation from a platform control command; stale generations are rejected by the execution engine.' },
       choice: { type: 'string', description: 'The chosen option text.' },
       text: { type: 'string', description: 'Optional free-text answer or supplement (the rework reason).' },
       cardId: { type: 'string', description: 'Optional caller card/decision id exposed as {<stepId>_card_id}.' },
@@ -1505,6 +1557,47 @@ export function chatWorkflowResumeTool(
     isConcurrencySafe: () => false,
     async execute(args, exec) {
       exec.signal.throwIfAborted()
+      if (temporal !== undefined && await temporal.appliesTo(undefined, args.runId) === true) {
+        const controller = new AbortController()
+        const expectedGeneration = typeof (args as Record<string, unknown>)['expectedGeneration'] === 'number'
+          ? Number((args as Record<string, unknown>)['expectedGeneration'])
+          : undefined
+        const resumePromise = temporal.resume({
+          runId: args.runId,
+          ...(args.action === undefined ? {} : { action: args.action }),
+          ...(args.targetStep === undefined ? {} : { targetStep: args.targetStep }),
+          ...(args.text === undefined ? {} : { text: args.text }),
+          ...(args.choice === undefined ? {} : { choice: args.choice }),
+          ...(args.gateId === undefined ? {} : { gateId: args.gateId }),
+          ...(args.requestId === undefined ? {} : { requestId: args.requestId }),
+          ...(expectedGeneration === undefined ? {} : { expectedGeneration }),
+        }, controller.signal)
+        if (jobs === undefined) {
+          const result = await resumePromise
+          if (result.status === 'failed' || result.status === 'aborted') {
+            throw new Error(`workflow ${args.runId} ${result.status}: ${result.error ?? ''}\n${workflowText(result)}`)
+          }
+          return { text: workflowText(result) }
+        }
+        const jobId = jobs.start({
+          kind: 'acp-chat',
+          label: jobLabel('workflow resume', ''),
+          toolCall: { callId: exec.callId, rootCallId: exec.rootCallId },
+          ...(exec.agent === undefined ? {} : { owner: exec.agent.id }),
+          run: (job) => ({
+            done: resumePromise.then((result): JobOutcome => {
+              job.append(workflowText(result))
+              if (result.status === 'completed' || result.status === 'suspended' || result.status === 'blocked') return { status: 'completed' }
+              return { status: result.status === 'aborted' ? 'killed' : 'failed', detail: result.error ?? result.status }
+            }),
+            cancel: (reason) => { controller.abort(new Error(reason ?? 'acp-resume: workflow resume killed')) },
+          }),
+        })
+        return {
+          text: `workflow resume started as background job ${jobId}. ${BACKGROUND_RECEIPT_GUIDANCE}`,
+          jobId,
+        }
+      }
       const requestId = typeof args.requestId === 'string' && args.requestId.trim() !== '' ? args.requestId.trim() : undefined
       if (requestId !== undefined && runtime !== undefined) {
         const prior = runtime.checkpoints.loadRequestRecord(args.runId, requestId)
@@ -2196,14 +2289,15 @@ export function registerChatTools(
   roles?: RoleSupport,
   permissionResolverFor?: (agent: Agent | undefined) => PermissionRequestResolver | undefined,
   runtime?: WorkflowRuntime,
+  temporal?: TemporalWorkflowBridge,
 ): void {
   const [start, list, close, steer, stop] = chatStaticTools(pool, toolPrefix, [], roles)
   const workflow = roles === undefined
     ? []
     : [
         ...(roles.templates === false ? [] : [
-          chatWorkflowTool(pool, roles, jobs, permissionResolverFor, runtime),
-          chatWorkflowResumeTool(pool, roles, jobs, permissionResolverFor, runtime),
+          chatWorkflowTool(pool, roles, jobs, permissionResolverFor, runtime, temporal),
+          chatWorkflowResumeTool(pool, roles, jobs, permissionResolverFor, runtime, temporal),
           chatWorkflowContextTool(runtime),
           chatWorkflowCallTool(pool, permissionResolverFor, runtime),
         ]),
