@@ -1293,6 +1293,7 @@ export function chatWorkflowTool(
           inputs,
           ...(cwd === undefined ? {} : { cwd }),
           onCheckpoint: checkpoint => runtime?.checkpoints.save(checkpoint),
+          ...(runtime === undefined ? {} : { onStepIntent: intent => runtime.journal.writeIntent(intent) }),
         })
         finish(result)
         if (result.status === 'failed' || result.status === 'aborted') {
@@ -1315,6 +1316,7 @@ export function chatWorkflowTool(
               inputs,
               ...(cwd === undefined ? {} : { cwd }),
               onCheckpoint: checkpoint => runtime?.checkpoints.save(checkpoint),
+              ...(runtime === undefined ? {} : { onStepIntent: intent => runtime.journal.writeIntent(intent) }),
             }).then((result): JobOutcome => {
               finish(result)
               job.append(workflowText(result))
@@ -1642,6 +1644,7 @@ export function chatWorkflowResumeTool(
               answers: prepared.checkpoint.answers,
               attempts: prepared.checkpoint.attempts,
               onCheckpoint: checkpoint => runtime?.checkpoints.save(checkpoint),
+              ...(runtime === undefined ? {} : { onStepIntent: intent => runtime.journal.writeIntent(intent) }),
             })
             finish(result)
             finishRequest(result)
@@ -2023,6 +2026,7 @@ export async function resumeWorkflowFromCheckpoint(
     answers,
     attempts: resume.attempts,
     onCheckpoint: saved => runtime.checkpoints.save(saved),
+    onStepIntent: intent => runtime.journal.writeIntent(intent),
   })
   finish(result)
   return result

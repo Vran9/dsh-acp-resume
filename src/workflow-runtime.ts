@@ -12,6 +12,7 @@ import { dirname, join } from 'node:path'
 import { AcpEventBus, type AcpEvent, type AcpEventInput } from './event-bus.js'
 import { OutputStore, type WorkflowMemberOutput } from './output-store.js'
 import { WorkflowCheckpointStore } from './workflow-checkpoint.js'
+import { WorkflowJournal } from './workflow-journal.js'
 
 export interface WorkflowRuntimeOptions {
   readonly onWarn?: (message: string) => void
@@ -22,6 +23,7 @@ export class WorkflowRuntime {
   readonly bus: AcpEventBus
   readonly outputs: OutputStore
   readonly checkpoints: WorkflowCheckpointStore
+  readonly journal: WorkflowJournal
   private readonly controllers = new Map<string, AbortController>()
 
   /**
@@ -31,6 +33,7 @@ export class WorkflowRuntime {
     this.bus = new AcpEventBus()
     this.outputs = new OutputStore(baseDir, options.onWarn, options.retainOutputs ?? 100)
     this.checkpoints = new WorkflowCheckpointStore(baseDir, options.onWarn)
+    this.journal = new WorkflowJournal(baseDir, options.onWarn)
   }
 
   emit(input: AcpEventInput): AcpEvent {

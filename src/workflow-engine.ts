@@ -173,6 +173,17 @@ export interface WorkflowResult {
 }
 
 /** Extra run-level inputs for resume, metadata, checkpoint persistence, and the run's cwd. */
+/** Pre-dispatch intent persisted before a step calls any role. */
+export interface WorkflowStepIntent {
+  readonly runId: string
+  readonly stepId: string
+  readonly stepTitle?: string
+  readonly stepIndex: number
+  readonly attempt: number
+  readonly startedAt: number
+  readonly deadlineAt: number
+}
+
 export interface WorkflowRunOptions {
   /** Stable run id; the tool and panel use it across resume. */
   readonly runId?: string
@@ -186,8 +197,10 @@ export interface WorkflowRunOptions {
   readonly answers?: Readonly<Record<string, string>>
   /** Previous checkpoint; `nextStepIndex` and `done` resume the run. */
   readonly checkpoint?: WorkflowCheckpoint
-  /** Called when the run suspends, so the caller can persist the checkpoint. */
+  /** Called when the run persists progress (step commit or suspension). */
   readonly onCheckpoint?: (checkpoint: WorkflowCheckpoint) => void
+  /** Called before dispatching a step; a throw aborts the run before any role is called. */
+  readonly onStepIntent?: (intent: WorkflowStepIntent) => void
   /** Per-step rework count, keyed by step id; increments survive checkpoints. */
   readonly attempts?: Readonly<Record<string, number>>
   /** Injectable clock for tests. */
@@ -329,7 +342,8 @@ export async function runWorkflow(
     calls: (checkpoint?.counters?.calls ?? 0) + callsThisRun,
     startedAt: checkpoint?.counters?.startedAt ?? startedAt,
   })
-  const nextRevision = () => (checkpoint?.revision ?? 0) + 1
+  let cpRevision = checkpoint?.revision ?? 0
+  const nextRevision = () => cpRevision + 1
   const stop = (status: 'failed' | 'aborted', error: string): WorkflowResult => ({
     template: template.name,
     status,
@@ -375,6 +389,7 @@ export async function runWorkflow(
         }
         try {
           options.onCheckpoint?.(saved)
+          cpRevision = saved.revision ?? cpRevision + 1
         } catch (error: unknown) {
           return stop('failed', `checkpoint save failed: ${message(error)}`)
         }
@@ -398,7 +413,7 @@ export async function runWorkflow(
     }
     contained(() => observer.stepStart?.(step.id, step.title))
     const notices = new Map<string, string>()
-    const baseSend = observedSend(pool, observer, context, signal, permissionResolver, notices, options.cwd)
+    const baseSend = observedSend(pool, observer, context, signal, permissionResolver, notices, options.cwd, ledgerEnv, runId)
     const send: StepSend = async (role, stepId, prompt, meta) => {
       let lastError: unknown
       for (let attempt = 0; attempt < 3; attempt += 1) {
@@ -428,12 +443,49 @@ export async function runWorkflow(
       permissionResolver === undefined ? {} : { permissionResolver },
       options.cwd === undefined ? {} : { cwd: options.cwd },
     )
+    const stepAttempt = (attempts[step.id] ?? 0) + 1
+    if (options.onStepIntent !== undefined) {
+      try {
+        options.onStepIntent({
+          runId, stepId: step.id, stepIndex: index, attempt: stepAttempt,
+          startedAt: now(), deadlineAt: startedAt + limits.maxDurationMs,
+          ...(step.title === undefined ? {} : { stepTitle: step.title }),
+        })
+      } catch (error: unknown) {
+        return stop('failed', `step intent save failed: ${message(error)}`)
+      }
+    }
     const outcome = await runStep(send, step, rework, step.id, ledgerEnv, selectedForStep)
     const report = memberReport(step, outcome, notices)
     if (outcome.result !== undefined) {
       done.push(outcome.result)
       reported.push(report ?? outcome.result)
-      artifacts.push(...artifactsForStep(step, outcome.result, now()).map(artifact => ({ ...artifact, callId: step.id, attempt: (attempts[step.id] ?? 0) + 1, round: (attempts[step.id] ?? 0) + 1, valid: true })))
+      artifacts.push(...artifactsForStep(step, outcome.result, now()).map(artifact => ({ ...artifact, callId: step.id, attempt: stepAttempt, round: stepAttempt, valid: true })))
+      // Commit the completed step (result + effective artifacts + next position)
+      // before notifying downstream observers.
+      if (index + 1 < template.steps.length && options.onCheckpoint !== undefined) {
+        const nextStepId = template.steps[index + 1]?.id
+        const progress: WorkflowCheckpoint = {
+          v: 2, runId, plan, revision: nextRevision(),
+          ownerSessionId: context.ownerSessionId, workspaceDir: context.workspaceDir,
+          template: template.name,
+          ...(Object.keys(runMeta).length === 0 ? {} : { meta: runMeta }),
+          done: [...done], nextStepIndex: index + 1,
+          ...(nextStepId === undefined ? {} : { nextStepId }),
+          answers, inputs: [...inputs], artifacts: [...artifacts], decisions: [...decisions],
+          startedAt, updatedAt: now(),
+          ...(checkpoint?.requests === undefined ? {} : { requests: checkpoint.requests }),
+          ...(rework === undefined ? {} : { rework }),
+          ...(Object.keys(attempts).length === 0 ? {} : { attempts }),
+          counters: savedCounters(), limits,
+        }
+        try {
+          options.onCheckpoint(progress)
+          cpRevision = progress.revision ?? cpRevision + 1
+        } catch (error: unknown) {
+          return stop('failed', `checkpoint save failed: ${message(error)}`)
+        }
+      }
       contained(() => observer.stepEnd?.(step.id, report ?? (outcome.result as StepResult)))
     }
     if (signal.aborted) return stop('aborted', 'the workflow was cancelled')
@@ -488,6 +540,7 @@ export async function runWorkflow(
       }
       try {
         options.onCheckpoint?.(saved)
+        cpRevision = saved.revision ?? cpRevision + 1
       } catch (error: unknown) {
         return stop('failed', `checkpoint save failed: ${message(error)}`)
       }
@@ -542,6 +595,7 @@ export async function runWorkflow(
       }
       try {
         options.onCheckpoint?.(saved)
+        cpRevision = saved.revision ?? cpRevision + 1
       } catch (error: unknown) {
         return stop('failed', `checkpoint save failed: ${message(error)}`)
       }
@@ -745,6 +799,128 @@ function detailOf(result: PoolSendResult | undefined, startedAt: number): Workfl
  * resolve a role's chat before the turn, the start carries its `chatId`; a
  * pool that only offers `sendByRole` still works and reports it at settlement.
  */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function resolveContextPointer(root: unknown, pointer: string): { found: boolean; value?: unknown } {
+  if (!pointer || pointer === '/' || pointer === '$') return { found: true, value: root }
+  let path = pointer.trim()
+  if (path.startsWith('$')) {
+    path = path.slice(1)
+    if (path.startsWith('.')) path = path.slice(1).replace(/\./g, '/')
+  }
+  path = path.replace(/^\//, '')
+  if (!path) return { found: true, value: root }
+  let current: unknown = root
+  for (const raw of path.split('/')) {
+    const segment = raw.replace(/~1/g, '/').replace(/~0/g, '~')
+    if (Array.isArray(current)) {
+      if (!/^(0|[1-9]\d*)$/.test(segment)) return { found: false }
+      current = current[Number(segment)]
+    } else if (isRecord(current)) {
+      if (!(segment in current)) return { found: false }
+      current = current[segment]
+    } else {
+      return { found: false }
+    }
+  }
+  return { found: true, value: current }
+}
+
+/**
+ * Build the managed-agent structured Task envelope from frozen step metadata
+ * (capability/job/version + field bindings) and the run context ledger. Only
+ * active when the compiled step is a managed_acp binding; legacy steps return
+ * undefined and keep the natural-language path untouched.
+ */
+export function managedTaskMeta(
+  meta: Readonly<Record<string, unknown>> | undefined,
+  role: string,
+  stepId: string,
+  ledger: LedgerRunEnv,
+  runId: string,
+): Record<string, unknown> | undefined {
+  if (meta === undefined) return undefined
+  if (typeof meta['definition_hash'] !== 'string' || !Array.isArray(meta['input_bindings'])) return undefined
+  const bindings = meta['input_bindings'] as readonly Record<string, unknown>[]
+  const inputSchema = isRecord(meta['input_schema']) ? meta['input_schema'] : undefined
+  const eventRoot = ledger.inputs.find(item => item.key === 'event' || item.key === 'original_event')?.data ?? ledger.inputs[0]?.data
+  const humanRoot = ledger.decisions.at(-1)
+  const artifacts = ledger.artifacts.filter(item => item.valid !== false)
+  const input: Record<string, unknown> = {}
+  for (const binding of bindings) {
+    if (!isRecord(binding) || typeof binding['target_field'] !== 'string') continue
+    const target = binding['target_field']
+    const sourceType = typeof binding['source_type'] === 'string' ? binding['source_type'] : ''
+    const pointer = typeof binding['json_pointer'] === 'string' ? binding['json_pointer'] : ''
+    let resolved: { found: boolean; value?: unknown } = { found: false }
+    if (sourceType === 'constant' || binding['on_missing'] === 'default') {
+      if ('default_value' in binding) resolved = { found: true, value: binding['default_value'] }
+    } else if (sourceType === 'event') {
+      resolved = resolveContextPointer(eventRoot, pointer)
+    } else if (sourceType === 'human_decision') {
+      resolved = resolveContextPointer(humanRoot, pointer)
+    } else if (sourceType === 'artifact') {
+      const member = typeof binding['source_member_id'] === 'string' ? binding['source_member_id'] : ''
+      const node = typeof binding['source_node_id'] === 'string' ? binding['source_node_id'] : ''
+      const artifact = [...artifacts].reverse().find(item =>
+        (member !== '' && (item.callId === member || item.stepKey === member || item.stepId === member))
+        || (node !== '' && (item.stepId === node || item.stepKey === node)))
+      if (artifact !== undefined) {
+        resolved = resolveContextPointer(artifact.data, pointer)
+        // Structured managed artifacts wrap the payload under result.output;
+        // keep compatibility with that envelope when the direct pointer misses.
+        if (!resolved.found && isRecord(artifact.data) && isRecord(artifact.data['result'])) {
+          const inner = artifact.data['result']
+          resolved = resolveContextPointer(inner, pointer)
+          if (!resolved.found && isRecord(inner['output'])) resolved = resolveContextPointer(inner['output'], pointer)
+        }
+      }
+    }
+    if (!resolved.found) {
+      if (binding['on_missing'] === 'default' && 'default_value' in binding) {
+        input[target] = binding['default_value']
+        continue
+      }
+      if (sourceType === 'constant' && 'default_value' in binding) {
+        input[target] = binding['default_value']
+        continue
+      }
+      throw new Error(`managed input binding ${target} (${sourceType}${pointer ? ` ${pointer}` : ''}) has no value for step ${stepId}`)
+    }
+    input[target] = resolved.value
+  }
+  if (inputSchema !== undefined && Array.isArray(inputSchema['required'])) {
+    for (const required of inputSchema['required']) {
+      if (typeof required === 'string' && !(required in input)) {
+        throw new Error(`managed task input ${required} is required for step ${stepId} and has no binding`)
+      }
+    }
+  }
+  const agentId = typeof meta['agent_id'] === 'string' && meta['agent_id'].trim() !== '' ? meta['agent_id'] : role
+  const agentVersion = typeof meta['agent_version'] === 'number' ? meta['agent_version'] : 0
+  const jobId = typeof meta['job_id'] === 'string' && meta['job_id'].trim() !== '' ? meta['job_id'] : (typeof meta['step_key'] === 'string' ? meta['step_key'] : stepId)
+  return {
+    structured_result_v1: {
+      task: {
+        protocol_version: '1.0',
+        run_id: runId,
+        call_id: `${runId}:${stepId}:${role}`,
+        attempt: 1,
+        agent_id: agentId,
+        agent_version: agentVersion,
+        job_id: jobId,
+        job_revision: typeof meta['job_revision'] === 'number' ? meta['job_revision'] : 1,
+        capability_id: typeof meta['capability_id'] === 'string' ? meta['capability_id'] : jobId,
+        schema_version: typeof meta['schema_version'] === 'number' ? meta['schema_version'] : 1,
+        input,
+        artifacts: [],
+      },
+    },
+  }
+}
+
 function observedSend(
   pool: WorkflowPool,
   observer: WorkflowObserver,
@@ -752,7 +928,9 @@ function observedSend(
   signal: AbortSignal,
   permissionResolver: PermissionRequestResolver | undefined,
   notices: Map<string, string>,
-  cwd?: string,
+  cwd: string | undefined,
+  ledger: LedgerRunEnv,
+  runId: string,
 ): StepSend {
   return async (role, stepId, prompt, meta) => {
     const startedAt = Date.now()
@@ -769,9 +947,11 @@ function observedSend(
       throw error
     }
     const seq = contained(() => observer.memberStart?.(role, stepId, resolved?.chatId, meta))
+    const managedMeta = managedTaskMeta(meta, role, stepId, ledger, runId)
     const hooks: PoolSendHooks = {
       ...(permissionResolver === undefined ? {} : { permissionResolver }),
       onBackendFallback: notice => { notices.set(role, notice) },
+      ...(managedMeta === undefined ? {} : { turnMeta: managedMeta }),
     }
     if (resolved?.fallbackNotice !== undefined) hooks.onBackendFallback?.(resolved.fallbackNotice)
     let result: PoolSendResult | undefined

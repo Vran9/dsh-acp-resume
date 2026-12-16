@@ -102,6 +102,8 @@ export interface TurnRecord {
   readonly plan?: TurnPlan
   /** Context usage as last reported in this turn. */
   readonly usage?: TurnUsage
+  /** Validated structured result from the final response `_meta` (managed agents). */
+  readonly structuredResult?: unknown
 }
 
 /** A reconnect that did not go the plain way. */
@@ -342,6 +344,7 @@ export class TurnLog {
       ...(output.truncated ? { outputTruncated: true as const } : {}),
       ...(input.plan === undefined ? {} : { plan: input.plan }),
       ...(input.usage === undefined ? {} : { usage: input.usage }),
+      ...(input.structuredResult === undefined ? {} : { structuredResult: input.structuredResult }),
     }
     const blocks = input.blocks
     if (blocks === undefined || (input.blocksTruncated !== true && redundantBlocks(blocks, input.output))) return record

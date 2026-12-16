@@ -45,6 +45,13 @@ import { classifyFailure, type FailureKind } from './failure-class.js'
 import { permissionWasAllowed, resolvePermissionRequest, type PermissionRequestResolver } from './permission-request.js'
 import { deliverEvent, type PlanEntry, type ToolContent, type ToolLocation, type ToolPatch, type TurnContentBlock, type TurnEvent, type TurnEventSink } from './turn-events.js'
 import { redactSecrets, truncateUtf8 } from './redact.js'
+import {
+  extractStructuredResult,
+  extractStructuredTask,
+  validateStructuredResult,
+  validateStructuredTask,
+  type StructuredAgentResult,
+} from './structured-protocol.js'
 
 export type { PermissionPolicy }
 
@@ -70,6 +77,17 @@ export type AcpSessionSpec = AcpRunSpec & {
   steerMode?: AcpSteerMode
   /** Hard wall-clock cap for one prompt turn; defaults to 10 minutes. */
   turnTimeoutMs?: number
+  /**
+   * Managed-agent ACP `_meta` payloads. `sessionNew` is sent with session/new,
+   * `sessionLoad` (or `sessionNew` when absent) with session/load; the
+   * per-turn structured task is passed to `prompt()`.
+   */
+  requestMeta?: {
+    readonly sessionNew?: Readonly<Record<string, unknown>>
+    readonly sessionLoad?: Readonly<Record<string, unknown>>
+  }
+  /** Require the managed_agent_v1 capability at initialize and read structured results. */
+  structuredResult?: boolean
 }
 
 export type AcpStartupStage = 'initialize' | 'new-session' | 'load-session'
@@ -158,6 +176,8 @@ export interface AcpTurnResult {
   readonly diagnostic: string | undefined
   /** Host-classified failure reason when `stopReason === 'error'` (D50); absent otherwise. */
   readonly failureKind?: FailureKind
+  /** Validated structured result submitted once in the final response `_meta`. */
+  readonly structuredResult?: StructuredAgentResult
 }
 
 /** Direct connection callers pass a callback; the pool reuses its live chat as the sink. */
@@ -206,7 +226,7 @@ export interface AcpConnection {
    *   omitting it leaves the turn exactly as before.
    * @returns this turn's text, stop reason, and optional diagnostic.
    */
-  prompt(blocks: readonly AcpContentBlock[], signal: AbortSignal, onText?: TextSink, permissionResolver?: PermissionRequestResolver, onEvent?: TurnEventSink): Promise<AcpTurnResult>
+  prompt(blocks: readonly AcpContentBlock[], signal: AbortSignal, onText?: TextSink, permissionResolver?: PermissionRequestResolver, onEvent?: TurnEventSink, turnMeta?: Readonly<Record<string, unknown>>): Promise<AcpTurnResult>
   /**
    * Queue a steering or in-turn follow-up message into the running turn using
    * the connection's steer mechanism (`_session/steer` / `_session/steering`,
@@ -1012,6 +1032,24 @@ export async function openAcpConnection(spec: AcpSessionSpec, open: AcpOpenMode,
           clientCapabilities: ACP_CLIENT_CAPABILITIES,
           clientInfo: ACP_CLIENT_INFO,
         })
+        const initMeta: unknown = typeof init === 'object' && init !== null ? Reflect.get(init, '_meta') : undefined
+        const requiresManaged = spec.structuredResult === true
+          || (typeof spec.requestMeta?.sessionNew === 'object' && spec.requestMeta.sessionNew !== null
+            && 'managed_agent_v1' in spec.requestMeta.sessionNew)
+        if (requiresManaged) {
+          const managedCap = typeof initMeta === 'object' && initMeta !== null
+            ? Reflect.get(initMeta, 'managed_agent_v1')
+            : undefined
+          const supported = typeof managedCap === 'object' && managedCap !== null
+            && Reflect.get(managedCap, 'supported') === true
+            && Reflect.get(managedCap, 'protocol_version') === '1.0'
+          if (!supported) {
+            throw connectionError(
+              { stage: 'initialize', category: 'protocol' },
+              new Error('ACP_MANAGED_CAPABILITY_MISSING: managed_agent_v1 v1.0 was not advertised by the backend'),
+            )
+          }
+        }
         remoteDelete = readSessionManagement(init).delete ? 'supported' : undefined
         agentCapabilities = readAgentCapabilities(init)
         if (open.mode === 'probe') {
@@ -1020,7 +1058,12 @@ export async function openAcpConnection(spec: AcpSessionSpec, open: AcpOpenMode,
         }
         if (open.mode === 'new') {
           startupStage = 'new-session'
-          const session = await agent.request(methods.agent.session.new, { cwd: spec.cwd, mcpServers: [] })
+          const sessionNewMeta = spec.requestMeta?.sessionNew
+          const session = await agent.request(methods.agent.session.new, {
+            cwd: spec.cwd,
+            mcpServers: [],
+            ...(sessionNewMeta === undefined ? {} : { _meta: sessionNewMeta }),
+          })
           const returned: unknown = Reflect.get(session, 'sessionId')
           if (typeof returned !== 'string') {
             throw connectionError(
@@ -1042,10 +1085,12 @@ export async function openAcpConnection(spec: AcpSessionSpec, open: AcpOpenMode,
           // Reconnect a persisted remote session. The load call repeats the
           // client-owned session inputs (cwd), matching the measured kiro-cli
           // v2 wire: { sessionId, cwd, mcpServers }.
+          const loadMeta = spec.requestMeta?.sessionLoad ?? spec.requestMeta?.sessionNew
           const loaded = await agent.request(methods.agent.session.load, {
             sessionId: open.sessionId,
             cwd: spec.cwd,
             mcpServers: [],
+            ...(loadMeta === undefined ? {} : { _meta: loadMeta }),
           })
           observeSettings(loaded)
         }
@@ -1149,7 +1194,7 @@ export async function openAcpConnection(spec: AcpSessionSpec, open: AcpOpenMode,
   if (remoteSessionId === undefined) throw new Error('unreachable: ACP startup fulfilled without a session id')
   const sessionId = remoteSessionId
   const STEER_ACCEPT_WINDOW_MS = 150
-  type PromptReply = { stopReason: StopReason }
+  type PromptReply = { stopReason: StopReason; _meta?: unknown }
   interface ActiveTurn {
     generation: number
     settled: boolean
@@ -1339,7 +1384,7 @@ export async function openAcpConnection(spec: AcpSessionSpec, open: AcpOpenMode,
       }
       return parseSteerReply(reply)
     },
-    async prompt(blocks: readonly AcpContentBlock[], promptSignal: AbortSignal, onText?: TextSink, permissionResolver?: PermissionRequestResolver, onEvent?: TurnEventSink): Promise<AcpTurnResult> {
+    async prompt(blocks: readonly AcpContentBlock[], promptSignal: AbortSignal, onText?: TextSink, permissionResolver?: PermissionRequestResolver, onEvent?: TurnEventSink, turnMeta?: Readonly<Record<string, unknown>>): Promise<AcpTurnResult> {
       if (activeTurn !== undefined && !activeTurn.settled) {
         throw new Error('acp-resume: a prompt is already in flight on this connection')
       }
@@ -1390,6 +1435,7 @@ export async function openAcpConnection(spec: AcpSessionSpec, open: AcpOpenMode,
         const initialRequest = agent.request(methods.agent.session.prompt, {
           sessionId,
           prompt: [...blocks],
+          ...(turnMeta === undefined ? {} : { _meta: turnMeta }),
         }) as Promise<PromptReply>
         initialRequest.catch(() => {})
         let wakeSignal = Promise.withResolvers<void>()
@@ -1446,7 +1492,33 @@ export async function openAcpConnection(spec: AcpSessionSpec, open: AcpOpenMode,
         settleTurn()
         const stopReason = acpStopReason(promptResult.stopReason)
         diagnostic = terminalDiagnostic(promptResult.stopReason, latestPermission)
-        return { output: turnOutput(), stopReason, diagnostic }
+        let structuredResult: StructuredAgentResult | undefined
+        const expectsStructured = spec.structuredResult === true
+          || (turnMeta !== undefined && typeof turnMeta === 'object' && 'structured_result_v1' in turnMeta)
+        if (expectsStructured) {
+          const structured = extractStructuredResult(promptResult._meta)
+          if (structured === undefined) {
+            return {
+              output: turnOutput(),
+              stopReason: 'error',
+              diagnostic: 'structured_result_missing: final response did not include _meta.structured_result_v1.result',
+            }
+          }
+          const expectedTask = extractStructuredTask(turnMeta)
+          const errors = [
+            ...(expectedTask === undefined ? [] : validateStructuredTask(expectedTask)),
+            ...validateStructuredResult(structured, expectedTask),
+          ]
+          if (errors.length > 0) {
+            return {
+              output: turnOutput(),
+              stopReason: 'error',
+              diagnostic: `structured_result_invalid: ${errors[0]!.path} ${errors[0]!.message}`,
+            }
+          }
+          structuredResult = structured
+        }
+        return { output: turnOutput(), stopReason, diagnostic, ...(structuredResult === undefined ? {} : { structuredResult }) }
       } catch (error: unknown) {
         settleTurn()
         if (turnCancelled || flags.cancelled) {

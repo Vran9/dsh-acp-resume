@@ -1,0 +1,14 @@
+{
+  "protocol_version": "1.0",
+  "run_id": "demo-run-01",
+  "call_id": "demo-call-02",
+  "attempt": 1,
+  "agent_id": "gz-power-analyst",
+  "agent_version": 1,
+  "job_id": "industry-review",
+  "job_revision": 1,
+  "capability_id": "industry.assess",
+  "schema_version": 1,
+  "input": {"system": "生产管理系统", "intel_summary": "出现异常访问，尚无业务中断证据"},
+  "artifacts": []
+}
