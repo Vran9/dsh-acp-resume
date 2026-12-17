@@ -498,4 +498,70 @@ describe('workflow rework', () => {
     expect(fake.prompts.get('worker')?.[1]).toContain('设备版本：TAR V0200')
     expect(resumed.steps.map(step => step.id)).toEqual(['produce', 'after'])
   })
+
+  it('excludes suspended wait time from maxDurationMs on resume', async () => {
+    const ask = JSON.stringify({ ask: { title: 'Confirm', text: 'Approve?', options: ['yes', 'no'] } })
+    const fake = pool({ worker: [ask, 'second done'] })
+    let clock = 1_000_000
+    let checkpoint: WorkflowCheckpoint | undefined
+    const first = await runWorkflow(fake, template('gated'), CONTEXT, new AbortController().signal, {}, undefined, {
+      runId: 'run-wait',
+      now: () => clock,
+      onCheckpoint: value => { checkpoint = value },
+    })
+    expect(first.status).toBe('suspended')
+    expect(checkpoint?.pausedAt).toBe(clock)
+
+    // Three hours of human waiting, far beyond maxDurationMs (30 minutes).
+    clock += 3 * 60 * 60 * 1000
+    const resumed = await runWorkflow(fake, template('gated'), CONTEXT, new AbortController().signal, {}, undefined, {
+      runId: 'run-wait',
+      now: () => clock,
+      // Resume rewrites updatedAt before starting; pausedAt must carry the wait start.
+      checkpoint: { ...checkpoint!, updatedAt: clock },
+      answers: { first_answer: 'yes' },
+    })
+    expect(resumed.status).toBe('completed')
+    expect(resumed.steps.map(step => step.id)).toEqual(['first', 'second'])
+  })
+
+  it('falls back to the pending ask creation time for legacy checkpoints without pausedAt', async () => {
+    const ask = JSON.stringify({ ask: { title: 'Confirm', text: 'Approve?', options: ['yes', 'no'] } })
+    const fake = pool({ worker: [ask, 'second done'] })
+    let clock = 1_000_000
+    let checkpoint: WorkflowCheckpoint | undefined
+    await runWorkflow(fake, template('gated'), CONTEXT, new AbortController().signal, {}, undefined, {
+      runId: 'run-legacy-wait',
+      now: () => clock,
+      onCheckpoint: value => { checkpoint = value },
+    })
+    expect(checkpoint?.pausedAt).toBe(clock)
+
+    const { pausedAt: _pausedAt, ...legacy } = checkpoint!
+    clock += 2 * 60 * 60 * 1000
+    const resumed = await runWorkflow(fake, template('gated'), CONTEXT, new AbortController().signal, {}, undefined, {
+      runId: 'run-legacy-wait',
+      now: () => clock,
+      checkpoint: { ...legacy, updatedAt: clock },
+      answers: { first_answer: 'yes' },
+    })
+    expect(resumed.status).toBe('completed')
+  })
+
+  it('still fails when active execution exceeds maxDurationMs', async () => {
+    const started = 1_000_000
+    let clock = started
+    const slow: WorkflowPool = {
+      async sendByRole(): Promise<PoolSendResult> {
+        clock += 31 * 60 * 1000
+        return result('slow result')
+      },
+    }
+    const failed = await runWorkflow(slow, template('gated'), CONTEXT, new AbortController().signal, {}, undefined, {
+      runId: 'run-active-timeout',
+      now: () => clock,
+    })
+    expect(failed.status).toBe('failed')
+    expect(failed.error).toContain('workflow exceeded maxDurationMs (1800000)')
+  })
 })
