@@ -54,8 +54,17 @@ export function compilePlan(source: unknown, grants: Grants) {
             throw new Error('unbound approval: '+key)
         }
       }
+      const grantMeta = g?.meta && typeof g.meta === 'object' && !Array.isArray(g.meta)
+        ? g.meta as Record<string, unknown> : {}
+      const stageJobId = typeof s.job_id === 'string' ? s.job_id.trim() : ''
+      const stageMeta: Record<string, unknown> = { ...grantMeta, ...(stageJobId ? { job_id: stageJobId } : {}) }
+      // A role grant carries the default (first) job's capability_id. When a
+      // stage selects another managed job and the grant's capability mirrors
+      // its default job_id, follow the stage job so runtime contract checks see
+      // the matching capability instead of the stale default job capability.
+      if (stageJobId && stageMeta.capability_id === grantMeta.job_id) stageMeta.capability_id = stageJobId
       members.push({member_id:key, step_key:key, role:role || 'plan_internal', depends_on:needs,
-        parallel_group:id, meta:{...g?.meta, ...(s.job_id ? {job_id:s.job_id} : {}), plan_op:op, bindings, output_schema:s.output, ...options}})
+        parallel_group:id, meta:{...stageMeta, plan_op:op, bindings, output_schema:s.output, ...options}})
     }
     const kind=s.kind ?? s.pattern
     const agents:string[]=s.agents ?? []

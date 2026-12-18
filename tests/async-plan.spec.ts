@@ -160,6 +160,36 @@ test('start passes frozen managed grant meta into manifest and rejects revoked o
   await expect(planRequest({ action: 'start', runId: 'run' }, 'session', envStart, startClient as any, brokenSend)).rejects.toThrow(/managed role grant incomplete/)
 })
 
+test('stage job_id overrides default job capability_id while preserving custom capability ids', () => {
+  const multiJobPlan = {
+    ...plan,
+    limits: { max_calls: 2, max_rework: 1, max_depth: 1 },
+    pipeline: { pattern: 'combined_pipeline', stages: [
+      { id: 'poc_plan', kind: 'member', agent: 'managed_reviewer', job_id: 'poc_plan', inputs: { source: '$input.source' }, output: 'text.v1' },
+      { id: 'vuln_verify', kind: 'member', agent: 'managed_reviewer', job_id: 'vuln_verify', depends_on: ['poc_plan'], inputs: { source: '$input.source' }, output: 'text.v1' },
+    ] },
+    result: 'vuln_verify.output',
+  }
+  const compiled = compilePlan(multiJobPlan, {
+    managed_reviewer: {
+      family: 'deepseek', read_only: true, isolated: true,
+      meta: { job_id: 'poc_plan', capability_id: 'poc_plan' },
+    },
+  })
+  expect(compiled.manifest.members[0].meta).toMatchObject({ job_id: 'poc_plan', capability_id: 'poc_plan' })
+  expect(compiled.manifest.members[1].meta).toMatchObject({ job_id: 'vuln_verify', capability_id: 'vuln_verify' })
+
+  const custom = compilePlan({ ...plan, pipeline: { pattern: 'combined_pipeline', stages: [
+    { id: 'work', kind: 'member', agent: 'managed_reviewer', job_id: 'review', inputs: { source: '$input.source' }, output: 'text.v1' },
+  ] } }, {
+    managed_reviewer: {
+      family: 'deepseek', read_only: true, isolated: true,
+      meta: { job_id: 'review', capability_id: 'cap.review' },
+    },
+  })
+  expect(custom.manifest.members[0].meta).toMatchObject({ job_id: 'review', capability_id: 'cap.review' })
+})
+
 test('discover falls back to env roles when derived roles endpoint is unavailable', async () => {
   const fallbackEnv = {
     DSH_EXECUTION_TENANT: 'tenant',
