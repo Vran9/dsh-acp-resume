@@ -687,7 +687,7 @@ export function apply(ctx: Context, config: LiveConfig): void {
           if (unregister !== undefined && registeredJobs === jobs) return
           unregister?.()
           registeredJobs = jobs
-          const definitions = [...(['1','drain'].includes(process.env.DSH_PLAN_ENABLED ?? '')?[asyncPlanTool()]:[]),chatSendTool(chatPool, resolved.toolPrefix, jobs, permissionResolverFor, roles, resolved.allowChatJobWait.get()),
+          const definitions = [asyncPlanTool(), chatSendTool(chatPool, resolved.toolPrefix, jobs, permissionResolverFor, roles, resolved.allowChatJobWait.get()),
             ...(roles === undefined || !resolved.workflow.get()
               ? []
               : [

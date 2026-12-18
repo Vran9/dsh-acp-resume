@@ -2322,7 +2322,7 @@ export function registerChatTools(
         ]),
         teamListTool(pool, roles, toolPrefix),
       ]
-  for (const definition of [start, chatSendTool(pool, toolPrefix, jobs, permissionResolverFor, roles), list, close, steer, stop, ...workflow,...(['1','drain'].includes(process.env.DSH_PLAN_ENABLED ?? '')?[asyncPlanTool()]:[])]) {
+  for (const definition of [start, chatSendTool(pool, toolPrefix, jobs, permissionResolverFor, roles), list, close, steer, stop, ...workflow, asyncPlanTool()]) {
     ctx.effect(() => tools.register(definition))
   }
 }

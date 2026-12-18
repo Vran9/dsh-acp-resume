@@ -97,7 +97,7 @@ function mountTools(env: Record<string, string>, toolPrefix = 'acp_chat_') {
 describe('chat tools', () => {
   it('registers the six tools under the prefix with the documented concurrency flags', () => {
     const { registry, disposers } = mountTools({}, 'kc_')
-    expect([...registry.tools.keys()].sort()).toEqual(['kc_close', 'kc_list', 'kc_send', 'kc_start', 'kc_steer', 'kc_stop'])
+    expect([...registry.tools.keys()].sort()).toEqual(['acp_plan', 'kc_close', 'kc_list', 'kc_send', 'kc_start', 'kc_steer', 'kc_stop'])
     expect(registry.tools.get('kc_send')?.isConcurrencySafe?.({ chatId: 'c', message: 'm' })).toBe(true)
     expect(registry.tools.get('kc_close')?.isConcurrencySafe?.({ chatId: 'c' })).toBe(false)
     expect(registry.tools.get('kc_stop')?.isConcurrencySafe?.({ chatId: 'c' })).toBe(false)
@@ -384,7 +384,7 @@ describe('apply (plugin wiring)', () => {
     cleanups.push(() => fiber.dispose())
     await until(() => stubTools(ctx).registered.has('acp_workflow'), 'tool registration')
     // D32: the team list follows the prefix (kc_ → kc_team_list), as backend status does.
-    expect([...stubTools(ctx).registered.keys()].sort()).toEqual(['acp_workflow', 'acp_workflow_call', 'acp_workflow_context', 'acp_workflow_resume', 'kc_backend_status', 'kc_close', 'kc_list', 'kc_send', 'kc_start', 'kc_steer', 'kc_stop', 'kc_team_list'])
+    expect([...stubTools(ctx).registered.keys()].sort()).toEqual(['acp_plan', 'acp_workflow', 'acp_workflow_call', 'acp_workflow_context', 'acp_workflow_resume', 'kc_backend_status', 'kc_close', 'kc_list', 'kc_send', 'kc_start', 'kc_steer', 'kc_stop', 'kc_team_list'])
   })
 
   it('registers exactly the pre-D27 tool surface with roles: false and workflow: false (D33)', async () => {
@@ -394,17 +394,17 @@ describe('apply (plugin wiring)', () => {
       const fiber = await ctx.plugin(acp, { command: process.execPath, args: [mockServer], registryPath, toolPrefix: 'kc_', ...extra })
       cleanups.push(() => fiber.dispose())
       await until(() => stubTools(ctx).registered.has('kc_send'), 'tool registration')
-      expect([...stubTools(ctx).registered.keys()].sort()).toEqual(['kc_backend_status', 'kc_close', 'kc_list', 'kc_send', 'kc_start', 'kc_steer', 'kc_stop'])
+      expect([...stubTools(ctx).registered.keys()].sort()).toEqual(['acp_plan', 'kc_backend_status', 'kc_close', 'kc_list', 'kc_send', 'kc_start', 'kc_steer', 'kc_stop'])
       expect(JSON.stringify(stubTools(ctx).registered.get('kc_send')?.parameters)).not.toContain('role')
     }
   })
 
   // D33: one row per switch combination: tools registered, whether send takes role, and the list's last line.
   const SURFACES = [
-    { config: {}, tools: ['kc_backend_status', 'kc_close', 'kc_list', 'kc_send', 'kc_start', 'kc_steer', 'kc_stop', 'kc_team_list'], role: true, lastLine: 'workspace roles: reviewer' },
-    { config: { roles: true, workflow: false }, tools: ['kc_backend_status', 'kc_close', 'kc_list', 'kc_send', 'kc_start', 'kc_steer', 'kc_stop', 'kc_team_list'], role: true, lastLine: 'workspace roles: reviewer' },
-    { config: { roles: true, workflow: true }, tools: ['acp_workflow', 'acp_workflow_call', 'acp_workflow_context', 'acp_workflow_resume', 'kc_backend_status', 'kc_close', 'kc_list', 'kc_send', 'kc_start', 'kc_steer', 'kc_stop', 'kc_team_list'], role: true, lastLine: 'workspace roles: reviewer; templates: solo' },
-    { config: { roles: false, workflow: false }, tools: ['kc_backend_status', 'kc_close', 'kc_list', 'kc_send', 'kc_start', 'kc_steer', 'kc_stop'], role: false, lastLine: 'no persistent chats' },
+    { config: {}, tools: ['acp_plan', 'kc_backend_status', 'kc_close', 'kc_list', 'kc_send', 'kc_start', 'kc_steer', 'kc_stop', 'kc_team_list'], role: true, lastLine: 'workspace roles: reviewer' },
+    { config: { roles: true, workflow: false }, tools: ['acp_plan', 'kc_backend_status', 'kc_close', 'kc_list', 'kc_send', 'kc_start', 'kc_steer', 'kc_stop', 'kc_team_list'], role: true, lastLine: 'workspace roles: reviewer' },
+    { config: { roles: true, workflow: true }, tools: ['acp_plan', 'acp_workflow', 'acp_workflow_call', 'acp_workflow_context', 'acp_workflow_resume', 'kc_backend_status', 'kc_close', 'kc_list', 'kc_send', 'kc_start', 'kc_steer', 'kc_stop', 'kc_team_list'], role: true, lastLine: 'workspace roles: reviewer; templates: solo' },
+    { config: { roles: false, workflow: false }, tools: ['acp_plan', 'kc_backend_status', 'kc_close', 'kc_list', 'kc_send', 'kc_start', 'kc_steer', 'kc_stop'], role: false, lastLine: 'no persistent chats' },
   ] as const
   for (const surface of SURFACES) {
     it(`registers the tool surface for ${JSON.stringify(surface.config)} (D33)`, async () => {
@@ -677,7 +677,7 @@ exec ${quote(process.execPath)} ${quote(mockServer)}
     const beforeCheck = new Map(tools)
     expect([...beforeCheck.keys()].sort()).toEqual([
       'acp_backend_status', 'acp_chat_close', 'acp_chat_list',
-      'acp_chat_send', 'acp_chat_start', 'acp_chat_steer', 'acp_chat_stop', 'acp_team_list', 'acp_workflow', 'acp_workflow_call', 'acp_workflow_context', 'acp_workflow_resume',
+      'acp_chat_send', 'acp_chat_start', 'acp_chat_steer', 'acp_chat_stop', 'acp_plan', 'acp_team_list', 'acp_workflow', 'acp_workflow_call', 'acp_workflow_context', 'acp_workflow_resume',
     ])
     await until(() => panel.backends().defaultBackend === 'codex' && !panel.backends().checking, 'automatic backend check', WAIT_MS)
     expect(panel.backends()).toMatchObject({ defaultBackend: 'codex', dispatchEnabled: true, checking: false })

@@ -7,10 +7,10 @@ const plan={api_version:'dsh.plan/v1',id:'example',version:1,mode:'fixed',inputs
 pipeline:{pattern:'combined_pipeline',stages:[{id:'work',kind:'member',agent:'writer',inputs:{source:'$input.source'},output:'text.v1'}]},result:'work.output'}
 const grants={writer:{family:'alpha',read_only:true}}
 const data={run_id:'run',session_id:'session',tenant:'tenant',subject:'person',status:'queued',input:{source:'abc'},engine:'temporal',report_version:2,orchestration:{capability:'async_decision_v1',plan,grants}}
-const env={DSH_EXECUTION_TENANT:'tenant',DSH_EXECUTION_CONTEXT_URL_TEMPLATE:'http://127.0.0.1/product-b/{tenant}/task/{run_id}'}
+const env={DSH_EXECUTION_TENANT:'tenant',DSH_EXECUTION_CONTEXT_URL_TEMPLATE:'http://127.0.0.1/product-b/{tenant}/task/{run_id}', DSH_EXECUTION_ROLES_URL:'http://127.0.0.1/roles', DSH_PLUGIN_TOKEN:'test-token'}
 const client={start:vi.fn(async()=>({workflowId:'workflow',temporalRunId:'temporal',existed:false})),query:vi.fn(),signal:vi.fn()}
 function product(extra={}){
- return vi.fn(async()=>new Response(JSON.stringify({code:0,data:{...data,...extra}})))
+ return vi.fn(async(url: string)=>new Response(JSON.stringify({code:0,data:url.endsWith('/roles') ? { roles: grants } : {...data,...extra}})))
 }
 test('portable product adapter starts and signals without any status query',async()=>{
  expect(asyncPlanTool().name).toBe('acp_plan')
@@ -40,13 +40,13 @@ test('dynamic chat registration uses configurable/default backend URL and preser
   const dynamicPlan = { ...plan, mode: 'dynamic' }
   const env2 = { ...env, DSH_EXECUTION_BASE_URL: 'http://127.0.0.1:9999', DSH_PLAN_ENABLED: '1', DSH_PLAN_GRANTS: JSON.stringify(grants) }
   const send = product({ run_id: undefined })
-  send.mockImplementation(async (url: string) => new Response(JSON.stringify({ code: 0, data: url.endsWith('/chat-plans') ? { run_id: 'reg-run' } : data })))
+  send.mockImplementation(async (url: string) => new Response(JSON.stringify({ code: 0, data: url.endsWith('/roles') ? { roles: grants } : url.endsWith('/chat-plans') ? { run_id: 'reg-run' } : data })))
   const result = await planRequest({ action: 'register', plan: dynamicPlan, messageId: 'msg-1', taskIndex: 2 }, 'session', env2, client, send)
   expect(result).toMatchObject({ status: 'registered', run_id: 'reg-run' })
   const call = send.mock.calls.at(-1) as any[]
   expect(call[0]).toBe('http://127.0.0.1:9999/api/v1/ad-dispatch/execution/chat-plans')
   expect(JSON.parse(call[1].body)).toMatchObject({ message_id: 'msg-1', task_index: 2 })
-  await expect(planRequest({ action: 'register', plan: dynamicPlan, messageId: 'msg-1', taskIndex: 0 }, 'session', { ...env2, DSH_PLAN_ENABLED: 'drain' }, client, send)).rejects.toThrow(/registration/)
+  await expect(planRequest({ action: 'register', plan: dynamicPlan, messageId: 'msg-1', taskIndex: 0 }, 'session', { ...env2, DSH_PLAN_ENABLED: 'drain' }, client, send)).resolves.toMatchObject({status:'registered'})
 })
 
 test('status returns fresh decision without approval proof and never exposes grants', async () => {
@@ -127,9 +127,9 @@ test('start passes frozen managed grant meta into manifest and rejects revoked o
     },
   }
   const startClient = { start: vi.fn(async () => ({ workflowId: 'wf', temporalRunId: 't', existed: false })), query: vi.fn(), signal: vi.fn() }
-  const startSend = vi.fn(async () => new Response(JSON.stringify({ code: 0, data: data2 }))) as any
-  const envStart = { ...env, DSH_EXECUTION_BASE_URL: 'http://127.0.0.1:9999' }
-  // No plugin token -> roles check is skipped and frozen snapshot is used for start.
+  const startSend = vi.fn(async (url: string) => new Response(JSON.stringify({ code: 0, data: url.endsWith('/roles') ? { roles: { managed_reviewer: { family: 'deepseek', read_only: true, isolated: true } } } : data2 }))) as any
+  const envStart = { ...env, DSH_EXECUTION_BASE_URL: 'http://127.0.0.1:9999', DSH_EXECUTION_ROLES_URL: 'http://127.0.0.1:9999/execution/roles' }
+  // Current catalog authorization is always checked before starting.
   const accepted = await planRequest({ action: 'start', runId: 'run' }, 'session', envStart, startClient as any, startSend) as any
   expect(accepted).toMatchObject({ status: 'accepted', run_id: 'run' })
   const started = startClient.start.mock.calls[0][0]
@@ -156,7 +156,7 @@ test('start passes frozen managed grant meta into manifest and rejects revoked o
       grants: { managed_reviewer: { family: 'deepseek', read_only: true, isolated: true, meta: { source: 'managed_agent', runtime_kind: 'managed_acp', agent_id: 'managed-reviewer' } } },
     },
   }
-  const brokenSend = vi.fn(async () => new Response(JSON.stringify({ code: 0, data: brokenData }))) as any
+  const brokenSend = vi.fn(async (url: string) => new Response(JSON.stringify({ code: 0, data: url.endsWith('/roles') ? { roles: { managed_reviewer: { family: 'deepseek', read_only: true, isolated: true } } } : brokenData }))) as any
   await expect(planRequest({ action: 'start', runId: 'run' }, 'session', envStart, startClient as any, brokenSend)).rejects.toThrow(/managed role grant incomplete/)
 })
 
@@ -190,7 +190,17 @@ test('stage job_id overrides default job capability_id while preserving custom c
   expect(custom.manifest.members[0].meta).toMatchObject({ job_id: 'review', capability_id: 'cap.review' })
 })
 
-test('discover falls back to env roles when derived roles endpoint is unavailable', async () => {
+test('built-in expert manifest retains the dedicated backend and selected authorized job', () => {
+  const builtinPlan = { ...plan, pipeline: { pattern: 'combined_pipeline', stages: [
+    { id: 'work', kind: 'member', agent: 'vuln_verifier', job_id: 'vuln_verify', inputs: { source: '$input.source' }, output: 'text.v1' },
+  ] } }
+  const meta = { source: 'builtin_agent', runtime_kind: 'builtin_acp', agent_id: 'vuln-verifier', backend: 'vuln-verifier',
+    job_id: 'poc_plan', job_names: { poc_plan: '生成 PoC 草案', vuln_verify: '静态审查 PoC' } }
+  const compiled = compilePlan(builtinPlan, { vuln_verifier: { family: 'builtin', read_only: true, isolated: false, meta } })
+  expect(compiled.manifest.members[0].meta).toMatchObject({ ...meta, job_id: 'vuln_verify' })
+})
+
+test('discover fails closed when roles endpoint is unavailable', async () => {
   const fallbackEnv = {
     DSH_EXECUTION_TENANT: 'tenant',
     DSH_EXECUTION_BASE_URL: 'http://127.0.0.1:9999',
@@ -198,7 +208,7 @@ test('discover falls back to env roles when derived roles endpoint is unavailabl
     DSH_PLAN_GRANTS: JSON.stringify(grants),
   }
   const send = vi.fn(async () => new Response('no', { status: 404 })) as any
-  expect(await planRequest({ action: 'discover' }, 'session', fallbackEnv, client, send)).toMatchObject({ roles: ['writer'] })
+  await expect(planRequest({ action: 'discover' }, 'session', fallbackEnv, client, send)).rejects.toThrow(/404/)
   const explicitEnv = { ...fallbackEnv, DSH_EXECUTION_ROLES_URL: 'http://127.0.0.1:9999/custom/roles' }
   await expect(planRequest({ action: 'discover' }, 'session', explicitEnv, client, send)).rejects.toThrow(/404/)
 })
