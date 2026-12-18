@@ -49,7 +49,7 @@ type Meta = Record<string, unknown>
 function workspace(): string {
   const root = tempDir('acp-resume-card-ws-')
   mkdirSync(join(root, '.agents', 'acp-teams'), { recursive: true })
-  writeFileSync(join(root, '.agents', 'acp-team.yml'), 'roles:\n  - name: reviewer\ntemplates:\n  - name: solo\n    params: [target]\n    steps:\n      - id: s\n        parallel: [reviewer]\n        prompt: "{target}"\n')
+  writeFileSync(join(root, '.agents', 'acp-team.yml'), 'roles:\n  - name: reviewer\ntemplates:\n  - name: solo\n    steps:\n      - id: s\n        parallel: [reviewer]\n        prompt: "{target}"\n')
   writeFileSync(join(root, '.agents', 'acp-teams', 'perf.yml'), 'name: 性能组\nroles:\n  - name: reviewer\n')
   return root
 }

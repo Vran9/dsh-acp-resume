@@ -1,0 +1,40 @@
+# 本地联调夹具：固定流程（原 docs/examples/dsh-orchestration/fixed.yaml）
+# 按固定版本执行，禁止模型替换模板或审批节点。
+api_version: dsh.plan/v1
+id: risk_report
+version: 3
+mode: fixed
+inputs: {scope: scope.v1, evidence: evidence.v1}
+limits: {max_calls: 12, max_rework: 1, max_depth: 1}
+pipeline:
+  pattern: combined_pipeline
+  stages:
+    - id: analyze
+      pattern: parallel_channels
+      agents: [intel, exposure]
+      inputs: {scope: $input.scope, evidence: $input.evidence}
+      join: all
+      output: findings.v1
+    - id: draft
+      pattern: builder_verifier
+      depends_on: [analyze]
+      builder: writer
+      verifier: independent_reviewer
+      inputs: {findings: analyze.output}
+      verifier_inputs: {candidate: $candidate, evidence: $input.evidence}
+      session: fresh
+      on_reject: request_decision
+      output: report.v1
+    - id: confirm
+      kind: gate
+      depends_on: [draft]
+      inputs: {report: draft.output}
+      require: human
+      output: approval.v1
+    - id: archive
+      kind: member
+      depends_on: [confirm, draft]
+      agent: mock_archiver
+      inputs: {report: draft.output, approval: confirm.output}
+      output: receipt.v1
+result: archive.output

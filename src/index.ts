@@ -29,7 +29,7 @@ import { isAbsolute } from 'node:path'
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
 import { acpConfigurationFailure, type AcpRunSpec, DEFAULT_DISPOSE_EOF_GRACE_MS, DEFAULT_DISPOSE_GRACE_MS, type PermissionPolicy, startAcpRun } from './run.js'
 import { AcpSessionPool, DEFAULT_BACKEND, type BackendSpec } from './pool.js'
-import { backendStatusTool, chatSendTool, chatStaticTools, chatUsageTool, chatWorkflowCallTool, chatWorkflowContextTool, chatWorkflowResumeTool, chatWorkflowTool, teamListName, teamListTool, type ChatJobsFace, type RoleSupport } from './tools.js'
+import { asyncPlanTool, backendStatusTool, chatSendTool, chatStaticTools, chatUsageTool, chatWorkflowCallTool, chatWorkflowContextTool, chatWorkflowResumeTool, chatWorkflowTool, teamListName, teamListTool, type ChatJobsFace, type RoleSupport } from './tools.js'
 import { UsageService } from './usage.js'
 import { registerTeamPrompt } from './team-prompt.js'
 import { AcpResumeInfoService, AcpResumePanelService } from './panel.js'
@@ -687,7 +687,7 @@ export function apply(ctx: Context, config: LiveConfig): void {
           if (unregister !== undefined && registeredJobs === jobs) return
           unregister?.()
           registeredJobs = jobs
-          const definitions = [chatSendTool(chatPool, resolved.toolPrefix, jobs, permissionResolverFor, roles, resolved.allowChatJobWait.get()),
+          const definitions = [...(['1','drain'].includes(process.env.DSH_PLAN_ENABLED ?? '')?[asyncPlanTool()]:[]),chatSendTool(chatPool, resolved.toolPrefix, jobs, permissionResolverFor, roles, resolved.allowChatJobWait.get()),
             ...(roles === undefined || !resolved.workflow.get()
               ? []
               : [

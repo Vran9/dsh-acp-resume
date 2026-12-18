@@ -25,6 +25,9 @@ export interface TemporalManifestMember {
 }
 
 export interface TemporalWorkflowInput {
+  capability?: string
+  planHash?: string
+  subject?: string
   tenant: string
   runId: string
   traceId?: string
@@ -59,6 +62,9 @@ export interface TemporalWorkflowStatus {
 }
 
 export interface TemporalControlSignal {
+  gateId?: string
+  cardId?: string
+  proof?: string
   decisionId: string
   action: 'pause' | 'resume' | 'cancel' | 'retry_now' | 'rerun' | 'request_rework'
   expectedGeneration: number
@@ -74,6 +80,7 @@ export interface TemporalStartResult {
 }
 
 export interface TemporalClientLike {
+  retryReport?(tenant:string, runId:string, eventId:string): Promise<void>
   start(input: TemporalWorkflowInput): Promise<TemporalStartResult>
   query(tenant: string, runId: string): Promise<TemporalWorkflowStatus>
   signal(tenant: string, runId: string, control: TemporalControlSignal): Promise<void>
@@ -367,7 +374,7 @@ interface ExecutionContextSnapshot {
   reportVersion?: number
 }
 
-function executionBackendOrigin(env: NodeJS.ProcessEnv): string | undefined {
+export function executionBackendOrigin(env: NodeJS.ProcessEnv): string | undefined {
   for (const key of ['DSH_EXECUTION_BASE_URL', 'DSH_EXECUTION_BACKEND_URL', 'EXECUTION_BACKEND_URL', 'AD_DISPATCH_BASE_URL']) {
     const direct = str(env[key])
     if (!direct) continue
@@ -381,7 +388,7 @@ function executionBackendOrigin(env: NodeJS.ProcessEnv): string | undefined {
   return undefined
 }
 
-function executionContextUrl(env: NodeJS.ProcessEnv, meta: TemporalRunMeta): string | undefined {
+export function executionContextUrl(env: NodeJS.ProcessEnv, meta: TemporalRunMeta): string | undefined {
   const template = str(env['DSH_EXECUTION_CONTEXT_URL_TEMPLATE'])
     || str(env['DSH_EXECUTION_CONTEXT_URL'])
     || str(env['DSH_EXECUTION_CONTEXT_PATH_TEMPLATE'])
@@ -395,7 +402,7 @@ function executionContextUrl(env: NodeJS.ProcessEnv, meta: TemporalRunMeta): str
   return `${origin}${rendered.startsWith('/') ? '' : '/'}${rendered}`
 }
 
-function executionBackendHeaders(env: NodeJS.ProcessEnv, tenant: string): Record<string, string> {
+export function executionBackendHeaders(env: NodeJS.ProcessEnv, tenant: string): Record<string, string> {
   const headers: Record<string, string> = { accept: 'application/json' }
   const token = str(env['DSH_EXECUTION_TOKEN'])
     || str(env['DSH_EXECUTION_BEARER_TOKEN'])
@@ -438,6 +445,7 @@ async function fetchAdExecutionContext(
         ? body
         : isRecord(body) && isRecord(body.data) ? body.data : undefined
     if (!isRecord(data)) return undefined
+    if (data.orchestration) throw new Error('execution backend returned run_id reserved for acp_plan')
     const limitsRaw = isRecord(data.limits) ? data.limits : undefined
     if (str(data.run_id) && str(data.run_id) !== meta.runId) {
       throw new Error(`execution backend returned run_id ${str(data.run_id)} for requested run ${meta.runId}`)
@@ -468,7 +476,25 @@ async function fetchAdExecutionContext(
 }
 
 /** Default Temporal SDK client, loaded lazily so the plugin has no eager native dependency. */
-class SdkTemporalClient implements TemporalClientLike {
+
+export function executionRolesUrl(env: NodeJS.ProcessEnv): string | undefined {
+  const configured = str(env['DSH_EXECUTION_ROLES_URL']) || str(env['DSH_ROLES_URL'])
+  if (configured) return configured
+  const path = str(env['DSH_EXECUTION_ROLES_PATH']) || '/api/v1/ad-dispatch/execution/roles'
+  if (/^https?:\/\//i.test(path)) return path
+  const origin = executionBackendOrigin(env)
+  if (!origin) return undefined
+  return `${origin}${path.startsWith('/') ? '' : '/'}${path}`
+}
+
+export function executionChatRegisterUrl(env: NodeJS.ProcessEnv): string | undefined {
+  const configured = str(env['DSH_CHAT_REGISTER_URL'])
+  if (configured) return configured
+  const origin = executionBackendOrigin(env)
+  return origin ? `${origin}/api/v1/ad-dispatch/execution/chat-plans` : undefined
+}
+
+export class SdkTemporalClient implements TemporalClientLike {
   private async withClient<T>(fn: (client: any, cfg: { tenant: string; taskQueue: string }) => Promise<T>, env: NodeJS.ProcessEnv): Promise<T> {
     const address = str(env['TEMPORAL_ADDRESS']) || '127.0.0.1:7233'
     const namespace = str(env['TEMPORAL_NAMESPACE']) || 'default'
@@ -500,8 +526,12 @@ class SdkTemporalClient implements TemporalClientLike {
       const handle = client.workflow.getHandle(workflowId)
       try {
         const description = await handle.describe()
+        if ((description.memo?.planHash || input.planHash) && description.memo?.planHash !== input.planHash) throw new Error('workflow snapshot mismatch')
+        const closed = /CANCEL|COMPLETE|FAIL|TERMINAT|TIMEOUT|CONTINUE/i.test(String(description.status ?? ''))
+        if (closed) throw new Error('workflow already terminal')
         return { workflowId, temporalRunId: description.runId, existed: true }
       } catch (error) {
+        if (error instanceof Error && error.message === 'workflow already terminal') throw error
         const name = error instanceof Error ? error.name : ''
         if (!name.includes('NotFound')) throw error
       }
@@ -509,6 +539,7 @@ class SdkTemporalClient implements TemporalClientLike {
         const started = await client.workflow.start('executionWorkflow', {
           workflowId,
           taskQueue: cfg.taskQueue,
+          ...(input.planHash ? { workflowIdReusePolicy: 'REJECT_DUPLICATE', memo: { planHash: input.planHash } } : {}),
           args: [input],
         })
         return { workflowId, temporalRunId: started.firstExecutionRunId, existed: false }
@@ -516,6 +547,9 @@ class SdkTemporalClient implements TemporalClientLike {
         const name = error instanceof Error ? error.name : ''
         if (!name.includes('AlreadyStarted') && !String(error).includes('already started')) throw error
         const description = await handle.describe()
+        if ((description.memo?.planHash || input.planHash) && description.memo?.planHash !== input.planHash) throw new Error('workflow snapshot mismatch')
+        const closed = /CANCEL|COMPLETE|FAIL|TERMINAT|TIMEOUT|CONTINUE/i.test(String(description.status ?? ''))
+        if (closed) throw new Error('workflow already terminal')
         return { workflowId, temporalRunId: description.runId, existed: true }
       }
     }, this.env)
@@ -526,6 +560,13 @@ class SdkTemporalClient implements TemporalClientLike {
       const tenant = tenantArg || configuredTenant(this.env)
       const handle = client.workflow.getHandle(stableTemporalWorkflowId(tenant, runId))
       return await handle.query('status') as TemporalWorkflowStatus
+    }, this.env)
+  }
+
+  async retryReport(tenant: string, runId: string, eventId: string): Promise<void> {
+    await this.withClient(async client => {
+      const handle = client.workflow.getHandle(stableTemporalWorkflowId(tenant, runId))
+      await handle.signal('retry_report:' + eventId, true)
     }, this.env)
   }
 

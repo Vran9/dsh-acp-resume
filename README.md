@@ -1,6 +1,6 @@
 # dsh-acp-resume
 
-**DeepSeek Harness（DSH）持久 ACP 会话池与多智能体编排插件**（当前版本 `1.9.2`）。
+**DeepSeek Harness（DSH）持久 ACP 会话池与多智能体编排插件**（当前版本 `1.10.0`）。
 
 本插件在完整保留官方一次性（one-shot）ACP 委派基线的同时，将外部 ACP 智能体接入能力升级为**可续聊持久会话池 + 声明式多角色工作流引擎 + 人工确认门控（Checkpoint 挂起/恢复）+ 生命周期事件总线（Webhook / Remote 流）**，作为 **AutoLoop → DSH → 多智能体编排** 体系中的核心执行与编排中枢。
 
@@ -34,7 +34,7 @@
    - 承载主智能体会话（`standard`、`workflow`、`ACP Dispatcher` 等预设）、工具运行时（`ctx.tools`）、后台任务队列（`ctx.jobs`）、多路复用网关（`/api/remote.mux`）与右侧栏可观测面板。
 3. **编排与会话插件层（`dsh-acp-resume`，本仓库核心）**
    - **纯机制、不耦合具体业务**：工作流与事件的业务字段通过 `meta` 原样透传，插件不解读具体业务语义。
-   - 向上暴露 11 个模型工具与 `acpResume/*` Remote RPC/Stream；向下管理多角色花名册、持久会话池、声明式工作流引擎、Checkpoint 持久化、全量输出存储和异步 Webhook 下发。
+   - 向上暴露 12 个模型工具与 `acpResume/*` Remote RPC/Stream；向下管理多角色花名册、持久会话池、声明式工作流引擎、Checkpoint 持久化、全量输出存储和异步 Webhook 下发。
 4. **ACP 子智能体执行层（本地 stdio / 远程容器 WS-stdio）**
    - **本地子进程（stdio）**：直接 `spawn` 本地 CLI（`kiro-cli acp`、`agy acp`、`codex`）或自定义启动脚本（如 `/opt/acp-agents/run-agent.sh <role>`）。
    - **远程容器网格（WS-stdio 透明桥接）**：DSH 侧无需改动本插件，仅将后端 `command` 指向轻量桥接代理（如 `acp-ws-proxy.mjs ws://<agent-svc>:9000/acp/<role>`），即可将每个角色或角色组独立部署到不同 Docker/K8s 容器中，完整复用会话保活、`session/load` 恢复与并发隔离语义。
@@ -183,9 +183,9 @@ sequenceDiagram
 dsh plugin --profile <name> add dsh-acp-resume
 
 # 方式 2：离线环境从预构建的 .tgz 包安装
-npm install -g --prefix /opt/dsh ./dsh-acp-resume-1.9.2.tgz
+npm install -g --prefix /opt/dsh ./dsh-acp-resume-1.10.0.tgz
 # 或安装到 profile
-dsh plugin --profile <name> add ./dsh-acp-resume-1.9.2.tgz
+dsh plugin --profile <name> add ./dsh-acp-resume-1.10.0.tgz
 ```
 
 > ⚠️ **不要直接从 Git 地址安装源码仓库。** 仓库不含预编译 `lib/` 产物，离线部署请使用 `pnpm build && npm pack` 生成的 `.tgz` 包。
@@ -451,7 +451,7 @@ templates:
 
 ## 五、接口与存储参考
 
-### 1. 模型工具清单（11 个）
+### 1. 模型工具清单（12 个）
 
 | 工具名 | 注册条件 | 职责说明 |
 | --- | --- | --- |
@@ -466,6 +466,7 @@ templates:
 | `acp_team_list` | `roles: true` | 只读查看当前工作区团队角色分工及在本会话花名册中的状态 |
 | `acp_workflow` | `roles: true` 且 `workflow: true` | 按模板名、参数与可选 `meta` 执行多角色编排工作流；命中门控时返回 `suspended` |
 | `acp_workflow_resume` | `roles: true` 且 `workflow: true` | 恢复处于 `suspended` 的工作流，支持 `action`（`approve`/`reject`/`rerun`）、`choice`、`text`、`cardId` |
+| `acp_plan` | `DSH_PLAN_ENABLED=1` 或 `drain` | 异步计划工具：`discover` / `preview` / `register` / `start` / `status` / `retry_report` / `resume` / `request_rework` / `cancel` / `pause`；校验冻结的 `dsh.plan/v1` 运行、角色授权与人工审批凭据，执行由 Temporal 持久化 |
 
 ### 2. DSH Remote RPC / Stream（`acpResume/*`）
 

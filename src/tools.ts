@@ -2280,6 +2280,25 @@ export function chatUsageTool(usage: UsageService): ToolDefinitionOf {
  * @param roles - workspace role access (D27): adds `role` parameters and the `acp_workflow` tool; absent keeps the pre-D27 definitions.
  * @param permissionResolverFor - binds one call's user-confirmation bridge for `permission: ask` backends.
  */
+export function asyncPlanTool():ToolDefinitionOf {
+  return defineTool({
+    name:'acp_plan',
+    description:'Discover roles, preview dsh.plan/v1, register dynamic chat work, or start the trusted frozen plan by runId. accepted and submitted are asynchronous receipts only. Use status on explicit request. Only human card answers can approve.',
+    parameters:{
+      action:{type:'string',required:true,enum:['discover','preview','register','start','status','retry_report','resume','request_rework','cancel','pause']},
+      runId:{type:'string'},plan:{type:'string'},messageId:{type:'string'},taskIndex:{type:'number'},gateId:{type:'string'},decisionId:{type:'string'},
+      expectedGeneration:{type:'number'},targetMemberId:{type:'string'},reason:{type:'string'},answer:{type:'string'},
+    },
+    output:PLAIN_TEXT_OUTPUT,
+    isConcurrencySafe:()=>false,
+    async execute(args,exec){
+      exec.signal.throwIfAborted()
+      const {planRequest}=await import('./async-plan.js')
+      return {text:JSON.stringify(await planRequest(args,exec.agent?.id ?? ''))}
+    },
+  })
+}
+
 export function registerChatTools(
   ctx: Context,
   tools: ToolsRegistryFace,
@@ -2303,7 +2322,7 @@ export function registerChatTools(
         ]),
         teamListTool(pool, roles, toolPrefix),
       ]
-  for (const definition of [start, chatSendTool(pool, toolPrefix, jobs, permissionResolverFor, roles), list, close, steer, stop, ...workflow]) {
+  for (const definition of [start, chatSendTool(pool, toolPrefix, jobs, permissionResolverFor, roles), list, close, steer, stop, ...workflow,...(['1','drain'].includes(process.env.DSH_PLAN_ENABLED ?? '')?[asyncPlanTool()]:[])]) {
     ctx.effect(() => tools.register(definition))
   }
 }
