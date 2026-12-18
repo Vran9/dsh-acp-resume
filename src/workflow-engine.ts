@@ -326,7 +326,14 @@ export async function runWorkflow(
   const answers: Record<string, string> = { ...(checkpoint?.answers ?? {}), ...(options.answers ?? {}) }
   const attempts: Record<string, number> = { ...(options.attempts ?? {}) }
   const rework = checkpoint?.rework
-  const startedAt = checkpoint?.startedAt ?? now()
+  // maxDurationMs measures active execution only. Time spent suspended at an
+  // ask/selection/blocked boundary is excluded by shifting the active start
+  // forward by the wait duration; legacy checkpoints fall back to the ask's
+  // creation time when pausedAt is absent.
+  const enteredAt = now()
+  const pausedAt = checkpoint?.pausedAt ?? checkpoint?.pendingAsk?.createdAt
+  const pausedMs = pausedAt === undefined || checkpoint === undefined ? 0 : Math.max(0, enteredAt - pausedAt)
+  const startedAt = checkpoint === undefined ? enteredAt : (checkpoint.startedAt ?? enteredAt) + pausedMs
   const runMeta = { ...(template.meta ?? {}), ...(options.meta ?? {}) }
   const exposeRunId = options.runId !== undefined
   const inputs: readonly ContextInput[] = [...(checkpoint?.inputs ?? options.inputs ?? [])]
@@ -381,7 +388,7 @@ export async function runWorkflow(
           pendingSelection: { decisionId, stepId: step.id, candidates },
           answers,
           inputs: [...inputs], artifacts: [...artifacts], decisions: [...decisions],
-          startedAt, updatedAt: now(),
+          startedAt, pausedAt: now(), updatedAt: now(),
           ...(rework === undefined ? {} : { rework }),
           ...(Object.keys(attempts).length === 0 ? {} : { attempts }),
           counters: savedCounters(), limits,
@@ -534,6 +541,7 @@ export async function runWorkflow(
         artifacts: [...artifacts],
         decisions: [...decisions],
         startedAt,
+        pausedAt: now(),
         updatedAt: now(),
         ...(reworkCleared || rework === undefined ? {} : { rework }),
         ...(Object.keys(attempts).length === 0 ? {} : { attempts }),
@@ -589,6 +597,7 @@ export async function runWorkflow(
         artifacts: savedArtifacts,
         decisions: [...decisions],
         startedAt,
+        pausedAt: now(),
         updatedAt: now(),
         ...(reworkCleared || rework === undefined ? {} : { rework }),
         ...(Object.keys(attempts).length === 0 ? {} : { attempts }),

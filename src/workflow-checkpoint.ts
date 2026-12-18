@@ -131,6 +131,8 @@ export interface WorkflowCheckpoint {
   readonly decisions?: readonly ContextDecision[]
   readonly startedAt: number
   readonly updatedAt: number
+  /** Wall-clock time when the run suspended awaiting external input. Wait time is excluded from maxDurationMs. */
+  readonly pausedAt?: number
   /** Present while a rework is active; cleared once the target step re-completes. */
   readonly rework?: WorkflowRework
   /** How many times each step has been reworked, keyed by step id. */
@@ -322,6 +324,7 @@ function parse(raw: string): WorkflowCheckpoint | undefined {
       typeof record['answers'] !== 'object' ||
       record['answers'] === null
     ) return undefined
+    if (record['pausedAt'] !== undefined && (typeof record['pausedAt'] !== 'number' || !Number.isFinite(record['pausedAt']) || record['pausedAt'] < 0)) return undefined
     if (record['nextStepId'] !== undefined && typeof record['nextStepId'] !== 'string') return undefined
     if (record['revision'] !== undefined && (typeof record['revision'] !== 'number' || !Number.isSafeInteger(record['revision']) || record['revision'] < 1)) return undefined
     if (record['plan'] !== undefined) {
