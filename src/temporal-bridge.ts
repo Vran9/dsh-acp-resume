@@ -494,6 +494,31 @@ export function executionChatRegisterUrl(env: NodeJS.ProcessEnv): string | undef
   return origin ? `${origin}/api/v1/ad-dispatch/execution/chat-plans` : undefined
 }
 
+function executionAdUrl(env: NodeJS.ProcessEnv, keys: string[], path: string): string | undefined {
+  for (const key of keys) {
+    const configured = str(env[key])
+    if (configured) return configured
+  }
+  const origin = executionBackendOrigin(env)
+  return origin ? `${origin}${path}` : undefined
+}
+
+export function executionChatContextUrl(env: NodeJS.ProcessEnv): string | undefined {
+  return executionAdUrl(env, ['DSH_EXECUTION_CHAT_CONTEXT_URL'], '/api/v1/ad-dispatch/execution/chat-context')
+}
+
+export function executionAgentConnectionUrl(env: NodeJS.ProcessEnv): string | undefined {
+  return executionAdUrl(env, ['DSH_EXECUTION_AGENT_CONNECTION_URL'], '/api/v1/ad-dispatch/execution/agent-connection')
+}
+
+export function executionWorkflowsUrl(env: NodeJS.ProcessEnv): string | undefined {
+  return executionAdUrl(env, ['DSH_EXECUTION_WORKFLOWS_URL'], '/api/v1/ad-dispatch/execution/workflows')
+}
+
+export function executionChatWorkflowsUrl(env: NodeJS.ProcessEnv): string | undefined {
+  return executionAdUrl(env, ['DSH_EXECUTION_CHAT_WORKFLOWS_URL', 'DSH_CHAT_WORKFLOW_REGISTER_URL'], '/api/v1/ad-dispatch/execution/chat-workflows')
+}
+
 export class SdkTemporalClient implements TemporalClientLike {
   private async withClient<T>(fn: (client: any, cfg: { tenant: string; taskQueue: string }) => Promise<T>, env: NodeJS.ProcessEnv): Promise<T> {
     const address = str(env['TEMPORAL_ADDRESS']) || '127.0.0.1:7233'

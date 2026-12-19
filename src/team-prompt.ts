@@ -19,3 +19,23 @@ export function registerTeamPrompt(ctx: Context, teamName: string): void {
     },
   })
 }
+
+/** Unified AD agent catalog guidance for normal chat presets. */
+export const AGENT_CATALOG_INSTRUCTIONS = '智能体与能力目录以 AD 为唯一权威来源，不要依赖本地 YAML。需要专家协作前先调用 agent_discover 查看专家、工作项与支持模式：'
+  + '轻量咨询、方案讨论、连续追问或专家调试用 agent_chat（ACP 直连，可复用返回的 chat_id 续聊）；'
+  + '单专家正式任务、长任务或需要审批/恢复/产物账本时用 agent_delegate（自动登记并进入 Temporal，返回 run_id）；'
+  + '多专家编排用 agent_plan（dsh.plan/v1，可先用 agent_plan action=discover/preview）；'
+  + '已发布固定流程用 agent_workflow；查询运行状态用 agent_status。'
+  + 'messageId 与 taskIndex 由插件自动绑定当前消息，不要自行填写或把会话 ID 当 messageId。'
+  + '不要绕过上述入口直接调用旧 acp_chat_* 工具派发任务，也不要在 agent_delegate/agent_plan 失败时降级到旧直连通道。'
+
+export function registerAgentCatalogPrompt(ctx: Context): void {
+  ctx.systemPrompt.section({
+    name: 'acp-resume:agent-catalog',
+    order: ctx.systemPrompt.getSectionOrder('DEPLOYMENT_PERSONA_PREFIX') + 2,
+    text: ({ agent, scope, toolSet }) => {
+      if (!agent || !ctx.tools.get('agent_discover', scope, toolSet)) return ''
+      return AGENT_CATALOG_INSTRUCTIONS
+    },
+  })
+}

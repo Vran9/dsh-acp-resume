@@ -466,7 +466,13 @@ templates:
 | `acp_team_list` | `roles: true` | 只读查看当前工作区团队角色分工及在本会话花名册中的状态 |
 | `acp_workflow` | `roles: true` 且 `workflow: true` | 按模板名、参数与可选 `meta` 执行多角色编排工作流；命中门控时返回 `suspended` |
 | `acp_workflow_resume` | `roles: true` 且 `workflow: true` | 恢复处于 `suspended` 的工作流，支持 `action`（`approve`/`reject`/`rerun`）、`choice`、`text`、`cardId` |
-| `acp_plan` | `DSH_PLAN_ENABLED=1` 或 `drain` | 异步计划工具：`discover` / `preview` / `register` / `start` / `status` / `retry_report` / `resume` / `request_rework` / `cancel` / `pause`；校验冻结的 `dsh.plan/v1` 运行、角色授权与人工审批凭据，执行由 Temporal 持久化 |
+| `acp_plan` | 始终注册（兼容控制入口） | 异步计划工具：`discover` / `preview` / `register` / `start` / `status` / `retry_report` / `resume` / `request_rework` / `cancel` / `pause`；校验冻结的 `dsh.plan/v1` 运行、角色授权与人工审批凭据，执行由 Temporal 持久化；`register` 缺省时自动读取当前聊天消息上下文 |
+| `agent_discover` | `agentCatalog: true` | 查询 AD 统一智能体能力目录（专家、工作项、适用场景、`supported_modes`），不含端点 |
+| `agent_chat` | `agentCatalog: true` | 通过 AD 动态解析连接并 ACP 直连内置专家，返回 `chat_id` 支持连续追问；不走 Temporal |
+| `agent_delegate` | `agentCatalog: true` | 单专家正式任务：自动生成单步骤 `dsh.plan/v1`，自动绑定当前消息登记并启动 Temporal，返回 `run_id`；失败不降级旧通道 |
+| `agent_plan` | `agentCatalog: true` | 多专家动态计划（与 `acp_plan` 同源）；`register` 自动绑定当前消息 `message_id/task_index` |
+| `agent_workflow` | `agentCatalog: true` | 发现（`action=discover`）并启动 AD 已发布固定流程（`action=start`），绑定当前聊天消息进入 Temporal |
+| `agent_status` | `agentCatalog: true` | 查询运行状态与已脱敏 waiting decision，不返回 proof/授权 |
 
 ### 2. DSH Remote RPC / Stream（`acpResume/*`）
 
@@ -529,6 +535,9 @@ templates:
 | `toolPrefix` | `'acp_chat_'` | 否 | 六个会话工具前缀；`acp_backend_status` / `acp_team_list` 派生时去掉末尾 `chat_`。 |
 | `enableChatTools` | `true` | 否 | 是否注册持久会话工具、池与侧栏业务数据；关闭后仍保留一次性 provider。 |
 | `allowChatJobWait` | `false` | **是** | 是否放行对运行中 `acp-chat` 任务的 `job_output wait:true`（`wait_agent` 始终放行）。 |
+| `agentCatalog` | `false` | **是** | 启用 AD 统一目录驱动的 `agent_*` 工具；开启后默认隐藏旧直连 ACP 工具。 |
+| `legacyChatTools` | 未设 | 否 | 显式保留旧直连工具；未设时 `agentCatalog: true` 下为 false，否则为 true。 |
+| `agentCatalogCommand` | 未设 | 否 | 动态发现 ACP 端点时启动的代理命令（默认复用顶层 `command`，156 为 `/usr/local/bin/acp-ws-proxy`）。 |
 | `roles` | `true` | **是** | 开启工作区角色派工、按主会话隔离的花名册与 `acp_team_list`。 |
 | `workflow` | `false` | **是** | 开启模板工作流工具 `acp_workflow`（须同时 `roles: true`，否则加载报错）。 |
 | `backendDefaults` | `{}` | **是** | 按后端 ID 覆盖缺省 `{ model?, effort? }`，优先于静态配置；新建与下次重连生效，清除即回落。 |

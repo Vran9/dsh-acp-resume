@@ -1,4 +1,5 @@
 import { compilePlan, digest, patterns } from './plan.js'
+import { requireChatContext } from './agent-catalog.js'
 import { SdkTemporalClient, executionBackendHeaders, executionChatRegisterUrl, executionContextUrl, executionRolesUrl, type TemporalClientLike, type TemporalControlSignal } from './temporal-bridge.js'
 
 interface Request {
@@ -53,16 +54,23 @@ export interface CatalogJob {
   name: string
   description?: string
   required_inputs: string[]
+  optional_inputs?: string[]
   outputs: string[]
   skills: string[]
   tools: string[]
   read_only: boolean
+  input_schema?: Record<string, unknown>
+  output_schema?: Record<string, unknown>
+  capability_id?: string
+  schema_version?: number
 }
 export interface CatalogItem {
   role: string
   agent_id: string
   name: string
   description?: string
+  runtime_kind?: string
+  supported_modes?: string[]
   use_when: string[]
   avoid_when: string[]
   jobs: CatalogJob[]
@@ -94,15 +102,22 @@ function normalizeCatalog(data: any): { catalog: CatalogItem[]; revision: string
         name: String(job.name ?? jobId),
         description: typeof job.description === 'string' ? job.description : undefined,
         required_inputs: Array.isArray(job.required_inputs) ? job.required_inputs.map(String) : [],
+        optional_inputs: Array.isArray(job.optional_inputs) ? job.optional_inputs.map(String) : [],
         outputs: Array.isArray(job.outputs) ? job.outputs.map(String) : [],
         skills: Array.isArray(job.skills) ? job.skills.map(String) : [],
         tools: Array.isArray(job.tools) ? job.tools.map(String) : [],
         read_only: job.read_only !== false,
+        input_schema: job.input_schema && typeof job.input_schema === 'object' && !Array.isArray(job.input_schema) ? job.input_schema : undefined,
+        output_schema: job.output_schema && typeof job.output_schema === 'object' && !Array.isArray(job.output_schema) ? job.output_schema : undefined,
+        capability_id: typeof job.capability_id === 'string' ? job.capability_id : undefined,
+        schema_version: Number.isFinite(Number(job.schema_version)) ? Number(job.schema_version) : undefined,
       })
     }
     catalog.push({
       role, agent_id: agentId, name: String(item.name ?? agentId),
       description: typeof item.description === 'string' ? item.description : undefined,
+      runtime_kind: typeof item.runtime_kind === 'string' ? item.runtime_kind : undefined,
+      supported_modes: Array.isArray(item.supported_modes) ? item.supported_modes.map(String) : undefined,
       use_when: Array.isArray(item.use_when) ? item.use_when.map(String) : [],
       avoid_when: Array.isArray(item.avoid_when) ? item.avoid_when.map(String) : [],
       jobs, available: item.available !== false,
@@ -214,12 +229,16 @@ export async function planRequest(req: Request, session:string, env=process.env,
   if (req.action==='discover') {
     const discovery = await resolveRoleDiscovery(env, headers, send)
     const catalog = discovery.catalog.map(item => ({
-      role: item.role, name: item.name, description: item.description,
+      role: item.role, agent_id: item.agent_id, name: item.name, description: item.description,
+      runtime_kind: item.runtime_kind, supported_modes: item.supported_modes,
       use_when: item.use_when, avoid_when: item.avoid_when,
+      available: item.available, unavailable_reasons: item.unavailable_reasons,
       jobs: item.jobs.map(job => ({
-        job_id: job.job_id, job_revision: job.job_revision, name: job.name,
-        required_inputs: job.required_inputs, outputs: job.outputs,
+        job_id: job.job_id, job_revision: job.job_revision, name: job.name, description: job.description,
+        required_inputs: job.required_inputs, optional_inputs: job.optional_inputs, outputs: job.outputs,
         skills: job.skills, tools: job.tools, read_only: job.read_only,
+        input_schema: job.input_schema, output_schema: job.output_schema,
+        capability_id: job.capability_id, schema_version: job.schema_version,
       })),
     }))
     return {patterns,api_version:'dsh.plan/v1',roles:Object.keys(discovery.roles).sort(),catalog,catalog_revision:discovery.catalogRevision}
@@ -230,9 +249,17 @@ export async function planRequest(req: Request, session:string, env=process.env,
     validateCatalogSelection(compiled.plan, discovery.catalog)
     if(req.action==='preview') return {hash:compiled.planHash,calls:compiled.calls,members:compiled.manifest.members.map(({member_id,depends_on,role})=>({member_id,depends_on,role})),catalog_revision:discovery.catalogRevision}
     const registerUrl=executionChatRegisterUrl(env)
-    if(compiled.plan.mode!=='dynamic' || !req.messageId || !registerUrl || !Number.isSafeInteger(req.taskIndex) || (req.taskIndex ?? -1)<0) throw new Error('invalid chat registration')
-    const registered=await request(registerUrl,{plan:compiled.plan,message_id:req.messageId,task_index:req.taskIndex})
-    return {status:'registered',run_id:registered.run_id,duplicate:registered.duplicate===true,catalog_revision:discovery.catalogRevision}
+    if (!registerUrl) throw new Error('invalid chat registration')
+    let messageId = req.messageId
+    let taskIndex = req.taskIndex
+    if (!messageId || taskIndex === undefined || !Number.isSafeInteger(taskIndex) || (taskIndex ?? -1) < 0) {
+      const context = await requireChatContext(session, env, send)
+      messageId = context.message_id
+      if (taskIndex === undefined || !Number.isSafeInteger(taskIndex) || taskIndex < 0) taskIndex = context.next_task_index
+    }
+    if(compiled.plan.mode!=='dynamic' || !messageId || !Number.isSafeInteger(taskIndex) || taskIndex<0) throw new Error('invalid chat registration')
+    const registered=await request(registerUrl,{plan:compiled.plan,message_id:messageId,task_index:taskIndex})
+    return {status:'registered',run_id:registered.run_id,duplicate:registered.duplicate===true,message_id:messageId,task_index:taskIndex,catalog_revision:discovery.catalogRevision}
   }
   const runId=req.runId
   if(!runId) throw new Error('runId required')

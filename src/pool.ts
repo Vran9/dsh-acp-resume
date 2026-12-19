@@ -640,7 +640,7 @@ export class AcpSessionPool {
    * discards it.
    */
   private readonly starting = new Map<string, OpenWindow>()
-  private readonly backends: ReadonlyMap<string, BackendSpec>
+  private readonly backends: Map<string, BackendSpec>
   private readonly registry: ChatRegistry
   private readonly roster: Roster
   /** Role provisioning in progress, keyed by owner and role: the D27 single-flight claim. */
@@ -674,6 +674,22 @@ export class AcpSessionPool {
     this.roster = new Roster(this.registry)
     this.turnLog = new TurnLog(join(dirname(opts.registryPath), 'turns'), opts.onWarn)
     this.workflowLog = new WorkflowLog(join(dirname(opts.registryPath), 'workflows'), opts.onWarn)
+  }
+
+  /** Register or replace a runtime-discovered backend (AD agent connection). */
+  registerBackend(spec: BackendSpec): void {
+    this.assertLive()
+    this.backends.set(spec.name, spec)
+  }
+
+  /** Whether a backend name is currently known to the pool. */
+  hasBackend(name: string): boolean {
+    return this.backends.has(name)
+  }
+
+  /** Current backend specification by name (for panel/connection diagnostics). */
+  getBackend(name: string): BackendSpec | undefined {
+    return this.backends.get(name)
   }
 
   /** Registry rows (durable chats, live or released). */
