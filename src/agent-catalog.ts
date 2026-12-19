@@ -124,7 +124,7 @@ async function requestData(url: string, init: RequestInit, send: typeof fetch, l
   const response = await send(url, { ...init, signal: AbortSignal.timeout(10000), redirect: 'error' })
   if (!response.ok) throw new Error(`${label} HTTP ${response.status}`)
   const reply = await response.json() as any
-  if (reply?.code !== 0 || !reply.data) throw new Error(`${label} rejected request`)
+  if (reply?.code !== 0 || !reply.data) throw new Error(`${label} rejected request: ${reply?.msg || reply?.message || ('code ' + reply?.code)}`)
   return reply.data
 }
 

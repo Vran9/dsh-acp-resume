@@ -223,7 +223,7 @@ export async function planRequest(req: Request, session:string, env=process.env,
     const response=await send(url,{method:body?'POST':'GET',headers,body:body?JSON.stringify(body):undefined,signal:AbortSignal.timeout(10000),redirect:'error'})
     if(!response.ok) throw new Error('execution service HTTP '+response.status)
     const reply=await response.json() as any
-    if(reply.code!==0 || !reply.data) throw new Error('execution service rejected request')
+    if(reply.code!==0 || !reply.data) throw new Error(String(reply.msg || reply.message || ('execution service rejected request (code ' + reply.code + ')')))
     return reply.data
   }
   if (req.action==='discover') {

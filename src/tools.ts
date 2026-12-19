@@ -2294,7 +2294,10 @@ export function asyncPlanTool():ToolDefinitionOf {
     async execute(args,exec){
       exec.signal.throwIfAborted()
       const {planRequest}=await import('./async-plan.js')
-      return {text:JSON.stringify(await planRequest(args,exec.agent?.id ?? ''))}
+      const request = args.action === 'register'
+        ? { ...args, messageId: undefined, taskIndex: undefined }
+        : args
+      return {text:JSON.stringify(await planRequest(request,exec.agent?.id ?? ''))}
     },
   })
 }
