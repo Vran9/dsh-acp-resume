@@ -59,10 +59,19 @@ export function compilePlan(source: unknown, grants: Grants) {
       const stageJobId = typeof s.job_id === 'string' ? s.job_id.trim() : ''
       const stageMeta: Record<string, unknown> = { ...grantMeta, ...(stageJobId ? { job_id: stageJobId } : {}) }
       // A role grant carries the default (first) job's capability_id. When a
-      // stage selects another managed job and the grant's capability mirrors
-      // its default job_id, follow the stage job so runtime contract checks see
-      // the matching capability instead of the stale default job capability.
-      if (stageJobId && stageMeta.capability_id === grantMeta.job_id) stageMeta.capability_id = stageJobId
+      // stage selects another managed job, follow the per-job declaration from
+      // the frozen job list so runtime contract checks see the matching
+      // revision/capability instead of the stale default job values.
+      if (stageJobId) {
+        const jobList = Array.isArray((grantMeta as any).job_list) ? ((grantMeta as any).job_list as Array<Record<string, unknown>>) : []
+        const selectedJob = jobList.find(job => String(job?.job_id ?? '') === stageJobId)
+        if (selectedJob) {
+          if (selectedJob.job_revision !== undefined) stageMeta.job_revision = selectedJob.job_revision
+          if (selectedJob.capability_id !== undefined) stageMeta.capability_id = selectedJob.capability_id
+          if (selectedJob.schema_version !== undefined) stageMeta.schema_version = selectedJob.schema_version
+        }
+        if (stageMeta.capability_id === grantMeta.job_id) stageMeta.capability_id = stageJobId
+      }
       members.push({member_id:key, step_key:key, role:role || 'plan_internal', depends_on:needs,
         parallel_group:id, meta:{...stageMeta, plan_op:op, bindings, output_schema:s.output, ...options}})
     }

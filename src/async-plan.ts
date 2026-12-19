@@ -47,11 +47,76 @@ function normalizeRoleGrants(data: any): RoleGrants | undefined {
   return out
 }
 
-async function resolveRoleGrants(
+export interface CatalogJob {
+  job_id: string
+  job_revision: number
+  name: string
+  description?: string
+  required_inputs: string[]
+  outputs: string[]
+  skills: string[]
+  tools: string[]
+  read_only: boolean
+}
+export interface CatalogItem {
+  role: string
+  agent_id: string
+  name: string
+  description?: string
+  use_when: string[]
+  avoid_when: string[]
+  jobs: CatalogJob[]
+  available: boolean
+  unavailable_reasons?: string[]
+}
+export interface RoleDiscovery {
+  roles: RoleGrants
+  catalog: CatalogItem[]
+  catalogRevision: string
+}
+
+function normalizeCatalog(data: any): { catalog: CatalogItem[]; revision: string } {
+  const raw = Array.isArray(data?.catalog) ? data.catalog : []
+  const catalog: CatalogItem[] = []
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue
+    const role = String(item.role ?? '').trim()
+    const agentId = String(item.agent_id ?? '').trim()
+    if (!role || !agentId) continue
+    const jobs: CatalogJob[] = []
+    for (const job of Array.isArray(item.jobs) ? item.jobs : []) {
+      if (!job || typeof job !== 'object') continue
+      const jobId = String(job.job_id ?? '').trim()
+      if (!jobId) continue
+      jobs.push({
+        job_id: jobId,
+        job_revision: Number.isSafeInteger(Number(job.job_revision)) ? Number(job.job_revision) : 1,
+        name: String(job.name ?? jobId),
+        description: typeof job.description === 'string' ? job.description : undefined,
+        required_inputs: Array.isArray(job.required_inputs) ? job.required_inputs.map(String) : [],
+        outputs: Array.isArray(job.outputs) ? job.outputs.map(String) : [],
+        skills: Array.isArray(job.skills) ? job.skills.map(String) : [],
+        tools: Array.isArray(job.tools) ? job.tools.map(String) : [],
+        read_only: job.read_only !== false,
+      })
+    }
+    catalog.push({
+      role, agent_id: agentId, name: String(item.name ?? agentId),
+      description: typeof item.description === 'string' ? item.description : undefined,
+      use_when: Array.isArray(item.use_when) ? item.use_when.map(String) : [],
+      avoid_when: Array.isArray(item.avoid_when) ? item.avoid_when.map(String) : [],
+      jobs, available: item.available !== false,
+      unavailable_reasons: Array.isArray(item.unavailable_reasons) ? item.unavailable_reasons.map(String) : undefined,
+    })
+  }
+  return { catalog, revision: String(data?.catalog_revision ?? '') }
+}
+
+async function resolveRoleDiscovery(
   env: NodeJS.ProcessEnv,
   headers: Record<string, string>,
   send: typeof fetch,
-): Promise<RoleGrants> {
+): Promise<RoleDiscovery> {
   const url = executionRolesUrl(env)
   if (!url || !env.DSH_PLUGIN_TOKEN) throw new Error('execution roles endpoint unavailable')
   const response = await send(url, { method: 'GET', headers, signal: AbortSignal.timeout(10000), redirect: 'error' })
@@ -60,7 +125,57 @@ async function resolveRoleGrants(
   if (reply?.code !== 0 || !reply.data) throw new Error('execution roles rejected request')
   const remote = normalizeRoleGrants(reply.data)
   if (!remote) throw new Error('execution roles response missing roles')
-  return remote
+  const { catalog, revision } = normalizeCatalog(reply.data)
+  return { roles: remote, catalog, catalogRevision: revision }
+}
+
+async function resolveRoleGrants(
+  env: NodeJS.ProcessEnv,
+  headers: Record<string, string>,
+  send: typeof fetch,
+): Promise<RoleGrants> {
+  return (await resolveRoleDiscovery(env, headers, send)).roles
+}
+
+function stageRoles(stage: Record<string, any>): string[] {
+  const kind = String(stage.kind ?? stage.pattern ?? '')
+  if (kind === 'member' || kind === 'best_of_n') return typeof stage.agent === 'string' ? [stage.agent] : []
+  if (kind === 'builder_verifier') return [stage.builder, stage.verifier].filter((v: unknown) => typeof v === 'string')
+  if (kind === 'council_of_models') return Array.isArray(stage.agents) ? stage.agents.map(String) : []
+  if (kind === 'planning_slot') return Array.isArray(stage.allowed_agents) ? stage.allowed_agents.map(String) : []
+  return []
+}
+
+function validateCatalogSelection(plan: Record<string, any>, catalog: CatalogItem[]): void {
+  if (!catalog.length) return
+  const byRole = new Map(catalog.map(item => [item.role, item]))
+  for (const stage of Array.isArray(plan?.pipeline?.stages) ? plan.pipeline.stages : []) {
+    if (!stage || typeof stage !== 'object') continue
+    const kind = String(stage.kind ?? stage.pattern ?? '')
+    for (const role of stageRoles(stage)) {
+      const item = byRole.get(role)
+      if (!item) throw new Error('role missing from catalog: ' + role)
+      if (!item.available) throw new Error('role unavailable: ' + role + (item.unavailable_reasons?.length ? ' (' + item.unavailable_reasons.join('; ') + ')' : ''))
+      if (!item.jobs.length) throw new Error('role has no published work: ' + role)
+      if (kind === 'planning_slot') continue
+      const stageJob = typeof stage.job_id === 'string' ? stage.job_id.trim() : ''
+      let job: CatalogJob | undefined
+      if (stageJob) {
+        job = item.jobs.find(j => j.job_id === stageJob)
+        if (!job) throw new Error('job not authorized for role ' + role + ': ' + stageJob)
+      } else if (item.jobs.length === 1) {
+        job = item.jobs[0]
+      } else if (kind === 'member') {
+        throw new Error('role has multiple jobs, specify job_id: ' + role)
+      }
+      if (job && kind === 'member') {
+        const inputs = stage.inputs && typeof stage.inputs === 'object' ? stage.inputs : {}
+        for (const required of job.required_inputs ?? []) {
+          if (!Object.hasOwn(inputs, required)) throw new Error('plan missing required input for ' + role + '/' + job.job_id + ': ' + required)
+        }
+      }
+    }
+  }
 }
 
 function safeProjection(grant: any): { family: string; read_only: boolean; isolated: boolean } {
@@ -97,17 +212,27 @@ export async function planRequest(req: Request, session:string, env=process.env,
     return reply.data
   }
   if (req.action==='discover') {
-    const roles = await resolveRoleGrants(env, headers, send)
-    return {patterns,api_version:'dsh.plan/v1',roles:Object.keys(roles).sort()}
+    const discovery = await resolveRoleDiscovery(env, headers, send)
+    const catalog = discovery.catalog.map(item => ({
+      role: item.role, name: item.name, description: item.description,
+      use_when: item.use_when, avoid_when: item.avoid_when,
+      jobs: item.jobs.map(job => ({
+        job_id: job.job_id, job_revision: job.job_revision, name: job.name,
+        required_inputs: job.required_inputs, outputs: job.outputs,
+        skills: job.skills, tools: job.tools, read_only: job.read_only,
+      })),
+    }))
+    return {patterns,api_version:'dsh.plan/v1',roles:Object.keys(discovery.roles).sort(),catalog,catalog_revision:discovery.catalogRevision}
   }
   if(req.action==='register' || req.action==='preview'){
-    const roles = await resolveRoleGrants(env, headers, send)
-    const compiled=compilePlan(req.plan,roles)
-    if(req.action==='preview') return {hash:compiled.planHash,calls:compiled.calls,members:compiled.manifest.members.map(({member_id,depends_on,role})=>({member_id,depends_on,role}))}
+    const discovery = await resolveRoleDiscovery(env, headers, send)
+    const compiled=compilePlan(req.plan,discovery.roles)
+    validateCatalogSelection(compiled.plan, discovery.catalog)
+    if(req.action==='preview') return {hash:compiled.planHash,calls:compiled.calls,members:compiled.manifest.members.map(({member_id,depends_on,role})=>({member_id,depends_on,role})),catalog_revision:discovery.catalogRevision}
     const registerUrl=executionChatRegisterUrl(env)
     if(compiled.plan.mode!=='dynamic' || !req.messageId || !registerUrl || !Number.isSafeInteger(req.taskIndex) || (req.taskIndex ?? -1)<0) throw new Error('invalid chat registration')
     const registered=await request(registerUrl,{plan:compiled.plan,message_id:req.messageId,task_index:req.taskIndex})
-    return {status:'registered',run_id:registered.run_id}
+    return {status:'registered',run_id:registered.run_id,duplicate:registered.duplicate===true,catalog_revision:discovery.catalogRevision}
   }
   const runId=req.runId
   if(!runId) throw new Error('runId required')
