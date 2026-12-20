@@ -37,11 +37,17 @@ export function compilePlan(source: unknown, grants: Grants) {
     const deps: string[] = s.depends_on ?? []
     if (seen.has(id) || deps.some(k => !seen.has(k))) throw new Error('duplicate or forward dependency: ' + id)
     seen.set(id, new Set(deps.flatMap(k => [k, ...seen.get(k)!])))
-    for (const ref of [...Object.values<string>(s.inputs),...Object.values<string>(s.verifier_inputs ?? {})]) {
+    for (const ref of [...Object.values<string>(s.inputs ?? {}),...Object.values<string>(s.verifier_inputs ?? {})]) {
       if (ref === '$candidate') continue
       const [key,field] = ref.split('.')
       if (key === '$input' ? !Object.hasOwn(plan.inputs, field) : !deps.includes(key)) throw new Error('undeclared input: '+ref)
     }
+    const stageInputs: Record<string,string> = s.inputs && typeof s.inputs === 'object' && !Array.isArray(s.inputs) ? s.inputs : {}
+    const memberBindings: Record<string,string> = { ...stageInputs }
+    if (typeof s.task === 'string' && s.task.trim()) memberBindings.task = '$literal.' + s.task
+    const contractMeta: Record<string, unknown> = {}
+    if (s.input_schema && typeof s.input_schema === 'object' && !Array.isArray(s.input_schema)) contractMeta.input_schema = s.input_schema
+    if (s.output_schema && typeof s.output_schema === 'object' && !Array.isArray(s.output_schema)) contractMeta.output_schema = s.output_schema
     function add(key:string, op:string, role:string, needs:string[], bindings:Record<string,string>, options:Record<string,unknown>={}) {
       const g = role ? grant(role) : undefined
       if (g) {
@@ -73,40 +79,40 @@ export function compilePlan(source: unknown, grants: Grants) {
         if (stageMeta.capability_id === grantMeta.job_id) stageMeta.capability_id = stageJobId
       }
       members.push({member_id:key, step_key:key, role:role || 'plan_internal', depends_on:needs,
-        parallel_group:id, meta:{...stageMeta, plan_op:op, bindings, output_schema:s.output, ...options}})
+        parallel_group:id, meta:{...stageMeta, plan_op:op, bindings, output_type:s.output, ...(role ? contractMeta : {}), ...options}})
     }
     const kind=s.kind ?? s.pattern
     const agents:string[]=s.agents ?? []
     switch(kind) {
-      case 'member': add(id,'invoke',s.agent,deps,s.inputs); break
+      case 'member': add(id,'invoke',s.agent,deps,memberBindings); break
       case 'gate':
-        gates.set(id,s.inputs)
-        add(id,'human','',deps,s.inputs); break
+        gates.set(id,stageInputs)
+        add(id,'human','',deps,stageInputs); break
       case 'planning_slot':
         slots++
         if (s.max_calls<s.allowed_agents.length) throw new Error('slot budget')
         calls+=s.max_calls
         for (const role of s.allowed_agents) if (!grant(role).read_only) throw new Error('slot requires read-only roles')
-        add(id+'.plan','planning','',deps,s.inputs,{allowed:s.allowed_agents})
+        add(id+'.plan','planning','',deps,stageInputs,{allowed:s.allowed_agents})
         for (const role of s.allowed_agents) {
-          add(id+'.'+role,'optional_invoke',role,[...deps,id+'.plan'],s.inputs,{selector:id+'.plan'})
+          add(id+'.'+role,'optional_invoke',role,[...deps,id+'.plan'],stageInputs,{selector:id+'.plan'})
           calls--
         }
         add(id,'collect','',s.allowed_agents.map((v:string)=>id+'.'+v),{})
         break
       case 'verbatim_relay':
-        if (plan.inputs[s.inputs.source.split('.')[1]]!=='message_ref.v1') throw new Error('invalid message reference')
-        add(id,'relay','',deps,s.inputs); break
+        if (plan.inputs[stageInputs.source.split('.')[1]]!=='message_ref.v1') throw new Error('invalid message reference')
+        add(id,'relay','',deps,stageInputs); break
       case 'builder_verifier':
         if (s.builder===s.verifier || !grant(s.builder).read_only) throw new Error('independent builder required')
         if (grant(s.verifier).read_only !== true || grant(s.verifier).isolated !== true) throw new Error('independent verifier requires read-only isolated runtime')
-        add(id+'.build','invoke',s.builder,deps,s.inputs)
+        add(id+'.build','invoke',s.builder,deps,stageInputs)
         add(id,'verify',s.verifier,[...deps,id+'.build'],{...s.verifier_inputs,candidate:id+'.build.output'},{fresh:true})
         break
       case 'best_of_n': {
         if (!grant(s.agent).isolated) throw new Error('isolated runtime required')
         const keys=Array.from({length:s.count},(_,n)=>id+'.candidate'+n)
-        for (const key of keys) add(key,'candidate',s.agent,deps,s.inputs,{isolated:true})
+        for (const key of keys) add(key,'candidate',s.agent,deps,stageInputs,{isolated:true})
         add(id,'select','',keys,{}, {test_suite:s.test_suite})
         break
       }
@@ -114,7 +120,7 @@ export function compilePlan(source: unknown, grants: Grants) {
         if (new Set(agents.map(r=>grant(r).family)).size!==agents.length) throw new Error('distinct model families required')
         if (agents.some(r=>grant(r).isolated !== true || grant(r).read_only !== true)) throw new Error('council requires isolated read-only roles')
         const keys=agents.map((_,n)=>id+'.p'+n)
-        agents.forEach((role,n)=>add(keys[n],'proposal',role,deps,s.inputs))
+        agents.forEach((role,n)=>add(keys[n],'proposal',role,deps,stageInputs))
         const reviews=agents.map((_,n)=>id+'.r'+n)
         agents.forEach((role,n)=>add(reviews[n],'peer',role,keys.filter((_,i)=>i!==n),{},{fresh:true}))
         add(id,'council','',[...keys,...reviews],{})
@@ -123,7 +129,7 @@ export function compilePlan(source: unknown, grants: Grants) {
       case 'parallel_channels':
       case 'team_of_reviewers': {
         const keys=agents.map(role=>id+'.'+role)
-        agents.forEach((role,n)=>add(keys[n],'channel',role,deps,s.inputs))
+        agents.forEach((role,n)=>add(keys[n],'channel',role,deps,stageInputs))
         add(id,kind==='parallel_channels'?'collect':'reviews','',keys,{})
         break
       }

@@ -184,8 +184,12 @@ function validateCatalogSelection(plan: Record<string, any>, catalog: CatalogIte
         throw new Error('role has multiple jobs, specify job_id: ' + role)
       }
       if (job && kind === 'member') {
-        const inputs = stage.inputs && typeof stage.inputs === 'object' ? stage.inputs : {}
-        for (const required of job.required_inputs ?? []) {
+        const inputs: Record<string, unknown> = stage.inputs && typeof stage.inputs === 'object' ? { ...(stage.inputs as Record<string, unknown>) } : {}
+        if (typeof stage.task === 'string' && stage.task.trim() && !Object.hasOwn(inputs, 'task')) inputs.task = stage.task
+        const overrideRequired = stage.input_schema && typeof stage.input_schema === 'object' && Array.isArray((stage.input_schema as any).required)
+          ? ((stage.input_schema as any).required as unknown[]).map(String)
+          : (job.required_inputs ?? [])
+        for (const required of overrideRequired) {
           if (!Object.hasOwn(inputs, required)) throw new Error('plan missing required input for ' + role + '/' + job.job_id + ': ' + required)
         }
       }

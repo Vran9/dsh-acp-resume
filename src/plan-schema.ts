@@ -89,7 +89,6 @@ export const planSchema = {
                 "type": "object",
                 "required": [
                   "id",
-                  "inputs",
                   "output",
                   "kind",
                   "agent"
@@ -134,6 +133,18 @@ export const planSchema = {
                   "job_id": {
                     "type": "string",
                     "pattern": "^[a-z][a-z0-9_]*$"
+                  },
+                  "input_schema": {
+                    "type": "object",
+                    "description": "optional step-level input schema overriding the selected job contract"
+                  },
+                  "output_schema": {
+                    "type": "object",
+                    "description": "optional step-level output schema overriding the selected job contract"
+                  },
+                  "task": {
+                    "type": "string",
+                    "description": "optional constant task text; simple jobs use it as the task binding without explicit inputs"
                   }
                 },
                 "additionalProperties": false
@@ -186,6 +197,14 @@ export const planSchema = {
                   "job_id": {
                     "type": "string",
                     "pattern": "^[a-z][a-z0-9_]*$"
+                  },
+                  "input_schema": {
+                    "type": "object",
+                    "description": "optional step-level input schema overriding the selected job contract"
+                  },
+                  "output_schema": {
+                    "type": "object",
+                    "description": "optional step-level output schema overriding the selected job contract"
                   }
                 },
                 "additionalProperties": false
@@ -259,6 +278,14 @@ export const planSchema = {
                   "job_id": {
                     "type": "string",
                     "pattern": "^[a-z][a-z0-9_]*$"
+                  },
+                  "input_schema": {
+                    "type": "object",
+                    "description": "optional step-level input schema overriding the selected job contract"
+                  },
+                  "output_schema": {
+                    "type": "object",
+                    "description": "optional step-level output schema overriding the selected job contract"
                   }
                 },
                 "additionalProperties": false
@@ -321,6 +348,14 @@ export const planSchema = {
                   "job_id": {
                     "type": "string",
                     "pattern": "^[a-z][a-z0-9_]*$"
+                  },
+                  "input_schema": {
+                    "type": "object",
+                    "description": "optional step-level input schema overriding the selected job contract"
+                  },
+                  "output_schema": {
+                    "type": "object",
+                    "description": "optional step-level output schema overriding the selected job contract"
                   }
                 },
                 "additionalProperties": false
@@ -383,6 +418,14 @@ export const planSchema = {
                   "job_id": {
                     "type": "string",
                     "pattern": "^[a-z][a-z0-9_]*$"
+                  },
+                  "input_schema": {
+                    "type": "object",
+                    "description": "optional step-level input schema overriding the selected job contract"
+                  },
+                  "output_schema": {
+                    "type": "object",
+                    "description": "optional step-level output schema overriding the selected job contract"
                   }
                 },
                 "additionalProperties": false
@@ -467,6 +510,14 @@ export const planSchema = {
                   "job_id": {
                     "type": "string",
                     "pattern": "^[a-z][a-z0-9_]*$"
+                  },
+                  "input_schema": {
+                    "type": "object",
+                    "description": "optional step-level input schema overriding the selected job contract"
+                  },
+                  "output_schema": {
+                    "type": "object",
+                    "description": "optional step-level output schema overriding the selected job contract"
                   }
                 },
                 "additionalProperties": false
@@ -520,6 +571,14 @@ export const planSchema = {
                   "job_id": {
                     "type": "string",
                     "pattern": "^[a-z][a-z0-9_]*$"
+                  },
+                  "input_schema": {
+                    "type": "object",
+                    "description": "optional step-level input schema overriding the selected job contract"
+                  },
+                  "output_schema": {
+                    "type": "object",
+                    "description": "optional step-level output schema overriding the selected job contract"
                   }
                 },
                 "additionalProperties": false
@@ -594,6 +653,14 @@ export const planSchema = {
                   "job_id": {
                     "type": "string",
                     "pattern": "^[a-z][a-z0-9_]*$"
+                  },
+                  "input_schema": {
+                    "type": "object",
+                    "description": "optional step-level input schema overriding the selected job contract"
+                  },
+                  "output_schema": {
+                    "type": "object",
+                    "description": "optional step-level output schema overriding the selected job contract"
                   }
                 },
                 "additionalProperties": false
@@ -670,6 +737,14 @@ export const planSchema = {
                   "job_id": {
                     "type": "string",
                     "pattern": "^[a-z][a-z0-9_]*$"
+                  },
+                  "input_schema": {
+                    "type": "object",
+                    "description": "optional step-level input schema overriding the selected job contract"
+                  },
+                  "output_schema": {
+                    "type": "object",
+                    "description": "optional step-level output schema overriding the selected job contract"
                   }
                 },
                 "additionalProperties": false
