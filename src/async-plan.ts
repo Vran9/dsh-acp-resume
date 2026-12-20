@@ -152,12 +152,13 @@ async function resolveRoleGrants(
   return (await resolveRoleDiscovery(env, headers, send)).roles
 }
 
-function stageRoles(stage: Record<string, any>): string[] {
+export function stageRoles(stage: Record<string, any>): string[] {
   const kind = String(stage.kind ?? stage.pattern ?? '')
   if (kind === 'member' || kind === 'best_of_n') return typeof stage.agent === 'string' ? [stage.agent] : []
   if (kind === 'builder_verifier') return [stage.builder, stage.verifier].filter((v: unknown) => typeof v === 'string')
   if (kind === 'council_of_models') return Array.isArray(stage.agents) ? stage.agents.map(String) : []
   if (kind === 'planning_slot') return Array.isArray(stage.allowed_agents) ? stage.allowed_agents.map(String) : []
+  if (kind === 'parallel_channels' || kind === 'team_of_reviewers') return Array.isArray(stage.agents) ? stage.agents.map(String) : []
   return []
 }
 

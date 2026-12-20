@@ -28,7 +28,7 @@ test('member stage accepts task constant and step contract overrides', () => {
   expect(meta.output_type).toBe('out.v1')
 })
 
-test('plan schema accepts omitted inputs on a member stage', () => {
+test('member stage without inputs or task is rejected to match Go ValidatePlan', () => {
   const plan = {
     api_version: 'dsh.plan/v1', id: 'contract_bad', version: 1, mode: 'fixed',
     inputs: { scope: 'scope.v1' },
@@ -36,7 +36,5 @@ test('plan schema accepts omitted inputs on a member stage', () => {
     pipeline: { pattern: 'combined_pipeline', stages: [{ id: 'step', kind: 'member', agent: 'writer', output: 'out.v1' }] },
     result: 'step.output',
   }
-  let failed = false
-  try { compilePlan(plan, grants) } catch { failed = true }
-  expect(failed).toBe(false)
+  expect(() => compilePlan(plan, grants)).toThrow(/inputs or task/)
 })

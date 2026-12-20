@@ -17,7 +17,8 @@ export const planSchema = {
     },
     "id": {
       "type": "string",
-      "pattern": "^[a-z][a-z0-9_]*$"
+      "pattern": "^[a-z][a-z0-9_]*$",
+      "maxLength": 64
     },
     "version": {
       "type": "integer",
@@ -96,7 +97,8 @@ export const planSchema = {
                 "properties": {
                   "id": {
                     "type": "string",
-                    "pattern": "^[a-z][a-z0-9_]*$"
+                    "pattern": "^[a-z][a-z0-9_]*$",
+                    "maxLength": 64
                   },
                   "depends_on": {
                     "type": "array",
@@ -161,7 +163,8 @@ export const planSchema = {
                 "properties": {
                   "id": {
                     "type": "string",
-                    "pattern": "^[a-z][a-z0-9_]*$"
+                    "pattern": "^[a-z][a-z0-9_]*$",
+                    "maxLength": 64
                   },
                   "depends_on": {
                     "type": "array",
@@ -223,7 +226,8 @@ export const planSchema = {
                 "properties": {
                   "id": {
                     "type": "string",
-                    "pattern": "^[a-z][a-z0-9_]*$"
+                    "pattern": "^[a-z][a-z0-9_]*$",
+                    "maxLength": 64
                   },
                   "depends_on": {
                     "type": "array",
@@ -303,7 +307,8 @@ export const planSchema = {
                 "properties": {
                   "id": {
                     "type": "string",
-                    "pattern": "^[a-z][a-z0-9_]*$"
+                    "pattern": "^[a-z][a-z0-9_]*$",
+                    "maxLength": 64
                   },
                   "depends_on": {
                     "type": "array",
@@ -373,7 +378,8 @@ export const planSchema = {
                 "properties": {
                   "id": {
                     "type": "string",
-                    "pattern": "^[a-z][a-z0-9_]*$"
+                    "pattern": "^[a-z][a-z0-9_]*$",
+                    "maxLength": 64
                   },
                   "depends_on": {
                     "type": "array",
@@ -446,7 +452,8 @@ export const planSchema = {
                 "properties": {
                   "id": {
                     "type": "string",
-                    "pattern": "^[a-z][a-z0-9_]*$"
+                    "pattern": "^[a-z][a-z0-9_]*$",
+                    "maxLength": 64
                   },
                   "depends_on": {
                     "type": "array",
@@ -534,7 +541,8 @@ export const planSchema = {
                 "properties": {
                   "id": {
                     "type": "string",
-                    "pattern": "^[a-z][a-z0-9_]*$"
+                    "pattern": "^[a-z][a-z0-9_]*$",
+                    "maxLength": 64
                   },
                   "depends_on": {
                     "type": "array",
@@ -599,7 +607,8 @@ export const planSchema = {
                 "properties": {
                   "id": {
                     "type": "string",
-                    "pattern": "^[a-z][a-z0-9_]*$"
+                    "pattern": "^[a-z][a-z0-9_]*$",
+                    "maxLength": 64
                   },
                   "depends_on": {
                     "type": "array",
@@ -682,7 +691,8 @@ export const planSchema = {
                 "properties": {
                   "id": {
                     "type": "string",
-                    "pattern": "^[a-z][a-z0-9_]*$"
+                    "pattern": "^[a-z][a-z0-9_]*$",
+                    "maxLength": 64
                   },
                   "depends_on": {
                     "type": "array",
