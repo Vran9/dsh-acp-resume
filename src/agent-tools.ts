@@ -11,7 +11,6 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { AcpSessionPool } from './pool.js'
 import type { ChatJobsFace, ToolsRegistryFace } from './tools.js'
-import { jobLabel, runTurnAsJob } from './tools.js'
 import type { PermissionRequestResolver } from './permission-request.js'
 import {
   fetchAgentCatalog,
@@ -258,9 +257,10 @@ export function agentTools(options: AgentToolsOptions): ToolDefinitionOf[] {
       }
       const backendName = options.registerConnectionBackend(connection)
       const permissionResolver = options.permissionResolverFor?.(exec.agent)
-      const jobs = options.getJobs?.()
-      const controller = jobs ? new AbortController() : undefined
-      const startSignal = controller?.signal ?? exec.signal
+      // agent_chat is always synchronous — it is designed for instant
+      // consultation and continuous follow-up.  Long-running formal
+      // tasks use agent_delegate / agent_plan via Temporal instead.
+      const startSignal = exec.signal
       let chatId = typeof args.chat_id === 'string' ? args.chat_id.trim() : ''
       if (chatId) {
         const info = options.pool.chatInfo(chatId)
@@ -282,35 +282,17 @@ export function agentTools(options: AgentToolsOptions): ToolDefinitionOf[] {
         })
         chatId = info.chatId
       }
-      if (!jobs || !controller) {
-        const result = await options.pool.send(chatId, args.message, exec.signal, { ...turn, ...(permissionResolver ? { permissionResolver } : {}) })
-        if (result.stopReason !== 'completed') {
-          throw new Error(`agent ${connection.agent_id} did not finish its turn (${result.stopReason})${result.diagnostic ? ': ' + result.diagnostic : ''}`)
-        }
-        return {
-          text: JSON.stringify({
-            agent_id: connection.agent_id, chat_id: chatId,
-            reply: result.output.trim() || '(agent returned no text)',
-          }),
-          agent_id: connection.agent_id,
-          chat_id: chatId,
-        }
+      const result = await options.pool.send(chatId, args.message, exec.signal, { ...turn, ...(permissionResolver ? { permissionResolver } : {}) })
+      if (result.stopReason !== 'completed') {
+        throw new Error(`agent ${connection.agent_id} did not finish its turn (${result.stopReason})${result.diagnostic ? ': ' + result.diagnostic : ''}`)
       }
-      const jobId = jobs.start({
-        kind: 'acp-chat',
-        label: jobLabel(`agent_chat ${connection.agent_id}`, args.message),
-        toolCall: { callId: exec.callId, rootCallId: exec.rootCallId },
-        ...(exec.agent === undefined ? {} : { owner: exec.agent.id }),
-        run: job => ({
-          done: runTurnAsJob(hooks => options.pool.send(chatId!, args.message, controller.signal, { ...hooks, ...turn }), controller.signal, job, permissionResolver),
-          cancel: (reason) => { controller.abort(new Error(reason ?? 'acp-resume: agent_chat job killed')) },
-        }),
-      })
       return {
-        text: `message sent to agent ${connection.agent_id}; the reply runs as background job ${jobId} in chat ${chatId}. You are woken in-session when it finishes; read the answer with job_output without wait.`,
+        text: JSON.stringify({
+          agent_id: connection.agent_id, chat_id: chatId,
+          reply: result.output.trim() || '(agent returned no text)',
+        }),
         agent_id: connection.agent_id,
         chat_id: chatId,
-        jobId,
       }
     },
   })
