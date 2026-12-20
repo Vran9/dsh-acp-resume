@@ -215,6 +215,8 @@ export interface PoolSendResult {
   /** Plan and usage reported by the turn, when present. */
   readonly plan?: unknown
   readonly usage?: unknown
+  /** Validated structured result from the final response `_meta`, for managed agents. */
+  readonly structuredResult?: unknown
 }
 
 /**
@@ -234,6 +236,8 @@ export interface PoolSendHooks {
   readonly onText?: (text: string) => void
   /** Resolves this turn's ACP permission request under `permission: ask`; absent fails closed. */
   readonly permissionResolver?: PermissionRequestResolver
+  /** Per-turn ACP `_meta` (structured task envelope) forwarded to session/prompt. */
+  readonly turnMeta?: Readonly<Record<string, unknown>>
 }
 
 /** Pool construction inputs: the spawn base plus durability knobs. */
@@ -322,6 +326,10 @@ interface RegistryEntry {
   ownerSessionId?: string
   /** Missing only in version-1 records, which route to the default backend. */
   backend?: string
+  /** Managed-agent ACP `_meta` bound to this chat (non-secret binding metadata + short-lived grant). */
+  requestMeta?: AcpSessionSpec['requestMeta']
+  /** Managed-agent structured result mode for this chat. */
+  structuredResult?: boolean
   /**
    * Optional (D93): the user opened this chat directly from the right sidebar (D89).
    * Persisted so sidebar sends keep the no-owner-notification default across restarts
@@ -349,6 +357,12 @@ export interface PoolStartOptions {
   readonly chatId?: string
   /** Record the chat as opened directly from the sidebar (D89/D93), in the same registry write that creates it. */
   readonly direct?: true
+  /** Chat grants are refreshed on every turn and never written to the registry. */
+  readonly transientMeta?: boolean
+  /** Managed-agent ACP `_meta` for session/new and session/load. */
+  readonly requestMeta?: AcpSessionSpec['requestMeta']
+  /** Require managed_agent_v1 capability and structured final results. */
+  readonly structuredResult?: boolean
 }
 
 /** One prompt currently running on a pooled chat; a volatile panel projection, not a turn-log record. */
@@ -396,6 +410,10 @@ export interface RoleSendOptions {
    * empty addresses the role's default instance.
    */
   readonly instance?: string
+  /** Managed-agent ACP `_meta` for the session when this call provisions the role. */
+  readonly requestMeta?: AcpSessionSpec['requestMeta']
+  /** Require managed_agent_v1 capability and structured final results. */
+  readonly structuredResult?: boolean
 }
 
 /** A send addressed by role: the pool result plus the role, optional instance, and whether this call provisioned it. */
@@ -624,7 +642,7 @@ export class AcpSessionPool {
    * discards it.
    */
   private readonly starting = new Map<string, OpenWindow>()
-  private readonly backends: ReadonlyMap<string, BackendSpec>
+  private readonly backends: Map<string, BackendSpec>
   private readonly registry: ChatRegistry
   private readonly roster: Roster
   /** Role provisioning in progress, keyed by owner and role: the D27 single-flight claim. */
@@ -658,6 +676,22 @@ export class AcpSessionPool {
     this.roster = new Roster(this.registry)
     this.turnLog = new TurnLog(join(dirname(opts.registryPath), 'turns'), opts.onWarn)
     this.workflowLog = new WorkflowLog(join(dirname(opts.registryPath), 'workflows'), opts.onWarn)
+  }
+
+  /** Register or replace a runtime-discovered backend (AD agent connection). */
+  registerBackend(spec: BackendSpec): void {
+    this.assertLive()
+    this.backends.set(spec.name, spec)
+  }
+
+  /** Whether a backend name is currently known to the pool. */
+  hasBackend(name: string): boolean {
+    return this.backends.has(name)
+  }
+
+  /** Current backend specification by name (for panel/connection diagnostics). */
+  getBackend(name: string): BackendSpec | undefined {
+    return this.backends.get(name)
   }
 
   /** Registry rows (durable chats, live or released). */
@@ -970,7 +1004,10 @@ export class AcpSessionPool {
       const startupSignal = windowSignal(controller, signal)
       let conn: AcpConnection
       try {
-        conn = await this.connect(backendSpec, cwd, { mode: 'new' }, startupSignal, 'start')
+        conn = await this.connect(backendSpec, cwd, { mode: 'new' }, startupSignal, 'start', {
+          ...(options.requestMeta === undefined ? {} : { requestMeta: options.requestMeta }),
+          ...(options.structuredResult === true ? { structuredResult: true } : {}),
+        })
       } catch (error: unknown) {
         if (!startupSignal.aborted && error instanceof AcpConnectionError && this.opts.dispatch !== undefined) {
           const needsLogin = backendSpec.protocol !== 'codex' && error.category === 'protocol' && error.jsonRpcCode === -32000 // ACP AuthRequired
@@ -997,6 +1034,8 @@ export class AcpSessionPool {
           command: backendSpec.specBase.command,
           args: backendSpec.specBase.args,
           lastActive: now,
+          ...(options.transientMeta || options.requestMeta === undefined ? {} : { requestMeta: options.requestMeta }),
+          ...(options.structuredResult === true ? { structuredResult: true } : {}),
         })
       } catch (error: unknown) {
         // Not tracked yet: without this dispose the child would be an orphan no close or teardown reaches.
@@ -1081,7 +1120,9 @@ export class AcpSessionPool {
       const controller = new AbortController()
       const reconnect = (async (): Promise<FreshSessionReason | undefined> => {
         const forceFresh = (this.consecutiveErrorTurns.get(chatId) ?? 0) >= CONSECUTIVE_ERROR_FRESH_SESSION_THRESHOLD
-        const opened = await this.reopen(entry, windowSignal(controller, signal), forceFresh)
+        const chatMeta = hooks.turnMeta?.managed_agent_v1 !== undefined && !entry.structuredResult ? hooks.turnMeta : undefined
+        const resume = chatMeta ? { ...entry, requestMeta: { sessionNew: chatMeta, sessionLoad: chatMeta } } : entry
+        const opened = await this.reopen(resume, windowSignal(controller, signal), !chatMeta && forceFresh)
         if (this.disposed) await this.discard(opened.conn, 'acp-resume: pool already disposed')
         if (controller.signal.aborted) await this.discard(opened.conn, released)
         const current = this.registry.get(chatId)
@@ -1158,6 +1199,7 @@ export class AcpSessionPool {
       chat,
       hooks.permissionResolver,
       chat,
+      hooks.turnMeta,
     )
     chat.busyPromise = turnPromise
     try {
@@ -1185,6 +1227,7 @@ export class AcpSessionPool {
         ...(structured.omitted === undefined ? {} : { blocksOmitted: structured.omitted }),
         ...(structured.plan === undefined ? {} : { plan: structured.plan }),
         ...(structured.usage === undefined ? {} : { usage: structured.usage }),
+        ...(turn.structuredResult === undefined ? {} : { structuredResult: turn.structuredResult }),
       })
       this.emitLifecycle({
         type: 'turn.finished',
@@ -1222,6 +1265,7 @@ export class AcpSessionPool {
         ...(structured.blocks.length === 0 ? {} : { blocks: structured.blocks }),
         ...(structured.plan === undefined ? {} : { plan: structured.plan }),
         ...(structured.usage === undefined ? {} : { usage: structured.usage }),
+        ...(turn.structuredResult === undefined ? {} : { structuredResult: turn.structuredResult }),
       }
     } finally {
       clearInterval(heartbeat)
@@ -1730,7 +1774,7 @@ export class AcpSessionPool {
     if (this.provisioning.has(key)) throw roleInFlight(role, false, instance)
     // D64: a call-time cwd replaces the blueprint's for this chat; the registry records it, so reconnects reuse it.
     const target = options.cwd === undefined ? blueprint : { ...blueprint, cwd: options.cwd }
-    const pending = this.provisionFromBlueprint(target, roles, context.ownerSessionId, teamId, teamName, signal, permissionResolver, options.newChatId, instance)
+    const pending = this.provisionFromBlueprint(target, roles, context.ownerSessionId, teamId, teamName, signal, permissionResolver, options.newChatId, instance, options)
     this.provisioning.set(key, pending)
     try {
       return await pending
@@ -1749,9 +1793,21 @@ export class AcpSessionPool {
     permissionResolver: PermissionRequestResolver | undefined,
     chatId?: string,
     instance?: string,
+    options: Pick<RoleSendOptions, 'requestMeta' | 'structuredResult'> = {},
   ): Promise<PooledChatInfo> {
     const label = instance === undefined ? blueprint.name : `${blueprint.name}/${instance}`
-    const chat = await this.start(blueprint.cwd, signal, { label, ownerSessionId, backend: blueprint.backend, ...(chatId === undefined ? {} : { chatId }) })
+    const metaRecord = (blueprint.meta ?? {}) as Record<string, unknown>
+    const boundMeta = typeof metaRecord['managed_binding'] === 'object' && metaRecord['managed_binding'] !== null
+      ? metaRecord['managed_binding'] as Record<string, unknown>
+      : undefined
+    const requestMeta = options.requestMeta ?? (boundMeta === undefined ? undefined : { sessionNew: { managed_agent_v1: boundMeta }, sessionLoad: { managed_agent_v1: boundMeta } })
+    const structuredResult = options.structuredResult ?? (metaRecord['runtime_kind'] === 'managed_acp' || boundMeta !== undefined)
+    const chat = await this.start(blueprint.cwd, signal, {
+      label, ownerSessionId, backend: blueprint.backend,
+      ...(chatId === undefined ? {} : { chatId }),
+      ...(requestMeta === undefined ? {} : { requestMeta }),
+      ...(structuredResult ? { structuredResult: true } : {}),
+    })
     const discard = async (reason: string, cause?: unknown): Promise<never> => {
       // A half-built role is not kept: the next reference provisions it again.
       await this.remove(chat.chatId).catch((error: unknown) => { this.report(error) })
@@ -1992,12 +2048,21 @@ export class AcpSessionPool {
   }
 
   /** Open the bound backend's wire protocol (D25), applying live `backendDefaults` over static config (D48). */
-  private connect(backend: BackendSpec, cwd: string, open: OpenAcpMode, signal: AbortSignal | undefined, source: 'start' | 'continuation'): Promise<AcpConnection> {
+  private connect(
+    backend: BackendSpec,
+    cwd: string,
+    open: OpenAcpMode,
+    signal: AbortSignal | undefined,
+    source: 'start' | 'continuation',
+    metaOverride?: Pick<AcpSessionSpec, 'requestMeta' | 'structuredResult'>,
+  ): Promise<AcpConnection> {
     const checkedCommand = source === 'start' ? this.opts.dispatch?.executable?.(backend.name) : undefined
     const resolvedSteerMode = this.resolveSteerMode(backend)
     if (resolvedSteerMode !== undefined) this.backendSteerModeCache.set(backend.name, resolvedSteerMode)
     const base = {
       ...backend.specBase,
+      ...(metaOverride?.requestMeta === undefined ? {} : { requestMeta: metaOverride.requestMeta }),
+      ...(metaOverride?.structuredResult === true ? { structuredResult: true } : {}),
       cwd,
       command: checkedCommand ?? backend.specBase.command,
       ...(resolvedSteerMode === undefined ? {} : { steerMode: resolvedSteerMode }),
@@ -2111,21 +2176,29 @@ export class AcpSessionPool {
     }
   }
 
+  private entryMeta(entry: RegistryEntry): Pick<AcpSessionSpec, 'requestMeta' | 'structuredResult'> | undefined {
+    if (entry.requestMeta === undefined && entry.structuredResult !== true) return undefined
+    return {
+      ...(entry.requestMeta === undefined ? {} : { requestMeta: entry.requestMeta }),
+      ...(entry.structuredResult === true ? { structuredResult: true } : {}),
+    }
+  }
+
   /** Reconnect a saved remote session, or skip load after repeated failed turns (D6). */
   private async reopen(entry: RegistryEntry, signal: AbortSignal | undefined, forceFresh: boolean): Promise<{ conn: AcpConnection; freshSessionReason: FreshSessionReason | undefined; lost?: Error }> {
     const backend = this.backendFor(entry)
     if (forceFresh) {
-      const conn = await this.connect(backend, entry.cwd, { mode: 'new' }, signal, 'continuation')
+      const conn = await this.connect(backend, entry.cwd, { mode: 'new' }, signal, 'continuation', this.entryMeta(entry))
       await this.applyReconnectOverride(entry.chatId, backend, conn, signal)
       return { conn, freshSessionReason: 'repeated-errors' }
     }
     try {
-      const conn = await this.connect(backend, entry.cwd, { mode: 'load', sessionId: entry.remoteSessionId }, signal, 'continuation')
+      const conn = await this.connect(backend, entry.cwd, { mode: 'load', sessionId: entry.remoteSessionId }, signal, 'continuation', this.entryMeta(entry))
       await this.applyReconnectOverride(entry.chatId, backend, conn, signal)
       return { conn, freshSessionReason: undefined }
     } catch (error: unknown) {
       // Only a proven missing session is replaced; any other rejection keeps the binding (D6).
-      if (!isLoadSessionMissing(error)) throw error
+      if (!isLoadSessionMissing(error) || (entry.requestMeta?.sessionNew?.managed_agent_v1 !== undefined && !entry.structuredResult)) throw error
       this.assertLive()
       const conn = await this.connect(backend, entry.cwd, { mode: 'new' }, signal, 'continuation')
       await this.applyReconnectOverride(entry.chatId, backend, conn, signal)

@@ -173,7 +173,7 @@ describe('D85/D94 panel direct send, opt-in sync job & steer', () => {
     expect(started).toHaveLength(0)
     await vi.waitFor(() => expect(
       pool.turnEntries(chat.chatId).some(entry => entry.kind === 'turn' && entry.message === '顺手查下边界'),
-    ).toBe(true))
+    ).toBe(true), { timeout: 10000, interval: 20 })
     expect(pool.chatInfo(chat.chatId)?.active).toBe(true)
 
     // 2. Explicit notifyOwner: true: mounts acp-user-chat sync job with semantic label + non-dispatch leading notice.

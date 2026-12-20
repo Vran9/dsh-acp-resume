@@ -1,0 +1,15 @@
+{
+  "protocol_version": "1.0",
+  "run_id": "demo-run-01",
+  "call_id": "demo-call-02",
+  "attempt": 1,
+  "status": "completed",
+  "summary": "需要核实异常访问的业务来源",
+  "output": {
+    "risk_level": "medium",
+    "conclusion": "当前证据不足以判断生产受到影响",
+    "suggestions": ["核对业务变更记录"]
+  },
+  "artifacts": [],
+  "error": null
+}

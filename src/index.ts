@@ -29,9 +29,10 @@ import { isAbsolute } from 'node:path'
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
 import { acpConfigurationFailure, type AcpRunSpec, DEFAULT_DISPOSE_EOF_GRACE_MS, DEFAULT_DISPOSE_GRACE_MS, type PermissionPolicy, startAcpRun } from './run.js'
 import { AcpSessionPool, DEFAULT_BACKEND, type BackendSpec } from './pool.js'
-import { backendStatusTool, chatSendTool, chatStaticTools, chatUsageTool, chatWorkflowCallTool, chatWorkflowContextTool, chatWorkflowResumeTool, chatWorkflowTool, teamListName, teamListTool, type ChatJobsFace, type RoleSupport } from './tools.js'
+import { asyncPlanTool, backendStatusTool, chatSendTool, chatStaticTools, chatUsageTool, chatWorkflowCallTool, chatWorkflowContextTool, chatWorkflowResumeTool, chatWorkflowTool, teamListName, teamListTool, type ChatJobsFace, type RoleSupport } from './tools.js'
+import { agentTools } from './agent-tools.js'
 import { UsageService } from './usage.js'
-import { registerTeamPrompt } from './team-prompt.js'
+import { registerAgentCatalogPrompt, registerTeamPrompt } from './team-prompt.js'
 import { AcpResumeInfoService, AcpResumePanelService } from './panel.js'
 import type { AcpSessionSpec, AcpSteerMode } from './connection.js'
 import { backendSteerModeFor } from './backend-compatibility.js'
@@ -43,6 +44,7 @@ import { WORKFLOW_REQUIRES_ROLES, AGY_EFFORT_LEVELS, KIRO_EFFORT_LEVELS, command
 import { verifyBackend } from './backend-verification.js'
 import { EventSinkDispatcher, type EventSinkConfig } from './event-sinks.js'
 import { WorkflowRuntime, workflowDirFor } from './workflow-runtime.js'
+import { createTemporalBridge } from './temporal-bridge.js'
 
 // Cordis exposes an ambient const enum; pin its active value at compile time.
 const FIBER_ACTIVE = 2 satisfies FiberState.ACTIVE
@@ -197,6 +199,17 @@ export interface Config {
    */
   workflow?: boolean
   /**
+   * Unified AD-backed agent tools (`agent_discover`, `agent_chat`,
+   * `agent_delegate`, `agent_plan`, `agent_workflow`, `agent_status`). When
+   * enabled, the legacy direct ACP chat/workflow tools are hidden unless
+   * `legacyChatTools` is explicitly true.
+   */
+  agentCatalog?: boolean
+  /** Explicitly keep legacy direct ACP chat/workflow tools alongside agent tools. */
+  legacyChatTools?: boolean
+  /** Command used to spawn runtime-discovered ACP endpoints (default: top-level command). */
+  agentCatalogCommand?: string
+  /**
    * Webhook sinks for the standard lifecycle event stream. The plugin never
    * interprets business fields in `meta`; each sink filters by event type and
    * can include the full answer or only an `outputRef`.
@@ -215,7 +228,7 @@ export interface Config {
   backendDefaults?: Record<string, BackendDefault>
 }
 
-type LiveField = 'idleTimeoutMs' | 'probeTimeoutMs' | 'defaultBackend' | 'allowUnverifiedBackends' | 'allowChatJobWait' | 'roles' | 'workflow' | 'backendDefaults'
+type LiveField = 'idleTimeoutMs' | 'probeTimeoutMs' | 'defaultBackend' | 'allowUnverifiedBackends' | 'allowChatJobWait' | 'roles' | 'workflow' | 'backendDefaults' | 'agentCatalog'
 type LiveConfig = Omit<Config, LiveField> & {
   [K in LiveField]-?: { get(): K extends 'probeTimeoutMs' | 'defaultBackend' ? Config[K] : NonNullable<Config[K]> }
 }
@@ -256,6 +269,9 @@ export const Config = z.object({
   toolPrefix: z.string().default('acp_chat_'),
   enableChatTools: z.boolean().default(true),
   allowChatJobWait: z.boolean().default(false).volatile(),
+  agentCatalog: z.boolean().default(false).volatile(),
+  legacyChatTools: z.boolean(),
+  agentCatalogCommand: z.string(),
   roles: z.boolean().default(true).volatile(),
   workflow: z.boolean().default(false).volatile(),
   eventSinks: z.array(z.object({
@@ -270,6 +286,7 @@ export const Config = z.object({
     heartbeatIntervalMs: z.number().min(1000).max(MAX_TIMER_DELAY_MS),
     timeoutMs: z.number().min(1).max(60000).default(8000),
     retry: z.object({ maxAttempts: z.number().min(1).max(10).default(3), backoffMs: z.number().min(0).max(60000).default(1000) }),
+    receipt: z.union(['generic', 'ad-dispatch-v2', 'v3-receipt'] as const).default('generic'),
   })).default([]),
   heartbeatIntervalMs: z.number().min(1000).max(MAX_TIMER_DELAY_MS).default(30000),
   retainWorkflowOutputs: z.number().min(1).max(1000).default(100),
@@ -583,6 +600,7 @@ export function apply(ctx: Context, config: LiveConfig): void {
     onWarn: message => { ctx.logger.warn(message) },
     retainOutputs: resolved.retainWorkflowOutputs,
   })
+  const temporalBridge = createTemporalBridge({ stateDir: workflowDirFor(registryPath) })
   const eventSinks = new EventSinkDispatcher(resolved.eventSinks ?? [], {
     onWarn: message => { ctx.logger.warn(message) },
   })
@@ -604,7 +622,7 @@ export function apply(ctx: Context, config: LiveConfig): void {
   ctx.effect(() => () => pool?.disposeAll())
   let refreshTools: (() => Promise<void>) | undefined
   ctx.on('loader/volatile-update', paths => {
-    if (paths.some(([field]) => ['roles', 'workflow', 'allowChatJobWait', 'defaultBackend'].includes(field))) {
+    if (paths.some(([field]) => ['roles', 'workflow', 'allowChatJobWait', 'defaultBackend', 'agentCatalog', 'legacyChatTools'].includes(field))) {
       void refreshTools?.().catch(error => ctx.logger.warn('ACP tool registration failed: %o', error))
     }
   })
@@ -667,15 +685,70 @@ export function apply(ctx: Context, config: LiveConfig): void {
         const roles: RoleSupport | undefined = resolved.roles.get()
           ? { workspaceDirFor: agent => sessionWorkingDirectory(ctx, agent), onWarn: (message) => { ctx.logger.warn(message) }, templates: resolved.workflow.get() }
           : undefined
-        const backendChoices = [...backends.values()].map(backend => ({ name: backend.name, description: backend.description }))
-        const [start, list, close, steer, stop] = chatStaticTools(chatPool, resolved.toolPrefix, backendChoices, roles,
-          false, preferred(), allowMissingKiroFallback && preferred() === undefined)
-        // D32/D33: the team list exists with roles; with roles and workflow off the tool surface is unchanged.
-        for (const tool of [start, list, close, steer, stop, backendStatusTool(readiness, resolved.toolPrefix), ...(roles === undefined ? [] : [teamListTool(chatPool, roles, resolved.toolPrefix)])]) {
-          toolScope.effect(() => toolScope.tools.register(tool))
+        const legacyToolsEnabled = () => {
+          const explicit = resolved.legacyChatTools as boolean | undefined
+          return explicit !== undefined ? explicit : !resolved.agentCatalog.get()
         }
-        if (roles !== undefined) {
-          toolScope.inject(['systemPrompt', 'agentPresets'], promptScope => registerTeamPrompt(promptScope, teamListName(resolved.toolPrefix)))
+        if (legacyToolsEnabled()) {
+          const backendChoices = [...backends.values()].map(backend => ({ name: backend.name, description: backend.description }))
+          const [start, list, close, steer, stop] = chatStaticTools(chatPool, resolved.toolPrefix, backendChoices, roles,
+            false, preferred(), allowMissingKiroFallback && preferred() === undefined)
+          // D32/D33: the team list exists with roles; with roles and workflow off the tool surface is unchanged.
+          for (const tool of [start, list, close, steer, stop, backendStatusTool(readiness, resolved.toolPrefix), ...(roles === undefined ? [] : [teamListTool(chatPool, roles, resolved.toolPrefix)])]) {
+            toolScope.effect(() => toolScope.tools.register(tool))
+          }
+          if (roles !== undefined) {
+            toolScope.inject(['systemPrompt', 'agentPresets'], promptScope => registerTeamPrompt(promptScope, teamListName(resolved.toolPrefix)))
+          }
+        }
+        if (resolved.agentCatalog.get()) {
+          const definitions = agentTools({
+            pool: chatPool,
+            env: process.env,
+            getJobs: () => toolScope.get('jobs') as ChatJobsFace | undefined,
+            workspaceDirFor: agent => agent === undefined ? undefined : sessionWorkingDirectory(ctx, agent),
+            registerConnectionBackend: connection => {
+              const role = (connection.role || connection.agent_id).trim()
+              const endpoint = connection.connection.endpoint_url?.trim() ?? ''
+              if (!role || !endpoint) throw new Error('AD agent connection is missing role or endpoint')
+              const binding = connection.connection.managed_binding
+              const backendName = connection.connection.kind === 'managed_acp'
+                ? `ad_managed_${role}_v${binding?.agent_version}_${binding?.definition_hash}`
+                : `ad_${role}`
+              const existing = chatPool.getBackend(backendName)
+              if (existing !== undefined && existing.specBase.args[0] === endpoint) return backendName
+              chatPool.registerBackend({
+                name: backendName,
+                description: connection.name || backendName,
+                specBase: {
+                  command: resolved.agentCatalogCommand || resolved.command,
+                  args: [endpoint],
+                  permission: 'reject',
+                  env: { ...resolved.env },
+                  disposeEofGraceMs: resolved.disposeEofGraceMs,
+                  disposeGraceMs: resolved.disposeGraceMs,
+                  spawn: spec => ctx.subprocess.spawn(spec),
+                  onError: (error, stopReason) => {
+                    ctx.logger.warn(`acp-resume agent chat child failed (${stopReason}): ${error.message}`)
+                  },
+                },
+              })
+              readiness.registerDynamic({
+                id: backendName,
+                label: connection.name || backendName,
+                command: resolved.agentCatalogCommand || resolved.command,
+                args: [endpoint],
+                env: { ...resolved.env },
+                kind: undefined,
+                protocol: 'acp',
+                configured: true,
+              })
+              return backendName
+            },
+            permissionResolverFor,
+          })
+          for (const definition of definitions) toolScope.effect(() => toolScope.tools.register(definition))
+          toolScope.inject(['systemPrompt'], promptScope => registerAgentCatalogPrompt(promptScope))
         }
         // Only changes to the jobs service affect send/workflow registration, never readiness.
         let unregister: (() => void) | undefined
@@ -684,12 +757,15 @@ export function apply(ctx: Context, config: LiveConfig): void {
           if (unregister !== undefined && registeredJobs === jobs) return
           unregister?.()
           registeredJobs = jobs
-          const definitions = [chatSendTool(chatPool, resolved.toolPrefix, jobs, permissionResolverFor, roles, resolved.allowChatJobWait.get()),
-            ...(roles === undefined || !resolved.workflow.get()
+          const legacy = legacyToolsEnabled()
+          const definitions = [
+            asyncPlanTool(),
+            ...(legacy ? [chatSendTool(chatPool, resolved.toolPrefix, jobs, permissionResolverFor, roles, resolved.allowChatJobWait.get())] : []),
+            ...(!legacy || roles === undefined || !resolved.workflow.get()
               ? []
               : [
-                  chatWorkflowTool(chatPool, roles, jobs, permissionResolverFor, workflowRuntime),
-                  chatWorkflowResumeTool(chatPool, roles, jobs, permissionResolverFor, workflowRuntime),
+                  chatWorkflowTool(chatPool, roles, jobs, permissionResolverFor, workflowRuntime, temporalBridge),
+                  chatWorkflowResumeTool(chatPool, roles, jobs, permissionResolverFor, workflowRuntime, temporalBridge),
                   chatWorkflowContextTool(workflowRuntime),
                   chatWorkflowCallTool(chatPool, permissionResolverFor, workflowRuntime),
                 ])]

@@ -2,6 +2,18 @@
 
 本文件记录每个版本对使用者可见的变化。格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/),版本号遵循语义化版本。
 
+## [1.10.0] - 2026-12-18
+
+### 加了
+- **异步计划工具 `acp_plan` 与 `dsh.plan/v1`**：在 `DSH_PLAN_ENABLED=1|drain` 时注册，DSH 主 Agent 可以 `discover` 授权角色、`preview` 编译模板、`register` 登记动态聊天任务、按冻结 `runId` 异步 `start` / `resume` / `request_rework` / `pause` / `cancel` 执行，并支持 `status` 与 `retry_report`。
+- **`dsh.plan/v1` 计划编译器与严格校验**：支持 `parallel_channels`、`team_of_reviewers`、`verbatim_relay`、`builder_verifier`、`best_of_n`、`council_of_models` 与 `planning_slot`；校验显式输入投影、`job_id`、角色授权、只读/隔离/模型家族和审批绑定。
+- **Temporal 持久执行桥接**：通过稳定 Workflow ID + `planHash` memo 接回已有执行，拒绝已终结工作流复用；支持审批 proof/卡片答复透传、控制信号、状态查询与上报重试；角色目录与上下文地址可通过 `DSH_EXECUTION_*` 配置。
+
+### 改了
+- 新增 `ajv` 依赖用于 `dsh.plan/v1` Schema 校验；`SdkTemporalClient` 与执行后端 URL/头解析辅助函数导出，供异步计划工具复用。
+
+[1.10.0]: https://github.com/Tureen/dsh-acp-resume/compare/v1.9.2...v1.10.0
+
 ## [1.9.2] - 2026-12-10
 
 ### 加了

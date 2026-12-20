@@ -379,3 +379,18 @@ describe('D52 interpreter-wrapped backend version probing', () => {
     } finally { service.dispose() }
   })
 })
+
+describe('dynamic AD connection backends', () => {
+  it('routes an explicitly registered backend without waiting on static probes', () => {
+    const service = readiness(async () => ({ status: 'ready' }))
+    try {
+      expect(() => service.select('ad_managed_demo_v1_hash')).toThrow(/selected backend is not available/)
+      service.registerDynamic({
+        id: 'ad_managed_demo_v1_hash', label: 'demo', command: '/usr/local/bin/acp-ws-proxy',
+        args: ['ws://acp-general-runtime:9000/acp'], env: {}, kind: undefined, protocol: 'acp', configured: true,
+      })
+      expect(service.select('ad_managed_demo_v1_hash')).toBe('ad_managed_demo_v1_hash')
+      expect(service.route('ad_managed_demo_v1_hash')).toEqual({ backend: 'ad_managed_demo_v1_hash' })
+    } finally { service.dispose() }
+  })
+})

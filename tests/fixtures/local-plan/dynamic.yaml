@@ -1,0 +1,40 @@
+# 本地联调夹具：动态聊天计划（原 docs/examples/dsh-orchestration/dynamic.yaml）
+# 代表主 Agent 把聊天需求拆成的一次性计划。消息由宿主按权限绑定。
+api_version: dsh.plan/v1
+id: chat_review
+version: 1
+mode: dynamic
+inputs: {request: message_ref.v1, evidence: evidence.v1}
+limits: {max_calls: 16, max_rework: 1, max_depth: 1}
+pipeline:
+  pattern: combined_pipeline
+  stages:
+    - id: brief
+      pattern: verbatim_relay
+      inputs: {source: $input.request}
+      integrity: sha256
+      output: text.v1
+    - id: options
+      pattern: council_of_models
+      depends_on: [brief]
+      agents: [planner_a, planner_b, planner_c]
+      distinct_families: true
+      anonymous: true
+      allow_self_review: false
+      rounds: 1
+      inputs: {brief: brief.output, evidence: $input.evidence}
+      output: proposals.v1
+    - id: audit
+      pattern: team_of_reviewers
+      depends_on: [options]
+      agents: [quality, compliance]
+      inputs: {proposals: options.output, evidence: $input.evidence}
+      join: all
+      output: reviews.v1
+    - id: summarize
+      kind: member
+      depends_on: [audit, options]
+      agent: writer
+      inputs: {reviews: audit.output, proposals: options.output}
+      output: report.v1
+result: summarize.output

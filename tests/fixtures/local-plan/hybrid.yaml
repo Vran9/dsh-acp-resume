@@ -1,0 +1,42 @@
+# 本地联调夹具：混合流程（原 docs/examples/dsh-orchestration/hybrid.yaml 的设计口径重建）
+# 模板作者限定一个规划节点，子图只能从允许角色中选择；选优与审批由外层持有。
+api_version: dsh.plan/v1
+id: hybrid_review
+version: 1
+mode: hybrid
+inputs: {scope: scope.v1, evidence: evidence.v1}
+limits: {max_calls: 8, max_rework: 1, max_depth: 2}
+pipeline:
+  pattern: combined_pipeline
+  stages:
+    - id: plan
+      kind: planning_slot
+      inputs: {scope: $input.scope, evidence: $input.evidence}
+      allowed_agents: [intel, exposure]
+      allowed_patterns: [parallel_channels]
+      max_calls: 4
+      output: findings.v1
+    - id: draft
+      pattern: best_of_n
+      depends_on: [plan]
+      agent: designer
+      count: 3
+      workspace: isolated
+      test_suite: draft_review
+      selection: highest_passing
+      on_tie: request_decision
+      inputs: {findings: plan.output}
+      output: proposal.v1
+    - id: confirm
+      kind: gate
+      depends_on: [draft]
+      inputs: {proposal: draft.output}
+      require: human
+      output: approval.v1
+    - id: execute
+      kind: member
+      depends_on: [confirm, draft]
+      agent: mock_executor
+      inputs: {proposal: draft.output, approval: confirm.output}
+      output: receipt.v1
+result: execute.output

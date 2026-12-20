@@ -12,7 +12,7 @@ import { selectionEnv, neon, sonnet, orchestrator } from './fixtures/session-opt
  * @module dsh-acp-resume/tests/pool.spec
  */
 
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { PassThrough } from 'node:stream'
@@ -337,7 +337,8 @@ describe('AcpSessionPool', () => {
   it('disposes the new process and records nothing when the registry write fails in start', async () => {
     const dir = tempDir('acp-resume-rofs-')
     const { pool, registryPath, spawns } = makePool({ registryPath: join(dir, 'registry.json') })
-    chmodSync(dir, 0o500)
+    // A directory at the atomic writer's temp path also fails on Windows and as root.
+    mkdirSync(registryPath + '.tmp')
     try {
       await expect(pool.start(process.cwd())).rejects.toThrow()
       expect(spawns.children).toHaveLength(1)
@@ -346,7 +347,7 @@ describe('AcpSessionPool', () => {
       expect(pool.listChats()).toEqual([])
       expect(existsSync(registryPath)).toBe(false)
     } finally {
-      chmodSync(dir, 0o700)
+      rmSync(registryPath + '.tmp', { recursive: true })
     }
   })
 
@@ -358,7 +359,7 @@ describe('AcpSessionPool', () => {
     const chat = await pool.start(process.cwd())
     await pool.close(chat.chatId)
     writeFileSync(loadMissing, 'on')
-    chmodSync(regDir, 0o500)
+    mkdirSync(registryPath + '.tmp')
     try {
       await expect(pool.send(chat.chatId, 'p')).rejects.toThrow()
       // start's child, the rejected-load child, and the fresh-session child: all gone.
@@ -367,7 +368,7 @@ describe('AcpSessionPool', () => {
       expect(pool.chatInfo(chat.chatId)).toMatchObject({ remoteSessionId: chat.remoteSessionId, active: false })
       expect(registryRemote(registryPath, chat.chatId)).toBe(chat.remoteSessionId)
     } finally {
-      chmodSync(regDir, 0o700)
+      rmSync(registryPath + '.tmp', { recursive: true })
     }
   })
 

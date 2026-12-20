@@ -1,6 +1,6 @@
 # dsh-acp-resume
 
-**DeepSeek Harness（DSH）持久 ACP 会话池与多智能体编排插件**（当前版本 `1.9.2`）。
+**DeepSeek Harness（DSH）持久 ACP 会话池与多智能体编排插件**（当前版本 `1.10.0`）。
 
 本插件在完整保留官方一次性（one-shot）ACP 委派基线的同时，将外部 ACP 智能体接入能力升级为**可续聊持久会话池 + 声明式多角色工作流引擎 + 人工确认门控（Checkpoint 挂起/恢复）+ 生命周期事件总线（Webhook / Remote 流）**，作为 **AutoLoop → DSH → 多智能体编排** 体系中的核心执行与编排中枢。
 
@@ -34,7 +34,7 @@
    - 承载主智能体会话（`standard`、`workflow`、`ACP Dispatcher` 等预设）、工具运行时（`ctx.tools`）、后台任务队列（`ctx.jobs`）、多路复用网关（`/api/remote.mux`）与右侧栏可观测面板。
 3. **编排与会话插件层（`dsh-acp-resume`，本仓库核心）**
    - **纯机制、不耦合具体业务**：工作流与事件的业务字段通过 `meta` 原样透传，插件不解读具体业务语义。
-   - 向上暴露 11 个模型工具与 `acpResume/*` Remote RPC/Stream；向下管理多角色花名册、持久会话池、声明式工作流引擎、Checkpoint 持久化、全量输出存储和异步 Webhook 下发。
+   - 向上暴露 12 个模型工具与 `acpResume/*` Remote RPC/Stream；向下管理多角色花名册、持久会话池、声明式工作流引擎、Checkpoint 持久化、全量输出存储和异步 Webhook 下发。
 4. **ACP 子智能体执行层（本地 stdio / 远程容器 WS-stdio）**
    - **本地子进程（stdio）**：直接 `spawn` 本地 CLI（`kiro-cli acp`、`agy acp`、`codex`）或自定义启动脚本（如 `/opt/acp-agents/run-agent.sh <role>`）。
    - **远程容器网格（WS-stdio 透明桥接）**：DSH 侧无需改动本插件，仅将后端 `command` 指向轻量桥接代理（如 `acp-ws-proxy.mjs ws://<agent-svc>:9000/acp/<role>`），即可将每个角色或角色组独立部署到不同 Docker/K8s 容器中，完整复用会话保活、`session/load` 恢复与并发隔离语义。
@@ -183,9 +183,9 @@ sequenceDiagram
 dsh plugin --profile <name> add dsh-acp-resume
 
 # 方式 2：离线环境从预构建的 .tgz 包安装
-npm install -g --prefix /opt/dsh ./dsh-acp-resume-1.9.2.tgz
+npm install -g --prefix /opt/dsh ./dsh-acp-resume-1.10.0.tgz
 # 或安装到 profile
-dsh plugin --profile <name> add ./dsh-acp-resume-1.9.2.tgz
+dsh plugin --profile <name> add ./dsh-acp-resume-1.10.0.tgz
 ```
 
 > ⚠️ **不要直接从 Git 地址安装源码仓库。** 仓库不含预编译 `lib/` 产物，离线部署请使用 `pnpm build && npm pack` 生成的 `.tgz` 包。
@@ -451,7 +451,7 @@ templates:
 
 ## 五、接口与存储参考
 
-### 1. 模型工具清单（11 个）
+### 1. 模型工具清单（12 个传统工具 + `agentCatalog` 模式 6 个统一工具）
 
 | 工具名 | 注册条件 | 职责说明 |
 | --- | --- | --- |
@@ -466,6 +466,13 @@ templates:
 | `acp_team_list` | `roles: true` | 只读查看当前工作区团队角色分工及在本会话花名册中的状态 |
 | `acp_workflow` | `roles: true` 且 `workflow: true` | 按模板名、参数与可选 `meta` 执行多角色编排工作流；命中门控时返回 `suspended` |
 | `acp_workflow_resume` | `roles: true` 且 `workflow: true` | 恢复处于 `suspended` 的工作流，支持 `action`（`approve`/`reject`/`rerun`）、`choice`、`text`、`cardId` |
+| `acp_plan` | 始终注册（兼容控制入口） | 异步计划工具：`discover` / `preview` / `register` / `start` / `status` / `retry_report` / `resume` / `request_rework` / `cancel` / `pause`；校验冻结的 `dsh.plan/v1` 运行、角色授权与人工审批凭据，执行由 Temporal 持久化；`register` 缺省时自动读取当前聊天消息上下文 |
+| `agent_discover` | `agentCatalog: true` | 查询 AD 统一智能体能力目录（专家、工作项、适用场景、`supported_modes`），不含端点 |
+| `agent_chat` | `agentCatalog: true` | 通过 AD 直连支持 chat 的内置或托管专家，返回 `chat_id` 供追问，不启动 Temporal |
+| `agent_delegate` | `agentCatalog: true` | 单专家正式任务：自动生成单步骤 `dsh.plan/v1`，自动绑定当前消息登记并启动 Temporal，返回 `run_id`；失败不降级旧通道 |
+| `agent_plan` | `agentCatalog: true` | 多专家动态计划（与 `acp_plan` 同源）；`register` 自动绑定当前消息 `message_id/task_index` |
+| `agent_workflow` | `agentCatalog: true` | 发现（`action=discover`）并启动 AD 已发布固定流程（`action=start`），绑定当前聊天消息进入 Temporal |
+| `agent_status` | `agentCatalog: true` | 查询运行状态与已脱敏 waiting decision，不返回 proof/授权 |
 
 ### 2. DSH Remote RPC / Stream（`acpResume/*`）
 
@@ -528,6 +535,9 @@ templates:
 | `toolPrefix` | `'acp_chat_'` | 否 | 六个会话工具前缀；`acp_backend_status` / `acp_team_list` 派生时去掉末尾 `chat_`。 |
 | `enableChatTools` | `true` | 否 | 是否注册持久会话工具、池与侧栏业务数据；关闭后仍保留一次性 provider。 |
 | `allowChatJobWait` | `false` | **是** | 是否放行对运行中 `acp-chat` 任务的 `job_output wait:true`（`wait_agent` 始终放行）。 |
+| `agentCatalog` | `false` | **是** | 启用 AD 统一目录驱动的 `agent_*` 工具；开启后默认隐藏旧直连 ACP 工具。 |
+| `legacyChatTools` | 未设 | 否 | 显式保留旧直连工具；未设时 `agentCatalog: true` 下为 false，否则为 true。 |
+| `agentCatalogCommand` | 未设 | 否 | 动态发现 ACP 端点时启动的代理命令（默认复用顶层 `command`，156 为 `/usr/local/bin/acp-ws-proxy`）。 |
 | `roles` | `true` | **是** | 开启工作区角色派工、按主会话隔离的花名册与 `acp_team_list`。 |
 | `workflow` | `false` | **是** | 开启模板工作流工具 `acp_workflow`（须同时 `roles: true`，否则加载报错）。 |
 | `backendDefaults` | `{}` | **是** | 按后端 ID 覆盖缺省 `{ model?, effort? }`，优先于静态配置；新建与下次重连生效，清除即回落。 |
@@ -566,3 +576,7 @@ npm run typecheck:client
 - [核心设计文档](DESIGN.md) · [面板设计](PANEL-DESIGN.md) · [架构决策记录](DECISIONS.md)
 - [工作流模板示例](docs/acp-team.example.yml) · [后端兼容表](docs/backend-compatibility.md)
 - [验收进度](IMPLEMENTATION-PLAN.md) · [踩坑与开发经验](docs/LESSONS.md) · [变更日志](CHANGELOG.md) · [MIT 许可证](LICENSE)
+
+### 托管专家咨询和通用任务
+
+`agent_chat` 每轮向 AD 获取当前会话的短期授权，连接和恢复时传给托管运行时。授权不写入聊天注册表。切换发布版本后须新开聊天。正式委派由 `agent_delegate` 生成单节点计划，通用工作 `general_v1` 接收用户消息引用和可用的已核验上下文。多节点计划可引用已声明依赖的上游输出，结果正文位于 `output.content`。需要特定业务字段时选择相应的专业工作。

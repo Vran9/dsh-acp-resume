@@ -12,6 +12,7 @@
 import { randomUUID } from 'node:crypto'
 import type { AcpEvent, AcpEventBus } from './event-bus.js'
 import { redactDeep } from './redact.js'
+import { validateManagedReceipt } from './v3-protocol.js'
 
 export interface EventSinkRetry {
   readonly maxAttempts?: number
@@ -30,6 +31,8 @@ export interface EventSinkConfig {
   readonly heartbeatIntervalMs?: number
   readonly timeoutMs?: number
   readonly retry?: EventSinkRetry
+  /** 'v3-receipt' (alias 'ad-dispatch-v2' kept for compatibility) enforces JSON business receipt validation. */
+  readonly receipt?: 'generic' | 'ad-dispatch-v2' | 'v3-receipt'
 }
 
 export interface EventDelivery {
@@ -41,6 +44,7 @@ export interface EventDelivery {
   readonly at: number
   readonly statusCode?: number
   readonly durationMs?: number
+  readonly attempts?: number
   readonly error?: string
   readonly payload?: unknown
 }
@@ -229,19 +233,39 @@ export class EventSinkDispatcher {
       ...Object.fromEntries(Object.entries(sink.headers ?? {}).map(([key, value]) => [key, expand(value)])),
     }
     const body = JSON.stringify(payloadFor(event, sink))
+    const managed = sink.receipt === 'ad-dispatch-v2' || sink.receipt === 'v3-receipt'
+    const eventMeta = (event.meta ?? {}) as Record<string, unknown>
+    const platformRunId = typeof eventMeta['control_run_id'] === 'string'
+      ? eventMeta['control_run_id']
+      : typeof eventMeta['workflow_id'] === 'string' ? eventMeta['workflow_id'] : event.runId
     let lastError: unknown
+    let attempted = 0
     for (let attempt = 1; attempt <= attempts; attempt += 1) {
+      attempted = attempt
       const started = Date.now()
       const controller = new AbortController()
       const timer = setTimeout(() => controller.abort(), timeoutMs)
       try {
         const response = await this.fetchImpl(sink.url, { method: 'POST', headers, body, signal: controller.signal })
-        if (response.ok) {
-          this.update(delivery.id, { status: 'delivered', statusCode: response.status, durationMs: Date.now() - started })
+        if (managed) {
+          const text = await response.text()
+          const checked = validateManagedReceipt(response.status, text, {
+            ...(platformRunId === undefined ? {} : { runId: platformRunId }),
+            eventId: event.eventId,
+          })
+          if (checked.ok) {
+            this.update(delivery.id, { status: 'delivered', statusCode: response.status, durationMs: Date.now() - started, attempts: attempt })
+            return this.find(delivery.id) ?? delivery
+          }
+          lastError = new Error(checked.reason ?? `HTTP ${response.status}`)
+          if (!checked.retryable) break
+        } else if (response.ok) {
+          this.update(delivery.id, { status: 'delivered', statusCode: response.status, durationMs: Date.now() - started, attempts: attempt })
           return this.find(delivery.id) ?? delivery
+        } else {
+          lastError = new Error(`HTTP ${response.status}`)
+          if (response.status >= 400 && response.status < 500 && response.status !== 429) break
         }
-        lastError = new Error(`HTTP ${response.status}`)
-        if (response.status >= 400 && response.status < 500 && response.status !== 429) break
       } catch (error: unknown) {
         lastError = error
       } finally {
@@ -250,7 +274,7 @@ export class EventSinkDispatcher {
       if (attempt < attempts) await new Promise(resolve => setTimeout(resolve, backoffMs * attempt))
     }
     const text = message(lastError)
-    this.update(delivery.id, { status: 'failed', error: text, durationMs: Date.now() - delivery.at })
+    this.update(delivery.id, { status: 'failed', error: text, durationMs: Date.now() - delivery.at, attempts: attempted })
     try {
       this.options.onWarn?.(`acp-resume: event sink ${sink.id} delivery failed: ${text}`)
     } catch {
