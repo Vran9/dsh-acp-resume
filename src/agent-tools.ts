@@ -148,7 +148,7 @@ export function buildDelegatePlan(item: AgentCatalogItem, job: AgentCatalogJob, 
   const rootInputs: Record<string, string> = {}
   for (const prop of job.required_inputs) {
     if (!/^[a-z][a-z0-9_]*$/.test(prop)) throw new Error(`work ${job.job_id} declares unsupported required input name: ${prop}`)
-    const { root, type } = prop === 'task' && job.contract_mode === 'simple'
+    const { root, type } = prop === 'task' && (job.contract_mode === 'simple' || job.contract_mode === 'general_v1')
       ? { root: 'message', type: 'text.v1' } : rootInputFor(prop)
     stageInputs[prop] = `$input.${root}`
     rootInputs[root] = type
