@@ -1,10 +1,11 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { AcpSessionPool, type BackendSpec } from '../src/pool.ts'
+import { compilePlan } from '../src/plan.ts'
 import { agentTools, buildDelegatePlan } from '../src/agent-tools.ts'
 import type { AgentCatalogItem } from '../src/agent-catalog.ts'
 import { nodeSpawn } from './helpers/node-spawn.ts'
@@ -121,6 +122,67 @@ describe('agent tools (AD unified catalog)', () => {
     expect(postedPlan.mode).toBe('dynamic')
     expect(started).toHaveLength(1)
     expect(started[0].runId).toBe('run-1')
+  })
+
+  it('compiles general delegates and mixed pipelines, preserving the selected job and upstream bindings', () => {
+    const job = { ...catalogItem.jobs[0]!, job_id: 'general_v1', contract_mode: 'general_v1', capability_id: 'general_v1', input_schema: { type: 'object' } }
+    const agent = { ...catalogItem, role: 'writer', runtime_kind: 'managed_acp', jobs: [job] }
+    const plan = buildDelegatePlan(agent, job, { hasEntity: true }) as any
+    const grants = { writer: { family: 'test', read_only: true, meta: { agent_id: 'writer', job_id: job.job_id, capability_id: job.capability_id } },
+      intel_analyst: { family: 'test', read_only: true, meta: { job_id: 'intel_risk' } } }
+    expect(compilePlan(plan, grants).manifest.members[0]?.meta).toMatchObject({
+      job_id: 'general_v1', bindings: { request: '$input.request', context: '$input.context' } })
+    const node = plan.pipeline.stages[0]
+    const parallel = compilePlan({ ...plan, limits: { ...plan.limits, max_calls: 2 },
+      pipeline: { ...plan.pipeline, stages: [{ id: node.id, pattern: 'parallel_channels', join: 'all',
+        agents: ['writer', 'intel_analyst'], inputs: { request: '$input.request' }, output: node.output }] } }, grants)
+    expect(parallel.manifest.members.map(member => member.meta.job_id)).toEqual(['general_v1', 'intel_risk', undefined])
+    node.depends_on = ['review']
+    node.inputs.upstream = 'review.output'
+    plan.pipeline.stages.unshift({ id: 'review', kind: 'member', agent: 'intel_analyst', job_id: 'intel_risk', inputs: { request: '$input.request' }, output: 'review.v1' })
+    plan.limits.max_calls = 2
+    for (const mode of ['dynamic', 'fixed']) {
+      const run = compilePlan({ ...plan, mode }, grants)
+      expect(run.calls).toBe(2)
+      expect(run.manifest.members[1]?.meta).toMatchObject({ job_id: 'general_v1', bindings: { upstream: 'review.output' } })
+    }
+    const old = buildDelegatePlan(agent, { ...job, job_id: 'default', capability_id: 'default', contract_mode: 'simple', required_inputs: ['task'] }) as any
+    expect(old.pipeline.stages[0].inputs.task).toBe('$input.message')
+    expect(compilePlan(old, grants).calls).toBe(1)
+  })
+
+  it('renews managed chat grants for prompt and load without persisting them in the pool', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'managed-chat-'))
+    dirs.push(dir)
+    const env = { DSH_EXECUTION_BASE_URL: 'http://ad.local', DSH_PLUGIN_TOKEN: 'plugin-token', MANAGED_MODE: 'chat',
+      MANAGED_LOG: join(dir, 'wire.log'), MANAGED_SESSION_FILE: join(dir, 'mock.json') }
+    let serial = 0
+    const send = (async (url: string, init: RequestInit = {}) => respond(url, init, {
+      '/execution/agent-connection': () => ({
+        agent_id: 'writer', role: 'writer', runtime_kind: 'managed_acp', supported_modes: ['chat'],
+        connection: { kind: 'managed_acp', endpoint_url: 'ws://general/acp', managed_binding: {
+          purpose: 'chat', agent_id: 'writer', agent_version: 1, definition_hash: 'abc', run_id: 'chat:session-1', grant: 'secret-' + ++serial,
+        } },
+      }),
+    })) as typeof fetch
+    const registryPath = join(dir, 'registry.json')
+    const specBase = { command: process.execPath, args: [fileURLToPath(new URL('./mock-managed-acp-server.ts', import.meta.url))],
+      permission: 'reject' as const, env, disposeEofGraceMs: 200, disposeGraceMs: 200, spawn: nodeSpawn }
+    const pool = new AcpSessionPool({ specBase, registryPath, idleTimeoutMs: 600_000 })
+    pools.push(pool)
+    pool.registerBackend({ name: 'writer', description: 'writer', specBase })
+    const chat = agentTools({ pool, env, send, registerConnectionBackend: () => 'writer', workspaceDirFor: () => dir }).find(t => t.name === 'agent_chat')!
+    const first = await chat.execute({ agent_id: 'writer', message: '你好' }, toolContext()) as any
+    expect(first.text).toContain('直接回复')
+    expect(first.text).not.toContain('secret-')
+    await pool.close(first.chat_id)
+    const args = { agent_id: 'writer', message: '继续', chat_id: first.chat_id }
+    await chat.execute(args, toolContext())
+    await expect(chat.execute(args, toolContext('other'))).rejects.toThrow()
+    expect(readFileSync(registryPath, 'utf8')).not.toContain('secret-')
+    const wire = readFileSync(env.MANAGED_LOG, 'utf8').trim().split('\n').map(s => JSON.parse(s))
+    expect(wire.filter(m => m.method.startsWith('session/')).map(m => m.meta?.managed_agent_v1?.grant).filter(Boolean))
+      .toEqual(['secret-1', 'secret-1', 'secret-2', 'secret-2'])
   })
 
   it('agent_chat uses AD-resolved connection dynamically and supports follow-up chat_id', async () => {

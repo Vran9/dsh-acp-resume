@@ -711,7 +711,10 @@ export function apply(ctx: Context, config: LiveConfig): void {
               const role = (connection.role || connection.agent_id).trim()
               const endpoint = connection.connection.endpoint_url?.trim() ?? ''
               if (!role || !endpoint) throw new Error('AD agent connection is missing role or endpoint')
-              const backendName = `ad_${role}`
+              const binding = connection.connection.managed_binding
+              const backendName = connection.connection.kind === 'managed_acp'
+                ? `ad_managed_${role}_v${binding?.agent_version}_${binding?.definition_hash}`
+                : `ad_${role}`
               const existing = chatPool.getBackend(backendName)
               if (existing !== undefined && existing.specBase.args[0] === endpoint) return backendName
               chatPool.registerBackend({

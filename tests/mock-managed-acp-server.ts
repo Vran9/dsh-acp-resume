@@ -89,6 +89,11 @@ function handle(msg: any): void {
     return
   }
   if (method === 'session/prompt') {
+    if (mode === 'chat' && meta?.managed_agent_v1?.purpose === 'chat' && !meta?.structured_result_v1) {
+      write({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '直接回复' } } } })
+      result(id, { stopReason: 'end_turn' })
+      return
+    }
     const envelope = meta?.structured_result_v1
     const task = envelope?.task
     if (!task) {

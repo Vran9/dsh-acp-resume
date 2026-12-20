@@ -357,6 +357,8 @@ export interface PoolStartOptions {
   readonly chatId?: string
   /** Record the chat as opened directly from the sidebar (D89/D93), in the same registry write that creates it. */
   readonly direct?: true
+  /** Chat grants are refreshed on every turn and never written to the registry. */
+  readonly transientMeta?: boolean
   /** Managed-agent ACP `_meta` for session/new and session/load. */
   readonly requestMeta?: AcpSessionSpec['requestMeta']
   /** Require managed_agent_v1 capability and structured final results. */
@@ -1032,7 +1034,7 @@ export class AcpSessionPool {
           command: backendSpec.specBase.command,
           args: backendSpec.specBase.args,
           lastActive: now,
-          ...(options.requestMeta === undefined ? {} : { requestMeta: options.requestMeta }),
+          ...(options.transientMeta || options.requestMeta === undefined ? {} : { requestMeta: options.requestMeta }),
           ...(options.structuredResult === true ? { structuredResult: true } : {}),
         })
       } catch (error: unknown) {
@@ -1118,7 +1120,9 @@ export class AcpSessionPool {
       const controller = new AbortController()
       const reconnect = (async (): Promise<FreshSessionReason | undefined> => {
         const forceFresh = (this.consecutiveErrorTurns.get(chatId) ?? 0) >= CONSECUTIVE_ERROR_FRESH_SESSION_THRESHOLD
-        const opened = await this.reopen(entry, windowSignal(controller, signal), forceFresh)
+        const chatMeta = hooks.turnMeta?.managed_agent_v1 !== undefined && !entry.structuredResult ? hooks.turnMeta : undefined
+        const resume = chatMeta ? { ...entry, requestMeta: { sessionNew: chatMeta, sessionLoad: chatMeta } } : entry
+        const opened = await this.reopen(resume, windowSignal(controller, signal), !chatMeta && forceFresh)
         if (this.disposed) await this.discard(opened.conn, 'acp-resume: pool already disposed')
         if (controller.signal.aborted) await this.discard(opened.conn, released)
         const current = this.registry.get(chatId)
@@ -2194,7 +2198,7 @@ export class AcpSessionPool {
       return { conn, freshSessionReason: undefined }
     } catch (error: unknown) {
       // Only a proven missing session is replaced; any other rejection keeps the binding (D6).
-      if (!isLoadSessionMissing(error)) throw error
+      if (!isLoadSessionMissing(error) || (entry.requestMeta?.sessionNew?.managed_agent_v1 !== undefined && !entry.structuredResult)) throw error
       this.assertLive()
       const conn = await this.connect(backend, entry.cwd, { mode: 'new' }, signal, 'continuation')
       await this.applyReconnectOverride(entry.chatId, backend, conn, signal)

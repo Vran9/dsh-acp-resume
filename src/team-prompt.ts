@@ -25,6 +25,7 @@ export const AGENT_CATALOG_INSTRUCTIONS = '智能体与能力目录以 AD 为唯
   + '轻量咨询、方案讨论、连续追问或专家调试用 agent_chat（ACP 直连，可复用返回的 chat_id 续聊）；'
   + '单专家正式任务、长任务或需要审批/恢复/产物账本时用 agent_delegate（自动登记并进入 Temporal，返回 run_id）；'
   + '多专家编排用 agent_plan（dsh.plan/v1，可先用 agent_plan action=discover/preview）；'
+  + '通用任务 general_v1 接收自然语言。编排时将 request 绑定 $input.request（message_ref.v1），可把 upstream 绑定到已声明依赖的上游节点.output。正文在 content 中，不能代替专业工作或审批结果。'
   + '已发布固定流程用 agent_workflow；查询运行状态用 agent_status。'
   + 'messageId 与 taskIndex 由插件自动绑定当前消息，不要自行填写或把会话 ID 当 messageId。'
   + '不要绕过上述入口直接调用旧 acp_chat_* 工具派发任务，也不要在 agent_delegate/agent_plan 失败时降级到旧直连通道。'

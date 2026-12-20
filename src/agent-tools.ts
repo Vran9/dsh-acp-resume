@@ -1,7 +1,7 @@
 /**
  * Unified model-facing agent tools backed by the AD catalog:
  * - agent_discover: safe capability catalog
- * - agent_chat: ACP direct chat with builtin experts (persistent chat_id)
+ * - agent_chat: ACP direct chat with builtin or managed experts (persistent chat_id)
  * - agent_delegate: single-expert formal task through Temporal
  * - agent_plan: dynamic multi-expert dsh.plan/v1
  * - agent_workflow: published fixed workflows
@@ -80,6 +80,7 @@ function safeAgentView(item: AgentCatalogItem): Record<string, unknown> {
     jobs: item.jobs.map(job => ({
       job_id: job.job_id,
       job_revision: job.job_revision,
+      contract_mode: job.contract_mode,
       name: job.name,
       description: job.description,
       required_inputs: job.required_inputs,
@@ -147,7 +148,8 @@ export function buildDelegatePlan(item: AgentCatalogItem, job: AgentCatalogJob, 
   const rootInputs: Record<string, string> = {}
   for (const prop of job.required_inputs) {
     if (!/^[a-z][a-z0-9_]*$/.test(prop)) throw new Error(`work ${job.job_id} declares unsupported required input name: ${prop}`)
-    const { root, type } = rootInputFor(prop)
+    const { root, type } = prop === 'task' && job.contract_mode === 'simple'
+      ? { root: 'message', type: 'text.v1' } : rootInputFor(prop)
     stageInputs[prop] = `$input.${root}`
     rootInputs[root] = type
   }
@@ -156,7 +158,7 @@ export function buildDelegatePlan(item: AgentCatalogItem, job: AgentCatalogJob, 
     rootInputs.request = 'message_ref.v1'
     // Legacy builtin jobs have no JSON schema; pass the verified chat context
     // available for this message so experts can work on the selected object.
-    if (!job.input_schema) {
+    if (!job.input_schema || job.contract_mode === 'general_v1') {
       stageInputs.evidence = '$input.evidence'
       rootInputs.evidence = 'evidence.v1'
       if (options.hasEntity) {
@@ -230,7 +232,7 @@ export function agentTools(options: AgentToolsOptions): ToolDefinitionOf[] {
 
   const chatTool = defineTool({
     name: 'agent_chat',
-    description: '与内置专家进行 ACP 直连对话：适合即时咨询、轻量分析、方案讨论、连续追问、专家调试。返回 chat_id 以便后续续聊；不产生 Temporal 正式运行与审批账本。需要正式任务/长任务/审批/产物回投时改用 agent_delegate 或 agent_plan。托管专家暂不支持直连咨询，会自动提示改用 agent_delegate。',
+    description: '与目录中支持 chat 的内置或托管专家进行 ACP 直连对话：适合即时咨询、轻量分析、方案讨论、连续追问、专家调试。返回 chat_id 以便后续续聊；不产生 Temporal 正式运行与审批账本。需要正式任务/长任务/审批/产物回投时改用 agent_delegate 或 agent_plan。',
     parameters: {
       agent_id: { type: 'string', required: true, description: '专家标识（来自 agent_discover 的 agent_id 或 role）。' },
       message: { type: 'string', required: true, description: '发给专家的自然语言消息。' },
@@ -243,7 +245,15 @@ export function agentTools(options: AgentToolsOptions): ToolDefinitionOf[] {
       exec.signal.throwIfAborted()
       const session = sessionOf(exec)
       const connection = await fetchAgentConnection(session, args.agent_id, 'chat', env, sendImpl)
-      if (connection.connection.kind !== 'builtin_acp' || !connection.connection.endpoint_url) {
+      const managed = connection.connection.kind === 'managed_acp'
+      const binding = connection.connection.managed_binding
+      if (managed && (!binding || binding.purpose !== 'chat' || binding.agent_id !== connection.agent_id
+          || binding.run_id !== 'chat:' + session || !binding.grant || !binding.agent_version || !binding.definition_hash)) {
+        throw new Error('托管专家聊天授权不完整或会话不匹配，请重新发现专家')
+      }
+      const turnMeta = managed ? { managed_agent_v1: binding } : undefined
+      const turn = turnMeta ? { turnMeta } : {}
+      if ((!managed && connection.connection.kind !== 'builtin_acp') || !connection.connection.endpoint_url) {
         throw new Error('该专家当前不支持 ACP 直连对话；请使用 agent_delegate 委派正式任务')
       }
       const backendName = options.registerConnectionBackend(connection)
@@ -259,7 +269,7 @@ export function agentTools(options: AgentToolsOptions): ToolDefinitionOf[] {
           throw new Error(`chat_id ${chatId} does not belong to agent ${connection.agent_id}; start a new chat by omitting chat_id`)
         }
         const owner = info.ownerSessionId
-        if (owner && owner !== session) throw new Error(`chat_id ${chatId} belongs to another DSH session`)
+        if ((managed || owner) && owner !== session) throw new Error(`chat_id ${chatId} belongs to another DSH session`)
       } else {
         const cwd = (typeof args.cwd === 'string' && args.cwd.trim())
           || options.workspaceDirFor?.(exec.agent)
@@ -267,12 +277,13 @@ export function agentTools(options: AgentToolsOptions): ToolDefinitionOf[] {
         const info = await options.pool.start(cwd, startSignal, {
           backend: backendName,
           ownerSessionId: session,
+          ...(turnMeta ? { requestMeta: { sessionNew: turnMeta, sessionLoad: turnMeta }, transientMeta: true } : {}),
           label: `agent_chat:${connection.agent_id}`,
         })
         chatId = info.chatId
       }
       if (!jobs || !controller) {
-        const result = await options.pool.send(chatId, args.message, exec.signal, permissionResolver ? { permissionResolver } : {})
+        const result = await options.pool.send(chatId, args.message, exec.signal, { ...turn, ...(permissionResolver ? { permissionResolver } : {}) })
         if (result.stopReason !== 'completed') {
           throw new Error(`agent ${connection.agent_id} did not finish its turn (${result.stopReason})${result.diagnostic ? ': ' + result.diagnostic : ''}`)
         }
@@ -291,7 +302,7 @@ export function agentTools(options: AgentToolsOptions): ToolDefinitionOf[] {
         toolCall: { callId: exec.callId, rootCallId: exec.rootCallId },
         ...(exec.agent === undefined ? {} : { owner: exec.agent.id }),
         run: job => ({
-          done: runTurnAsJob(hooks => options.pool.send(chatId!, args.message, controller.signal, hooks), controller.signal, job, permissionResolver),
+          done: runTurnAsJob(hooks => options.pool.send(chatId!, args.message, controller.signal, { ...hooks, ...turn }), controller.signal, job, permissionResolver),
           cancel: (reason) => { controller.abort(new Error(reason ?? 'acp-resume: agent_chat job killed')) },
         }),
       })

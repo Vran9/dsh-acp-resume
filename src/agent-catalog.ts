@@ -16,6 +16,7 @@ import {
 export interface AgentCatalogJob {
   job_id: string
   job_revision: number
+  contract_mode?: string
   name: string
   description?: string
   required_inputs: string[]
@@ -76,6 +77,7 @@ export interface AgentConnection {
   connection: {
     kind: string
     backend?: string
+    managed_binding?: Record<string, unknown>
     endpoint_url?: string
     protocol?: string
     permission?: string
@@ -153,6 +155,7 @@ function normalizeCatalog(reply: any): AgentCatalog {
         skills: stringList(job.skills),
         tools: stringList(job.tools),
         read_only: job.read_only !== false,
+        contract_mode: str(job.contract_mode) || undefined,
         input_schema: object(job.input_schema),
         output_schema: object(job.output_schema),
         capability_id: str(job.capability_id) || undefined,
@@ -251,6 +254,7 @@ export async function fetchAgentConnection(
     connection: {
       kind: str(connection.kind),
       backend: str(connection.backend) || undefined,
+      ...(object(connection.managed_binding) ? { managed_binding: object(connection.managed_binding) } : {}),
       endpoint_url: str(connection.endpoint_url) || undefined,
       protocol: str(connection.protocol) || undefined,
       permission: str(connection.permission) || undefined,
