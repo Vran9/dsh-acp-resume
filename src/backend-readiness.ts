@@ -193,9 +193,16 @@ export class BackendReadinessService implements BackendStatusService {
   private active: Promise<BackendStatusSnapshot> | undefined
   private checkedAt: number | undefined
   private readonly listeners = new Set<() => void>()
+  /** Runtime-discovered backends (AD agent connections) selectable only when named explicitly. */
+  private readonly dynamicCandidates = new Map<string, BackendCandidate>()
 
   constructor(private readonly options: BackendReadinessOptions) {
     this.rows = options.candidates.map(initialRow)
+  }
+
+  registerDynamic(candidate: BackendCandidate): void {
+    if (!candidate.configured || !candidate.id) return
+    this.dynamicCandidates.set(candidate.id, candidate)
   }
 
   snapshot(): BackendStatusSnapshot {
@@ -327,7 +334,7 @@ export class BackendReadinessService implements BackendStatusService {
     if (this.life.signal.aborted) throw new Error('acp-resume: backend detection is disposed')
     const explicit = requested ?? this.options.preferred
     if (explicit === undefined) return this.selectUnspecified(signal)
-    const candidate = this.options.candidates.find(row => row.id === explicit)
+    const candidate = this.options.candidates.find(row => row.id === explicit) ?? this.dynamicCandidates.get(explicit)
     if (candidate === undefined) throw new Error(`acp-resume: selected backend is not available: ${explicit}`)
     if (candidate.configured) return candidate.id
     const pick = (): string => {

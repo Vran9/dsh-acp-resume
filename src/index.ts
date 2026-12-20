@@ -733,6 +733,16 @@ export function apply(ctx: Context, config: LiveConfig): void {
                   },
                 },
               })
+              readiness.registerDynamic({
+                id: backendName,
+                label: connection.name || backendName,
+                command: resolved.agentCatalogCommand || resolved.command,
+                args: [endpoint],
+                env: { ...resolved.env },
+                kind: undefined,
+                protocol: 'acp',
+                configured: true,
+              })
               return backendName
             },
             permissionResolverFor,
