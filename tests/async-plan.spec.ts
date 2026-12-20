@@ -26,6 +26,15 @@ test('portable product adapter starts and signals without any status query',asyn
  await expect(planRequest(req,'session',env,client,product({generation:3,decision}))).rejects.toThrow(/stale/)
  expect(client.signal).toHaveBeenCalledTimes(1)
 })
+test('missing control ids bind to the fresh gate while explicit stale values still fail',async()=>{
+ const decision={gate_id:'g',kind:'planning',member_id:'m'}
+ const signal=vi.fn(async()=>undefined)
+ const freshClient={...client,signal}
+ const out=await planRequest({action:'resume',runId:'run',answer:'["writer"]'},'session',env,freshClient as any,product({status:'blocked',generation:2,decision}))
+ expect(out).toMatchObject({status:'submitted',run_id:'run',decision_id:'resume:run:g:2:m'})
+ expect(signal).toHaveBeenCalledWith('tenant','run',expect.objectContaining({action:'resume',expectedGeneration:2,gateId:'g'}))
+ await expect(planRequest({action:'resume',runId:'run',gateId:'other'},'session',env,freshClient as any,product({status:'blocked',generation:2,decision}))).rejects.toThrow(/stale/)
+})
 test('wrong owner, mutable start, unapproved write, unknown data and cycle fail closed',async()=>{
  await expect(planRequest({action:'start',runId:'run'},'other',env,client,product())).rejects.toThrow(/untrusted/)
  await expect(planRequest({action:'start',runId:'run',plan:'replacement'},'session',env,client,product())).rejects.toThrow(/replace/)

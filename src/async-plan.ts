@@ -309,10 +309,18 @@ export async function planRequest(req: Request, session:string, env=process.env,
       limits:{maxRework:plan.limits.max_rework,maxTotalCalls:plan.limits.max_calls}})
     return {status:'accepted',run_id:runId,workflow_id:receipt.workflowId,attached:receipt.existed}
   }
-  if(!['request_rework','resume','cancel','pause'].includes(req.action) || !req.decisionId || req.expectedGeneration!==data.generation || (gate?.gate_id??'')!==(req.gateId??''))throw new Error('invalid decision or stale gate')
+  if(!['request_rework','resume','cancel','pause'].includes(req.action))throw new Error('invalid decision or stale gate')
+  // When supplied, gate/generation must match the fresh ledger row. When the
+  // coordinator omits them, bind to the fresh gate read for this session
+  // instead of failing and leaving the run stuck; stale explicit values still
+  // fail closed.
+  if(req.expectedGeneration!==undefined && req.expectedGeneration!==data.generation)throw new Error('invalid decision or stale gate')
+  if(req.gateId!==undefined && (gate?.gate_id??'')!==req.gateId)throw new Error('invalid decision or stale gate')
+  const expectedGateId=req.gateId??gate?.gate_id??''
+  const decisionId=req.decisionId||`${req.action}:${runId}:${expectedGateId}:${data.generation}:${gate?.card_id??gate?.member_id??''}`
   if(req.action==='request_rework' && !req.targetMemberId)throw new Error('targetMemberId required')
-  const control:TemporalControlSignal={decisionId:req.decisionId,action:req.action as TemporalControlSignal['action'],expectedGeneration:data.generation,
-    targetMemberId:req.action==='resume'?gate?.member_id:req.targetMemberId,reason:req.reason,answer:req.answer,gateId:req.gateId}
+  const control:TemporalControlSignal={decisionId,action:req.action as TemporalControlSignal['action'],expectedGeneration:data.generation,
+    targetMemberId:req.action==='resume'?gate?.member_id:req.targetMemberId,reason:req.reason,answer:req.answer,gateId:expectedGateId}
   if(gate?.card_id && req.action==='resume'){
     if(!gate.answered)throw new Error('card has not been answered')
     control.cardId=gate.card_id
@@ -321,5 +329,5 @@ export async function planRequest(req: Request, session:string, env=process.env,
   }
   if(gate?.kind==='human' && req.action==='resume' && (!control.proof || control.answer!=='approve'))throw new Error('verified human approval required')
   await client.signal(tenant,runId,control)
-  return {status:'submitted',run_id:runId,decision_id:req.decisionId}
+  return {status:'submitted',run_id:runId,decision_id:decisionId}
 }
