@@ -63,6 +63,13 @@ export interface TemporalWorkflowStatus {
   syncError?: string
 }
 
+export interface TemporalSubplanSignal {
+  stages: unknown[]
+  result: string
+  subplan_hash: string
+  manifest: { members: TemporalManifestMember[] }
+}
+
 export interface TemporalControlSignal {
   gateId?: string
   cardId?: string
@@ -73,6 +80,7 @@ export interface TemporalControlSignal {
   targetMemberId?: string
   reason?: string
   answer?: string
+  subplan?: TemporalSubplanSignal
 }
 
 export interface TemporalStartResult {

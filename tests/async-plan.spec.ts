@@ -254,3 +254,180 @@ test('start forwards preseeded outputs and when overrides from the frozen snapsh
   expect(legacyArg).not.toHaveProperty('preseeded_outputs')
   expect(legacyArg).not.toHaveProperty('override_when_stages')
 })
+
+const planningPlan = {
+  api_version: 'dsh.plan/v1', id: 'hybrid_plan', version: 1, mode: 'hybrid',
+  inputs: { scope: 'scope.v1' },
+  limits: { max_calls: 4, max_rework: 0, max_depth: 2 },
+  pipeline: {
+    pattern: 'combined_pipeline',
+    stages: [{
+      id: 'slot', kind: 'planning_slot', inputs: { scope: '$input.scope' }, output: 'plan.v1',
+      allowed_agents: ['a', 'b'],
+      allowed_patterns: ['member', 'parallel_channels', 'team_of_reviewers', 'builder_verifier'],
+      max_stages: 3, max_calls: 3,
+    }],
+  },
+  result: 'slot.output',
+}
+const planningGrants = {
+  a: { family: 'fa', read_only: true },
+  b: { family: 'fb', read_only: true },
+}
+
+function planningSend(planOverride?: any, grantsOverride?: any) {
+  const planValue = planOverride || planningPlan
+  const grantsValue = grantsOverride || planningGrants
+  const snapshot = {
+    ...data, status: 'blocked', generation: 2,
+    orchestration: { capability: 'async_decision_v1', plan: planValue, grants: grantsValue },
+    decision: { gate_id: 'g', kind: 'planning', member_id: 'slot.plan' },
+  }
+  return vi.fn(async (url: string) => new Response(JSON.stringify({
+    code: 0,
+    data: url.endsWith('/roles') ? { roles: grantsValue } : snapshot,
+  }))) as any
+}
+
+test('planning resume compiles structured subplan into frozen hash + manifest signal', async () => {
+  const subplan = {
+    stages: [
+      { id: 'gather', pattern: 'parallel_channels', agents: ['a', 'b'], join: 'all', inputs: { scope: '$input.scope' }, output: 'info.v1' },
+      { id: 'decide', kind: 'member', agent: 'a', depends_on: ['gather'], inputs: { info: 'gather.output' }, output: 'summary.v1' },
+    ],
+    result: 'decide.output',
+  }
+  const signal = vi.fn(async () => undefined)
+  const submitClient = { ...client, signal }
+  const out = await planRequest(
+    { action: 'resume', runId: 'run', decisionId: 'dec-sub', expectedGeneration: 2, gateId: 'g', answer: JSON.stringify(subplan) },
+    'session', env, submitClient as any, planningSend(),
+  ) as any
+  expect(out).toMatchObject({ status: 'submitted', run_id: 'run' })
+  expect(signal).toHaveBeenCalledTimes(1)
+  const control = signal.mock.calls[0][2] as any
+  expect(control.subplan).toMatchObject({ result: 'decide.output' })
+  expect(control.subplan.stages).toEqual(subplan.stages)
+  expect(control.subplan.subplan_hash).toMatch(/^[a-f0-9]{64}$/)
+  expect(control.subplan.manifest.members).toHaveLength(4)
+  expect(control.subplan.manifest.members.map((m: any) => m.member_id).sort()).toEqual(['decide', 'gather', 'gather.a', 'gather.b'])
+
+  // Explicit subplan field is accepted as well when answer is omitted.
+  const signal2 = vi.fn(async () => undefined)
+  const out2 = await planRequest(
+    { action: 'resume', runId: 'run', decisionId: 'dec-sub-2', expectedGeneration: 2, gateId: 'g', subplan },
+    'session', env, { ...client, signal: signal2 } as any, planningSend(),
+  ) as any
+  expect(out2).toMatchObject({ status: 'submitted' })
+  expect((signal2.mock.calls[0][2] as any).subplan.subplan_hash).toBe(control.subplan.subplan_hash)
+})
+
+test('planning resume keeps legacy role array answer unchanged', async () => {
+  const signal = vi.fn(async () => undefined)
+  const out = await planRequest(
+    { action: 'resume', runId: 'run', decisionId: 'dec-legacy-1', expectedGeneration: 2, gateId: 'g', answer: '["a"]' },
+    'session', env, { ...client, signal } as any, planningSend(),
+  ) as any
+  expect(out).toMatchObject({ status: 'submitted' })
+  const control = signal.mock.calls[0][2] as any
+  expect(control.answer).toBe('["a"]')
+  expect(control.subplan).toBeUndefined()
+})
+
+test('planning resume rejects subplans violating whitelist, budget, patterns, gate, nesting or stages', async () => {
+  const attempt = (candidate: any, planOverride?: any, grantsOverride?: any) => {
+    const signal = vi.fn(async () => undefined)
+    return {
+      signal,
+      promise: planRequest(
+        { action: 'resume', runId: 'run', decisionId: 'dec-bad', expectedGeneration: 2, gateId: 'g', answer: JSON.stringify(candidate) },
+        'session', env, { ...client, signal } as any, planningSend(planOverride, grantsOverride),
+      ),
+    }
+  }
+  const memberSub = (agent: string) => ({
+    stages: [{ id: 'work', kind: 'member', agent, inputs: { scope: '$input.scope' }, output: 'out.v1' }],
+    result: 'work.output',
+  })
+  let call = attempt(memberSub('c'))
+  await expect(call.promise).rejects.toThrow(/allowed_agents/)
+  expect(call.signal).not.toHaveBeenCalled()
+
+  call = attempt(memberSub('a'), planningPlan, { a: { family: 'fa', read_only: false, write_tier: 'safe_write' }, b: { family: 'fb', read_only: true } })
+  await expect(call.promise).rejects.toThrow(/read_only/)
+  expect(call.signal).not.toHaveBeenCalled()
+
+  call = attempt({
+    stages: [{ id: 'confirm', kind: 'gate', require: 'human', inputs: { scope: '$input.scope' }, output: 'approval.v1' }],
+    result: 'confirm.output',
+  })
+  await expect(call.promise).rejects.toThrow(/gate/)
+  expect(call.signal).not.toHaveBeenCalled()
+
+  call = attempt({
+    stages: [{ id: 'inner', kind: 'planning_slot', inputs: { scope: '$input.scope' }, output: 'plan.v1', allowed_agents: ['a'], allowed_patterns: ['member'], max_calls: 1 }],
+    result: 'inner.output',
+  })
+  await expect(call.promise).rejects.toThrow(/planning_slot/)
+  expect(call.signal).not.toHaveBeenCalled()
+
+  call = attempt({
+    stages: [
+      { id: 'gather', pattern: 'parallel_channels', agents: ['a', 'b'], join: 'all', inputs: { scope: '$input.scope' }, output: 'info.v1' },
+      { id: 'mid', kind: 'member', agent: 'a', depends_on: ['gather'], inputs: { info: 'gather.output' }, output: 'mid.v1' },
+      { id: 'fin', kind: 'member', agent: 'b', depends_on: ['mid'], inputs: { mid: 'mid.output' }, output: 'fin.v1' },
+    ],
+    result: 'fin.output',
+  })
+  await expect(call.promise).rejects.toThrow(/max_calls/)
+  expect(call.signal).not.toHaveBeenCalled()
+
+  call = attempt({
+    stages: [
+      { id: 'one', kind: 'member', agent: 'a', inputs: { scope: '$input.scope' }, output: 'o.v1' },
+      { id: 'two', kind: 'member', agent: 'a', depends_on: ['one'], inputs: { scope: '$input.scope' }, output: 'o.v1' },
+      { id: 'three', kind: 'member', agent: 'b', depends_on: ['two'], inputs: { scope: '$input.scope' }, output: 'o.v1' },
+      { id: 'four', kind: 'member', agent: 'b', depends_on: ['three'], inputs: { scope: '$input.scope' }, output: 'o.v1' },
+    ],
+    result: 'four.output',
+  })
+  await expect(call.promise).rejects.toThrow(/max_stages/)
+  expect(call.signal).not.toHaveBeenCalled()
+
+  const narrowPlan = JSON.parse(JSON.stringify(planningPlan))
+  narrowPlan.pipeline.stages[0].allowed_patterns = ['member']
+  call = attempt({
+    stages: [{ id: 'gather', pattern: 'parallel_channels', agents: ['a', 'b'], join: 'all', inputs: { scope: '$input.scope' }, output: 'info.v1' }],
+    result: 'gather.output',
+  }, narrowPlan)
+  await expect(call.promise).rejects.toThrow(/not allowed/)
+  expect(call.signal).not.toHaveBeenCalled()
+})
+
+test('start rejects write_tier authorization changes between frozen and live roles', async () => {
+  const tierPlan = {
+    ...plan,
+    pipeline: { pattern: 'combined_pipeline', stages: [
+      { id: 'work', kind: 'member', agent: 'writer', inputs: { source: '$input.source' }, output: 'text.v1' },
+    ] },
+  }
+  const frozenGrants = { writer: { family: 'alpha', read_only: false, write_tier: 'safe_write' } }
+  const tierData = {
+    ...data,
+    orchestration: { capability: 'async_decision_v1', plan: tierPlan, grants: frozenGrants },
+  }
+  const startClient = { start: vi.fn(async () => ({ workflowId: 'wf', temporalRunId: 't', existed: false })), query: vi.fn(), signal: vi.fn() }
+  const rolesSend = (liveGrants: any) => vi.fn(async (url: string) => new Response(JSON.stringify({
+    code: 0, data: url.endsWith('/roles') ? { roles: liveGrants } : tierData,
+  }))) as any
+  await expect(planRequest({ action: 'start', runId: 'run' }, 'session', env, startClient as any, rolesSend({
+    writer: { family: 'alpha', read_only: false, write_tier: 'high_risk_write' },
+  }))).rejects.toThrow(/authorization changed/)
+  const ok = await planRequest({ action: 'start', runId: 'run' }, 'session', env, startClient as any, rolesSend({
+    writer: { family: 'alpha', read_only: false, write_tier: 'safe_write' },
+  })) as any
+  expect(ok).toMatchObject({ status: 'accepted' })
+  const started = startClient.start.mock.calls[0][0] as any
+  expect(started.manifest.members[0].meta.write_tier).toBe('safe_write')
+  expect(started.manifest.members[0].meta.write_permission).toBeUndefined()
+})

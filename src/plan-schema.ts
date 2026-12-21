@@ -276,6 +276,20 @@ export const planSchema = {
                       "type": "string",
                       "pattern": "^[a-z][a-z0-9_]*$"
                     }
+                  },
+                  "store_as_artifact": {
+                    "type": "boolean",
+                    "description": "store this stage output as a shared case artifact even when below the size threshold"
+                  },
+                  "readable_artifacts": {
+                    "type": "array",
+                    "minItems": 1,
+                    "uniqueItems": true,
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9_]*$"
+                    },
+                    "description": "optional artifact keys this stage is allowed to read from the shared case artifact index"
                   }
                 },
                 "additionalProperties": false
@@ -466,6 +480,30 @@ export const planSchema = {
                       "type": "string",
                       "pattern": "^[a-z][a-z0-9_]*$"
                     }
+                  },
+                  "store_as_artifact": {
+                    "type": "boolean",
+                    "description": "store this stage output as a shared case artifact even when below the size threshold"
+                  },
+                  "readable_artifacts": {
+                    "type": "array",
+                    "minItems": 1,
+                    "uniqueItems": true,
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9_]*$"
+                    },
+                    "description": "optional artifact keys this stage is allowed to read from the shared case artifact index"
+                  },
+                  "approval_scope": {
+                    "type": "array",
+                    "minItems": 1,
+                    "uniqueItems": true,
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9_]*$"
+                    },
+                    "description": "optional gate input keys that must be bound byte-identically by a high-risk write member"
                   }
                 },
                 "additionalProperties": false
@@ -529,7 +567,12 @@ export const planSchema = {
                     "minItems": 1,
                     "uniqueItems": true,
                     "items": {
-                      "const": "parallel_channels"
+                      "enum": [
+                        "member",
+                        "parallel_channels",
+                        "team_of_reviewers",
+                        "builder_verifier"
+                      ]
                     }
                   },
                   "max_calls": {
@@ -677,6 +720,26 @@ export const planSchema = {
                       "type": "string",
                       "pattern": "^[a-z][a-z0-9_]*$"
                     }
+                  },
+                  "store_as_artifact": {
+                    "type": "boolean",
+                    "description": "store this stage output as a shared case artifact even when below the size threshold"
+                  },
+                  "readable_artifacts": {
+                    "type": "array",
+                    "minItems": 1,
+                    "uniqueItems": true,
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9_]*$"
+                    },
+                    "description": "optional artifact keys this stage is allowed to read from the shared case artifact index"
+                  },
+                  "max_stages": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 6,
+                    "description": "maximum stages allowed in a dynamically compiled planning subplan (default 4)"
                   }
                 },
                 "additionalProperties": false
@@ -886,6 +949,20 @@ export const planSchema = {
                       "type": "string",
                       "pattern": "^[a-z][a-z0-9_]*$"
                     }
+                  },
+                  "store_as_artifact": {
+                    "type": "boolean",
+                    "description": "store this stage output as a shared case artifact even when below the size threshold"
+                  },
+                  "readable_artifacts": {
+                    "type": "array",
+                    "minItems": 1,
+                    "uniqueItems": true,
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9_]*$"
+                    },
+                    "description": "optional artifact keys this stage is allowed to read from the shared case artifact index"
                   }
                 },
                 "additionalProperties": false
@@ -1095,6 +1172,20 @@ export const planSchema = {
                       "type": "string",
                       "pattern": "^[a-z][a-z0-9_]*$"
                     }
+                  },
+                  "store_as_artifact": {
+                    "type": "boolean",
+                    "description": "store this stage output as a shared case artifact even when below the size threshold"
+                  },
+                  "readable_artifacts": {
+                    "type": "array",
+                    "minItems": 1,
+                    "uniqueItems": true,
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9_]*$"
+                    },
+                    "description": "optional artifact keys this stage is allowed to read from the shared case artifact index"
                   }
                 },
                 "additionalProperties": false
@@ -1323,6 +1414,20 @@ export const planSchema = {
                       "type": "string",
                       "pattern": "^[a-z][a-z0-9_]*$"
                     }
+                  },
+                  "store_as_artifact": {
+                    "type": "boolean",
+                    "description": "store this stage output as a shared case artifact even when below the size threshold"
+                  },
+                  "readable_artifacts": {
+                    "type": "array",
+                    "minItems": 1,
+                    "uniqueItems": true,
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9_]*$"
+                    },
+                    "description": "optional artifact keys this stage is allowed to read from the shared case artifact index"
                   }
                 },
                 "additionalProperties": false
@@ -1514,6 +1619,20 @@ export const planSchema = {
                       "type": "string",
                       "pattern": "^[a-z][a-z0-9_]*$"
                     }
+                  },
+                  "store_as_artifact": {
+                    "type": "boolean",
+                    "description": "store this stage output as a shared case artifact even when below the size threshold"
+                  },
+                  "readable_artifacts": {
+                    "type": "array",
+                    "minItems": 1,
+                    "uniqueItems": true,
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9_]*$"
+                    },
+                    "description": "optional artifact keys this stage is allowed to read from the shared case artifact index"
                   }
                 },
                 "additionalProperties": false
@@ -1726,6 +1845,20 @@ export const planSchema = {
                       "type": "string",
                       "pattern": "^[a-z][a-z0-9_]*$"
                     }
+                  },
+                  "store_as_artifact": {
+                    "type": "boolean",
+                    "description": "store this stage output as a shared case artifact even when below the size threshold"
+                  },
+                  "readable_artifacts": {
+                    "type": "array",
+                    "minItems": 1,
+                    "uniqueItems": true,
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9_]*$"
+                    },
+                    "description": "optional artifact keys this stage is allowed to read from the shared case artifact index"
                   }
                 },
                 "additionalProperties": false
@@ -1940,6 +2073,20 @@ export const planSchema = {
                       "type": "string",
                       "pattern": "^[a-z][a-z0-9_]*$"
                     }
+                  },
+                  "store_as_artifact": {
+                    "type": "boolean",
+                    "description": "store this stage output as a shared case artifact even when below the size threshold"
+                  },
+                  "readable_artifacts": {
+                    "type": "array",
+                    "minItems": 1,
+                    "uniqueItems": true,
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9_]*$"
+                    },
+                    "description": "optional artifact keys this stage is allowed to read from the shared case artifact index"
                   }
                 },
                 "additionalProperties": false

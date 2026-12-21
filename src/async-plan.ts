@@ -1,4 +1,4 @@
-import { compilePlan, digest, patterns } from './plan.js'
+import { compilePlan, compileSubplan, digest, patterns, writeTier } from './plan.js'
 import { requireChatContext } from './agent-catalog.js'
 import { SdkTemporalClient, executionBackendHeaders, executionChatRegisterUrl, executionContextUrl, executionRolesUrl, type TemporalClientLike, type TemporalControlSignal } from './temporal-bridge.js'
 
@@ -10,12 +10,24 @@ interface Request {
   gateId?:string
   expectedGeneration?:number
   answer?:string
+  subplan?:unknown
   targetMemberId?:string
   reason?:string
   taskIndex?:number
   messageId?:string
 }
-type RoleGrants = Record<string, { family: string; read_only?: boolean; isolated?: boolean; meta?: Record<string, unknown> }>
+type RoleGrants = Record<string, { family: string; read_only?: boolean; isolated?: boolean; write_tier?: string; meta?: Record<string, unknown> }>
+
+function roleGrantFromItem(item: any): RoleGrants[string] {
+  const tierRaw = typeof item.write_tier === 'string' ? item.write_tier : undefined
+  const readOnly = tierRaw === 'read_only' ? true : tierRaw ? false : item.read_only === true
+  return {
+    family: String(item.family ?? ''),
+    read_only: readOnly,
+    isolated: item.isolated === true,
+    ...(tierRaw ? { write_tier: tierRaw } : {}),
+  }
+}
 
 function normalizeRoleGrants(data: any): RoleGrants | undefined {
   const raw = data?.roles
@@ -27,22 +39,14 @@ function normalizeRoleGrants(data: any): RoleGrants | undefined {
       else if (item && typeof item === 'object') {
         const role = String(item.role ?? item.name ?? item.id ?? item.agent_id ?? '').trim()
         if (!role) continue
-        out[role] = {
-          family: String(item.family ?? ''),
-          read_only: item.read_only === true,
-          isolated: item.isolated === true,
-        }
+        out[role] = roleGrantFromItem(item)
       }
     }
   } else {
     for (const [role, grant] of Object.entries(raw)) {
       if (!role.trim() || !grant || typeof grant !== 'object') continue
       const g = grant as any
-      out[role.trim()] = {
-        family: String(g.family ?? ''),
-        read_only: g.read_only === true,
-        isolated: g.isolated === true,
-      }
+      out[role.trim()] = roleGrantFromItem(g)
     }
   }
   return out
@@ -198,11 +202,13 @@ function validateCatalogSelection(plan: Record<string, any>, catalog: CatalogIte
   }
 }
 
-function safeProjection(grant: any): { family: string; read_only: boolean; isolated: boolean } {
+function safeProjection(grant: any): { family: string; read_only: boolean; isolated: boolean; write_tier: string } {
+  const tier = writeTier(grant)
   return {
     family: String(grant?.family ?? ''),
-    read_only: grant?.read_only === true,
+    read_only: tier === 'read_only',
     isolated: grant?.isolated === true,
+    write_tier: tier,
   }
 }
 
@@ -217,6 +223,39 @@ function validateManagedGrantMeta(role: string, meta: Record<string, unknown> | 
   if (!agentId || !Number.isSafeInteger(version) || version < 1 || !hash) {
     throw new Error('managed role grant incomplete: ' + role)
   }
+}
+
+// planningSubplanCandidate returns the structured subplan when an answer (or
+// explicit subplan field) carries { stages, result }; legacy role arrays are
+// left untouched for the Worker's original planning selection path.
+function planningSubplanCandidate(req: Request): unknown {
+  const raw = req.subplan !== undefined ? req.subplan : req.answer
+  if (raw === undefined || raw === null || raw === '') return undefined
+  let parsed: unknown = raw
+  if (typeof raw === 'string') {
+    const text = raw.trim()
+    if (!text || text[0] !== '{') return undefined
+    try {
+      parsed = JSON.parse(text)
+    } catch {
+      return undefined
+    }
+  }
+  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+    const obj = parsed as Record<string, unknown>
+    if (Object.hasOwn(obj, 'stages') || Object.hasOwn(obj, 'result')) return obj
+  }
+  return undefined
+}
+
+function findPlanningSlotStage(plan: any, gate: any): Record<string, any> {
+  const memberId = String(gate?.member_id ?? gate?.memberId ?? '').trim()
+  const stages = Array.isArray(plan?.pipeline?.stages) ? plan.pipeline.stages : []
+  const stage = stages.find((item: any) => item && typeof item === 'object' && (item.id === memberId || `${item.id}.plan` === memberId))
+  if (!stage || String(stage.kind ?? stage.pattern ?? '') !== 'planning_slot') {
+    throw new Error('planning slot stage not found')
+  }
+  return stage as Record<string, any>
 }
 
 export async function planRequest(req: Request, session:string, env=process.env, client:TemporalClientLike=new SdkTemporalClient(env), send=fetch) {
@@ -297,7 +336,7 @@ export async function planRequest(req: Request, session:string, env=process.env,
       if (!current) throw new Error('role disabled or revoked: ' + role)
       const a = safeProjection(frozen)
       const b = safeProjection(current)
-      if (a.family !== b.family || a.read_only !== b.read_only || a.isolated !== b.isolated) throw new Error('role authorization changed: ' + role)
+      if (a.family !== b.family || a.read_only !== b.read_only || a.isolated !== b.isolated || a.write_tier !== b.write_tier) throw new Error('role authorization changed: ' + role)
     }
     const {plan,manifest,planHash}=compilePlan(snapshot.plan,snapshot.grants)
     for (const member of manifest.members) {
@@ -333,8 +372,32 @@ export async function planRequest(req: Request, session:string, env=process.env,
   const expectedGateId=req.gateId??gate?.gate_id??''
   const decisionId=req.decisionId||`${req.action}:${runId}:${expectedGateId}:${data.generation}:${gate?.card_id??gate?.member_id??''}`
   if(req.action==='request_rework' && !req.targetMemberId)throw new Error('targetMemberId required')
+  let subplanSignal: TemporalControlSignal['subplan']
+  if (req.action === 'resume' && gate?.kind === 'planning') {
+    const candidate = planningSubplanCandidate(req)
+    if (candidate !== undefined) {
+      if (!snapshot?.plan || !snapshot?.grants || typeof snapshot.grants !== 'object') throw new Error('frozen plan grants missing')
+      const slotStage = findPlanningSlotStage(snapshot.plan, gate)
+      const maxStages = Number.isInteger(slotStage.max_stages) ? slotStage.max_stages : 4
+      const compiled = compileSubplan(candidate, snapshot.grants as Record<string, any>, {
+        allowedAgents: Array.isArray(slotStage.allowed_agents) ? slotStage.allowed_agents.map(String) : [],
+        allowedPatterns: Array.isArray(slotStage.allowed_patterns) ? slotStage.allowed_patterns.map(String) : ['parallel_channels'],
+        maxStages,
+        maxCalls: Number(slotStage.max_calls),
+        parentMaxCalls: Number(snapshot.plan?.limits?.max_calls),
+        parentInputs: snapshot.plan?.inputs && typeof snapshot.plan.inputs === 'object' ? snapshot.plan.inputs as Record<string, string> : {},
+      })
+      subplanSignal = {
+        stages: compiled.stages,
+        result: compiled.result,
+        subplan_hash: compiled.hash,
+        manifest: compiled.manifest,
+      }
+    }
+  }
   const control:TemporalControlSignal={decisionId,action:req.action as TemporalControlSignal['action'],expectedGeneration:data.generation,
-    targetMemberId:req.action==='resume'?gate?.member_id:req.targetMemberId,reason:req.reason,answer:req.answer,gateId:expectedGateId}
+    targetMemberId:req.action==='resume'?gate?.member_id:req.targetMemberId,reason:req.reason,answer:req.answer,gateId:expectedGateId,
+    ...(subplanSignal ? { subplan: subplanSignal } : {})}
   if(gate?.card_id && req.action==='resume'){
     if(!gate.answered)throw new Error('card has not been answered')
     control.cardId=gate.card_id

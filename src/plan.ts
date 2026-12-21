@@ -6,13 +6,31 @@ import type { TemporalManifestMember } from './temporal-bridge.js'
 
 const check = new Ajv2020({ strict: true }).compile(planSchema)
 export const patterns = ['combined_pipeline','parallel_channels','team_of_reviewers','verbatim_relay','builder_verifier','best_of_n','council_of_models']
+export const PLANNING_SLOT_PATTERNS = ['member', 'parallel_channels', 'team_of_reviewers', 'builder_verifier'] as const
+export type WriteTier = 'read_only' | 'safe_write' | 'high_risk_write'
 export interface AgentGrant {
   family: string
   meta?: Record<string, unknown>
   read_only?: boolean
   isolated?: boolean
+  write_tier?: string
 }
 export type Grants = Record<string, AgentGrant>
+// writeTier resolves the effective write tier. Explicit write_tier wins and
+// must be valid; otherwise the legacy read_only flag is the strict fallback.
+export function writeTier(grant: AgentGrant | undefined): WriteTier {
+  if (!grant) return 'read_only'
+  if (grant.write_tier !== undefined) {
+    const tier = grant.write_tier
+    if (tier !== 'read_only' && tier !== 'safe_write' && tier !== 'high_risk_write') {
+      throw new Error('invalid write_tier: ' + String(tier))
+    }
+    if (grant.read_only === true && tier !== 'read_only') throw new Error(`read_only 与 write_tier=${tier} 冲突`)
+    if (grant.read_only === false && tier === 'read_only') throw new Error(`read_only 与 write_tier=${tier} 冲突`)
+    return tier
+  }
+  return grant.read_only === true ? 'read_only' : 'high_risk_write'
+}
 export function digest(value: unknown): string {
   return createHash('sha256').update(JSON.stringify(value, (_, v) =>
     v && typeof v === 'object' && !Array.isArray(v)
@@ -313,7 +331,7 @@ export function compilePlan(source: unknown, grants: Grants) {
   }
   const members: TemporalManifestMember[] = []
   const seen = new Map<string, Set<string>>()
-  const gates = new Map<string, Record<string,string>>()
+  const gates = new Map<string, { inputs: Record<string,string>; scope: string[] }>()
   const usedRoles = new Set<string>()
   const outputSchemas = new Map<string, any>()
   const maySkip = new Map<string, boolean>()
@@ -329,6 +347,13 @@ export function compilePlan(source: unknown, grants: Grants) {
   for (const s of plan.pipeline.stages) {
     const id: string = s.id
     if (RESERVED_PATH_SEGMENTS.has(id)) throw new Error(`阶段标识 "${id}" 是保留字段名`)
+    if (Array.isArray(s.readable_artifacts)) {
+      for (const key of s.readable_artifacts) {
+        if (typeof key === 'string' && RESERVED_PATH_SEGMENTS.has(key)) {
+          throw new Error(`阶段 ${id} 的 readable_artifacts 不能包含保留名称 ${key}`)
+        }
+      }
+    }
     const deps: string[] = s.depends_on ?? []
     if (seen.has(id) || deps.some(k => !seen.has(k))) throw new Error('duplicate or forward dependency: ' + id)
     seen.set(id, new Set(deps.flatMap(k => [k, ...seen.get(k)!])))
@@ -372,21 +397,41 @@ export function compilePlan(source: unknown, grants: Grants) {
     if (s.when !== undefined) stageWhenMeta.when = s.when
     const stageAllowMeta: Record<string, unknown> = {}
     if (Array.isArray(s.allow_skipped_deps) && s.allow_skipped_deps.length) stageAllowMeta.allow_skipped_deps = s.allow_skipped_deps
+    const stageArtifactMeta: Record<string, unknown> = {}
+    if (s.store_as_artifact === true) stageArtifactMeta.store_as_artifact = true
+    if (Array.isArray(s.readable_artifacts) && s.readable_artifacts.length) stageArtifactMeta.readable_artifacts = s.readable_artifacts
     function add(key:string, op:string, role:string, needs:string[], bindings:Record<string,string>, options:Record<string,unknown>={}, approvalBindings:Record<string,string> = bindings) {
       const g = role ? grant(role) : undefined
+      const tier: WriteTier = g ? writeTier(g) : 'read_only'
+      let approvalScope: string[] = []
       if (g) {
         calls++
         const stageJobId = typeof s.job_id === 'string' ? s.job_id.trim() : ''
         if (stageJobId && !grantSupportsJob(g, stageJobId)) throw new Error('job not authorized for role ' + role + ': ' + stageJobId)
         if ((options.fresh === true || options.isolated === true) && g.isolated !== true) throw new Error('fresh or isolated runtime required: ' + role)
-        if (g.read_only !== true) {
+        if (tier !== 'read_only') {
           const approval = approvalBindings.approval?.split('.')[0]
           const actual = Object.fromEntries(Object.entries(approvalBindings).filter(([k])=>k!=='approval'))
-          if (op === 'invoke' && approval && allowSkipped.has(approval)) {
+          if (approval && allowSkipped.has(approval)) {
             throw new Error(`写权限成员不得把绑定的审批门 ${approval} 列入 allow_skipped_deps: ${key}`)
           }
-          if (plan.mode==='dynamic' || op!=='invoke' || !approval || !gates.has(approval) || digest(gates.get(approval))!==digest(actual))
+          if (tier === 'safe_write') {
+            if (kind !== 'member' || op !== 'invoke') throw new Error('safe_write role only allowed for member: ' + key)
+          } else if (plan.mode==='dynamic' || kind !== 'member' || op!=='invoke' || !approval || !gates.has(approval)) {
             throw new Error('unbound approval: '+key)
+          } else {
+            const gate = gates.get(approval)!
+            if (gate.scope.length) {
+              for (const scopeKey of gate.scope) {
+                if (!Object.hasOwn(approvalBindings, scopeKey) || !Object.hasOwn(gate.inputs, scopeKey) || digest(approvalBindings[scopeKey]) !== digest(gate.inputs[scopeKey])) {
+                  throw new Error('unbound approval: '+key)
+                }
+              }
+              approvalScope = [...gate.scope]
+            } else if (digest(gate.inputs)!==digest(actual)) {
+              throw new Error('unbound approval: '+key)
+            }
+          }
         }
       }
       const grantMeta = g?.meta && typeof g.meta === 'object' && !Array.isArray(g.meta)
@@ -408,7 +453,7 @@ export function compilePlan(source: unknown, grants: Grants) {
         if (stageMeta.capability_id === grantMeta.job_id) stageMeta.capability_id = stageJobId
       }
       members.push({member_id:key, step_key:key, role:role || 'plan_internal', depends_on:needs,
-        parallel_group:id, meta:{...stageMeta, plan_op:op, bindings, output_type:s.output, ...(g && g.read_only !== true ? { write_permission: true } : {}), ...(role ? contractMeta : {}), ...stageAllowMeta, ...options}})
+        parallel_group:id, meta:{...stageMeta, plan_op:op, bindings, output_type:s.output, ...(g ? { write_tier: tier } : {}), ...(tier === 'high_risk_write' ? { write_permission: true } : {}), ...(approvalScope.length ? { approval_scope: approvalScope } : {}), ...(role ? contractMeta : {}), ...stageAllowMeta, ...stageArtifactMeta, ...options}})
     }
     const kind=s.kind ?? s.pattern
     const agents:string[]=s.agents ?? []
@@ -417,27 +462,54 @@ export function compilePlan(source: unknown, grants: Grants) {
         if (!Object.keys(stageInputs).length && !(typeof s.task === 'string' && s.task.trim()))
           throw new Error('member requires inputs or task: ' + id)
         add(id,'invoke',s.agent,deps,memberBindings,{...stageWhenMeta},stageInputs); break
-      case 'gate':
-        gates.set(id,stageInputs)
+      case 'gate': {
+        const scope: string[] = []
+        if (s.approval_scope !== undefined) {
+          if (!Array.isArray(s.approval_scope) || s.approval_scope.length < 1) throw new Error(`gate ${id} 的 approval_scope 必须是非空数组`)
+          const seenScope = new Set<string>()
+          for (const key of s.approval_scope) {
+            if (typeof key !== 'string' || !ID_RE.test(key)) throw new Error(`gate ${id} 的 approval_scope 元素格式无效`)
+            if (seenScope.has(key)) throw new Error(`gate ${id} 的 approval_scope 不允许重复 ${key}`)
+            seenScope.add(key)
+            if (!Object.hasOwn(stageInputs, key)) throw new Error(`gate ${id} 的 approval_scope 引用了未声明的输入 ${key}`)
+            scope.push(key)
+          }
+        }
+        gates.set(id,{ inputs: stageInputs, scope })
         add(id,'human','',deps,stageInputs,{...stageWhenMeta}); break
-      case 'planning_slot':
+      }
+      case 'planning_slot': {
         slots++
+        if (!Array.isArray(s.allowed_patterns) || s.allowed_patterns.length < 1 ||
+          s.allowed_patterns.some((p: unknown) => typeof p !== 'string' || !(PLANNING_SLOT_PATTERNS as readonly string[]).includes(p))) {
+          throw new Error('planning_slot allowed_patterns 无效')
+        }
+        if (s.max_stages !== undefined && (!Number.isInteger(s.max_stages) || s.max_stages < 1 || s.max_stages > 6)) {
+          throw new Error('planning_slot max_stages 必须是 1..6 的整数')
+        }
         if (s.max_calls<s.allowed_agents.length) throw new Error('slot budget')
         calls+=s.max_calls
-        for (const role of s.allowed_agents) if (!grant(role).read_only) throw new Error('slot requires read-only roles')
-        add(id+'.plan','planning','',deps,stageInputs,{allowed:s.allowed_agents, ...stageWhenMeta})
+        for (const role of s.allowed_agents) if (writeTier(grant(role)) !== 'read_only') throw new Error('slot requires read-only roles')
+        add(id+'.plan','planning','',deps,stageInputs,{
+          allowed:s.allowed_agents,
+          allowed_patterns:s.allowed_patterns,
+          max_stages: typeof s.max_stages === 'number' ? s.max_stages : 4,
+          max_calls:s.max_calls,
+          ...stageWhenMeta
+        })
         for (const role of s.allowed_agents) {
           add(id+'.'+role,'optional_invoke',role,[...deps,id+'.plan'],stageInputs,{selector:id+'.plan'})
           calls--
         }
         add(id,'collect','',s.allowed_agents.map((v:string)=>id+'.'+v),{})
         break
+      }
       case 'verbatim_relay':
         if (plan.inputs[stageInputs.source.split('.')[1]]!=='message_ref.v1') throw new Error('invalid message reference')
         add(id,'relay','',deps,stageInputs,{...stageWhenMeta}); break
       case 'builder_verifier': {
-        if (s.builder===s.verifier || !grant(s.builder).read_only) throw new Error('independent builder required')
-        if (grant(s.verifier).read_only !== true || grant(s.verifier).isolated !== true) throw new Error('independent verifier requires read-only isolated runtime')
+        if (s.builder===s.verifier || writeTier(grant(s.builder)) !== 'read_only') throw new Error('independent builder required')
+        if (writeTier(grant(s.verifier)) !== 'read_only' || grant(s.verifier).isolated !== true) throw new Error('independent verifier requires read-only isolated runtime')
         const maxLocalRetries = typeof s.max_local_retries === 'number' ? s.max_local_retries : 0
         calls += 2 * maxLocalRetries
         const retryMeta = { max_local_retries: maxLocalRetries }
@@ -447,6 +519,7 @@ export function compilePlan(source: unknown, grants: Grants) {
       }
       case 'best_of_n': {
         if (!grant(s.agent).isolated) throw new Error('isolated runtime required')
+        if (writeTier(grant(s.agent)) !== 'read_only') throw new Error('best_of_n requires read-only roles')
         const keys=Array.from({length:s.count},(_,n)=>id+'.candidate'+n)
         for (const key of keys) add(key,'candidate',s.agent,deps,stageInputs,{isolated:true, ...stageWhenMeta})
         add(id,'select','',keys,{}, {test_suite:s.test_suite})
@@ -454,7 +527,7 @@ export function compilePlan(source: unknown, grants: Grants) {
       }
       case 'council_of_models': {
         if (new Set(agents.map(r=>grant(r).family)).size!==agents.length) throw new Error('distinct model families required')
-        if (agents.some(r=>grant(r).isolated !== true || grant(r).read_only !== true)) throw new Error('council requires isolated read-only roles')
+        if (agents.some(r=>grant(r).isolated !== true || writeTier(grant(r)) !== 'read_only')) throw new Error('council requires isolated read-only roles')
         const keys=agents.map((_,n)=>id+'.p'+n)
         agents.forEach((role,n)=>add(keys[n],'proposal',role,deps,stageInputs,{...stageWhenMeta}))
         const reviews=agents.map((_,n)=>id+'.r'+n)
@@ -465,6 +538,7 @@ export function compilePlan(source: unknown, grants: Grants) {
       case 'parallel_channels':
       case 'team_of_reviewers': {
         const optional = validateOptionalAgents(s, agents)
+        for (const role of agents) if (writeTier(grant(role)) !== 'read_only') throw new Error(`${kind} requires read-only roles`)
         const keys=agents.map(role=>id+'.'+role)
         agents.forEach((role,n)=>add(keys[n],'channel',role,deps,stageInputs,{...stageWhenMeta, ...(optional.has(role) ? { optional_channel: true } : {})}))
         const optionalMembers = agents.filter(role => optional.has(role))
@@ -492,10 +566,93 @@ export function compilePlan(source: unknown, grants: Grants) {
   if (calls>plan.limits.max_calls) throw new Error('call budget exceeded')
   // Hash only the authorization fields of roles the plan actually uses, so
   // preview (safe projection) and start (full frozen meta) agree.
-  const authorization = Object.fromEntries([...usedRoles].sort().map(role => [role, {
-    family: String(grants[role]?.family ?? ''),
-    read_only: grants[role]?.read_only === true,
-    isolated: grants[role]?.isolated === true,
-  }]))
+  const authorization = Object.fromEntries([...usedRoles].sort().map(role => {
+    const tier = writeTier(grants[role])
+    return [role, {
+      family: String(grants[role]?.family ?? ''),
+      read_only: tier === 'read_only',
+      isolated: grants[role]?.isolated === true,
+      write_tier: tier,
+    }]
+  }))
   return {plan,manifest:{members},calls,planHash:digest({compiler:'1',plan,grants:authorization})}
+}
+
+export interface PlanningSlotLimits {
+  allowedAgents: string[]
+  allowedPatterns: string[]
+  maxStages: number
+  maxCalls: number
+  parentMaxCalls: number
+  parentInputs: Record<string, string>
+}
+
+export function stageRoleList(stage: any): string[] {
+  const kind = String(stage?.kind ?? stage?.pattern ?? '')
+  switch (kind) {
+    case 'member':
+      return typeof stage.agent === 'string' && stage.agent ? [stage.agent] : []
+    case 'parallel_channels':
+    case 'team_of_reviewers':
+      return Array.isArray(stage.agents) ? stage.agents.filter((role: unknown): role is string => typeof role === 'string' && role !== '') : []
+    case 'builder_verifier':
+      return [stage.builder, stage.verifier].filter((role: unknown): role is string => typeof role === 'string' && role !== '')
+    default:
+      return []
+  }
+}
+
+// compileSubplan deterministically validates and compiles a planning_slot
+// dynamic subgraph. It enforces the three hard red lines before a signal is
+// ever sent to the Worker: whitelisted read-only roles, bounded call budget,
+// and a small acyclic single-exit graph without gates or nested slots.
+export function compileSubplan(raw: unknown, grants: Grants, limits: PlanningSlotLimits): { stages: unknown[]; result: string; manifest: { members: TemporalManifestMember[] }; calls: number; hash: string; manifestDigest: string } {
+  if (!isPlainObject(raw)) throw new Error('invalid subplan: must be an object')
+  for (const key of Object.keys(raw)) {
+    if (key !== 'stages' && key !== 'result') throw new Error('invalid subplan: unsupported field ' + key)
+  }
+  const stages = raw.stages
+  if (!Array.isArray(stages) || stages.length < 1) throw new Error('invalid subplan: stages must be a non-empty array')
+  const maxStages = Number.isInteger(limits.maxStages) ? limits.maxStages : 4
+  if (stages.length > maxStages) throw new Error(`invalid subplan: stages exceed max_stages ${maxStages}`)
+  if (typeof raw.result !== 'string' || !/^[a-z][a-z0-9_]*\.output$/.test(raw.result)) throw new Error('invalid subplan: result must be <stage_id>.output')
+  if (!Array.isArray(limits.allowedPatterns) || limits.allowedPatterns.length < 1) throw new Error('planning slot allowed_patterns missing')
+  const patternSet = new Set(limits.allowedPatterns)
+  const allowedAgents = new Set(limits.allowedAgents)
+  const ids = new Set<string>()
+  for (const stage of stages) {
+    if (!isPlainObject(stage)) throw new Error('invalid subplan: stage must be an object')
+    const kind = String(stage.kind ?? stage.pattern ?? '')
+    if (!kind) throw new Error('invalid subplan: stage kind or pattern required')
+    if (kind === 'gate' || kind === 'planning_slot') throw new Error(`invalid subplan: ${kind} is forbidden in a planning subplan`)
+    if (!(PLANNING_SLOT_PATTERNS as readonly string[]).includes(kind) || !patternSet.has(kind)) {
+      throw new Error(`invalid subplan: pattern ${kind} is not allowed by the planning slot`)
+    }
+    if (typeof stage.id !== 'string' || !ID_RE.test(stage.id) || ids.has(stage.id)) throw new Error('invalid subplan: invalid or duplicate stage id')
+    const deps = Array.isArray(stage.depends_on) ? stage.depends_on : []
+    for (const dep of deps) {
+      if (typeof dep !== 'string' || !ids.has(dep)) throw new Error(`invalid subplan: dependency ${String(dep)} must reference a prior stage`)
+    }
+    const roles = stageRoleList(stage)
+    if (!roles.length) throw new Error(`invalid subplan: stage ${stage.id} requires roles`)
+    for (const role of roles) {
+      if (!allowedAgents.has(role)) throw new Error(`invalid subplan: role ${role} is not in allowed_agents`)
+      if (!Object.hasOwn(grants, role)) throw new Error('unavailable role: ' + role)
+      if (writeTier(grants[role]) !== 'read_only') throw new Error(`invalid subplan: role ${role} must be read_only`)
+    }
+    ids.add(stage.id)
+  }
+  const synthetic = {
+    api_version: 'dsh.plan/v1', id: 'planning_subplan', version: 1, mode: 'fixed',
+    inputs: { ...limits.parentInputs },
+    limits: { max_calls: 256, max_rework: 0, max_depth: 1 },
+    pipeline: { pattern: 'combined_pipeline', stages },
+    result: raw.result,
+  }
+  const compiled = compilePlan(synthetic, grants)
+  if (compiled.calls > limits.maxCalls) throw new Error(`invalid subplan: calls ${compiled.calls} exceed slot max_calls ${limits.maxCalls}`)
+  if (compiled.calls > limits.parentMaxCalls) throw new Error(`invalid subplan: calls ${compiled.calls} exceed parent remaining budget ${limits.parentMaxCalls}`)
+  const manifest = compiled.manifest
+  const hash = digest({ stages, result: raw.result, manifest })
+  return { stages, result: raw.result, manifest, calls: compiled.calls, hash, manifestDigest: digest(manifest) }
 }
