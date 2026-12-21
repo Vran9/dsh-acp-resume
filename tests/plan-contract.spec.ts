@@ -322,3 +322,46 @@ test('compileSubplan enforces whitelist, read-only, budget, pattern and single-e
     result: 'a2.output',
   }, grants, { ...limits, maxCalls: 2 })).toThrow(/max_calls/)
 })
+
+test('planHash stays byte-compatible with pre-v3 grants for read_only and high_risk_write while distinguishing safe_write', async () => {
+  const { digest } = await import('../src/plan.js')
+  const roPlan = {
+    api_version: 'dsh.plan/v1', id: 'legacy_hash_ro', version: 1, mode: 'fixed',
+    inputs: { scope: 'scope.v1' },
+    limits: { max_calls: 1, max_rework: 0, max_depth: 1 },
+    pipeline: {
+      pattern: 'combined_pipeline',
+      stages: [{ id: 'work', kind: 'member', agent: 'a', inputs: { scope: '$input.scope' }, output: 'out.v1' }],
+    },
+    result: 'work.output',
+  }
+  const legacyRoHash = digest({
+    compiler: '1',
+    plan: roPlan,
+    grants: { a: { family: 'fa', read_only: true, isolated: false } },
+  })
+  expect(compilePlan(roPlan, { a: { family: 'fa', read_only: true } }).planHash).toBe(legacyRoHash)
+  expect(compilePlan(roPlan, { a: { family: 'fa', read_only: true, write_tier: 'read_only' } }).planHash).toBe(legacyRoHash)
+
+  const hrPlan = {
+    api_version: 'dsh.plan/v1', id: 'legacy_hash_hr', version: 1, mode: 'fixed',
+    inputs: { scope: 'scope.v1' },
+    limits: { max_calls: 1, max_rework: 0, max_depth: 1 },
+    pipeline: {
+      pattern: 'combined_pipeline',
+      stages: [
+        { id: 'confirm', kind: 'gate', require: 'human', inputs: { scope: '$input.scope' }, output: 'approval.v1' },
+        { id: 'act', kind: 'member', agent: 'w', depends_on: ['confirm'], inputs: { scope: '$input.scope', approval: 'confirm.output' }, output: 'out.v1' },
+      ],
+    },
+    result: 'act.output',
+  }
+  const legacyHrHash = digest({
+    compiler: '1',
+    plan: hrPlan,
+    grants: { w: { family: 'fw', read_only: false, isolated: false } },
+  })
+  expect(compilePlan(hrPlan, { w: { family: 'fw', read_only: false } }).planHash).toBe(legacyHrHash)
+  expect(compilePlan(hrPlan, { w: { family: 'fw', read_only: false, write_tier: 'high_risk_write' } }).planHash).toBe(legacyHrHash)
+  expect(compilePlan(hrPlan, { w: { family: 'fw', read_only: false, write_tier: 'safe_write' } }).planHash).not.toBe(legacyHrHash)
+})

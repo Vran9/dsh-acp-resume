@@ -565,14 +565,16 @@ export function compilePlan(source: unknown, grants: Grants) {
   if ((slots>0)!==(plan.mode==='hybrid') || (slots && plan.limits.max_depth!==2)) throw new Error('invalid planning slot')
   if (calls>plan.limits.max_calls) throw new Error('call budget exceeded')
   // Hash only the authorization fields of roles the plan actually uses, so
-  // preview (safe projection) and start (full frozen meta) agree.
+  // preview (safe projection) and start (full frozen meta) agree. Include
+  // write_tier only for safe_write so legacy read_only/high_risk_write plans
+  // keep byte-identical planHash values across rolling upgrades of in-flight runs.
   const authorization = Object.fromEntries([...usedRoles].sort().map(role => {
     const tier = writeTier(grants[role])
     return [role, {
       family: String(grants[role]?.family ?? ''),
       read_only: tier === 'read_only',
       isolated: grants[role]?.isolated === true,
-      write_tier: tier,
+      ...(tier === 'safe_write' ? { write_tier: tier } : {}),
     }]
   }))
   return {plan,manifest:{members},calls,planHash:digest({compiler:'1',plan,grants:authorization})}
