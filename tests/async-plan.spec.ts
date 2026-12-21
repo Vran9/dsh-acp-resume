@@ -221,3 +221,36 @@ test('discover fails closed when roles endpoint is unavailable', async () => {
   const explicitEnv = { ...fallbackEnv, DSH_EXECUTION_ROLES_URL: 'http://127.0.0.1:9999/custom/roles' }
   await expect(planRequest({ action: 'discover' }, 'session', explicitEnv, client, send)).rejects.toThrow(/404/)
 })
+
+test('start forwards preseeded outputs and when overrides from the frozen snapshot only when present', async () => {
+  const preseeded = {
+    vuln_verify: {
+      output: { verdict: 'confirmed' }, digest: 'a'.repeat(64), status: 'completed',
+      source_call_id: 'call-old-v', source_run_id: 'run-old',
+    },
+  }
+  const startClient = {
+    start: vi.fn(async () => ({ workflowId: 'wf', temporalRunId: 't', existed: false })),
+    query: vi.fn(), signal: vi.fn(),
+  }
+  const snapshot = {
+    capability: 'async_decision_v1', plan, grants,
+    preseeded_outputs: preseeded, override_when_stages: ['rule_gen'],
+    resume_meta: { source_run_id: 'run-old', target_stage_id: 'rule_gen' },
+  }
+  const resumed = await planRequest({ action: 'start', runId: 'run' }, 'session', env, startClient as any, product({ orchestration: snapshot }))
+  expect(resumed).toMatchObject({ status: 'accepted', run_id: 'run' })
+  const startArg = startClient.start.mock.calls[0][0] as any
+  expect(startArg.preseeded_outputs).toEqual(preseeded)
+  expect(startArg.override_when_stages).toEqual(['rule_gen'])
+
+  // Legacy snapshots without stage-2 keys keep the exact previous payload.
+  const legacyClient = {
+    start: vi.fn(async () => ({ workflowId: 'wf', temporalRunId: 't', existed: false })),
+    query: vi.fn(), signal: vi.fn(),
+  }
+  await planRequest({ action: 'start', runId: 'run' }, 'session', env, legacyClient as any, product())
+  const legacyArg = legacyClient.start.mock.calls[0][0] as any
+  expect(legacyArg).not.toHaveProperty('preseeded_outputs')
+  expect(legacyArg).not.toHaveProperty('override_when_stages')
+})

@@ -274,6 +274,23 @@ function validateWhenNode(node: any, plan: Record<string, any>, deps: string[], 
   validateWhenLeaf(node, plan, deps, outputSchemas)
 }
 
+// optional_agents must be a non-empty proper subset of agents so at least one
+// required core channel always remains in every parallel group.
+function validateOptionalAgents(s: any, agents: string[]): Set<string> {
+  const out = new Set<string>()
+  if (s.optional_agents === undefined) return out
+  if (!Array.isArray(s.optional_agents) || s.optional_agents.length < 1) throw new Error('optional_agents 必须是非空数组')
+  const declared = new Set(agents)
+  for (const item of s.optional_agents) {
+    if (typeof item !== 'string' || !ID_RE.test(item)) throw new Error('optional_agents 元素格式无效')
+    if (out.has(item)) throw new Error(`optional_agents 不允许重复 ${item}`)
+    out.add(item)
+    if (!declared.has(item)) throw new Error(`optional_agents 角色 ${item} 不在 agents 中`)
+  }
+  if (out.size >= declared.size) throw new Error('optional_agents 至少保留 1 个必选核心角色，禁止全部设为可选')
+  return out
+}
+
 function validateAllowSkippedDeps(s: any, deps: string[]): Set<string> {
   const out = new Set<string>()
   if (s.allow_skipped_deps === undefined) return out
@@ -418,12 +435,16 @@ export function compilePlan(source: unknown, grants: Grants) {
       case 'verbatim_relay':
         if (plan.inputs[stageInputs.source.split('.')[1]]!=='message_ref.v1') throw new Error('invalid message reference')
         add(id,'relay','',deps,stageInputs,{...stageWhenMeta}); break
-      case 'builder_verifier':
+      case 'builder_verifier': {
         if (s.builder===s.verifier || !grant(s.builder).read_only) throw new Error('independent builder required')
         if (grant(s.verifier).read_only !== true || grant(s.verifier).isolated !== true) throw new Error('independent verifier requires read-only isolated runtime')
-        add(id+'.build','invoke',s.builder,deps,stageInputs,{...stageWhenMeta})
-        add(id,'verify',s.verifier,[...deps,id+'.build'],{...s.verifier_inputs,candidate:id+'.build.output'},{fresh:true})
+        const maxLocalRetries = typeof s.max_local_retries === 'number' ? s.max_local_retries : 0
+        calls += 2 * maxLocalRetries
+        const retryMeta = { max_local_retries: maxLocalRetries }
+        add(id+'.build','invoke',s.builder,deps,stageInputs,{...stageWhenMeta, ...retryMeta})
+        add(id,'verify',s.verifier,[...deps,id+'.build'],{...s.verifier_inputs,candidate:id+'.build.output'},{fresh:true, ...retryMeta})
         break
+      }
       case 'best_of_n': {
         if (!grant(s.agent).isolated) throw new Error('isolated runtime required')
         const keys=Array.from({length:s.count},(_,n)=>id+'.candidate'+n)
@@ -443,9 +464,11 @@ export function compilePlan(source: unknown, grants: Grants) {
       }
       case 'parallel_channels':
       case 'team_of_reviewers': {
+        const optional = validateOptionalAgents(s, agents)
         const keys=agents.map(role=>id+'.'+role)
-        agents.forEach((role,n)=>add(keys[n],'channel',role,deps,stageInputs,{...stageWhenMeta}))
-        add(id,kind==='parallel_channels'?'collect':'reviews','',keys,{})
+        agents.forEach((role,n)=>add(keys[n],'channel',role,deps,stageInputs,{...stageWhenMeta, ...(optional.has(role) ? { optional_channel: true } : {})}))
+        const optionalMembers = agents.filter(role => optional.has(role))
+        add(id,kind==='parallel_channels'?'collect':'reviews','',keys,{}, optionalMembers.length ? { optional_members: optionalMembers } : {})
         break
       }
       default: throw new Error('unsupported stage: '+id)

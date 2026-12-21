@@ -36,6 +36,8 @@ export interface TemporalWorkflowInput {
   input?: Record<string, unknown>
   context?: { artifacts?: unknown[]; decisions?: unknown[] }
   limits?: { maxRework?: number; maxTotalCalls?: number }
+  preseeded_outputs?: Record<string, unknown>
+  override_when_stages?: string[]
 }
 
 export interface TemporalBlockedInfo {

@@ -305,9 +305,22 @@ export async function planRequest(req: Request, session:string, env=process.env,
       validateManagedGrantMeta(member.role, meta)
     }
     for (const name of Object.keys(plan.inputs)) if(data.input?.[name]==null) throw new Error('missing input: '+name)
-    const receipt=await client.start({tenant,runId,subject:data.subject,capability:snapshot.capability,traceId:data.trace_id,manifest,
+    // Stage-2 resume-from-step: pass preseeded ancestor outputs and one-shot
+    // when overrides from the frozen AD snapshot to Temporal. Legacy runs
+    // without these keys keep the exact previous start payload.
+    const preseeded = snapshot.preseeded_outputs && typeof snapshot.preseeded_outputs === 'object' && !Array.isArray(snapshot.preseeded_outputs)
+      ? snapshot.preseeded_outputs as Record<string, unknown> : undefined
+    const overrideStages = Array.isArray(snapshot.override_when_stages)
+      ? snapshot.override_when_stages.filter((value: unknown): value is string => typeof value === 'string' && value.trim() !== '')
+      : undefined
+    const startInput: Parameters<typeof client.start>[0] = {
+      tenant,runId,subject:data.subject,capability:snapshot.capability,traceId:data.trace_id,manifest,
       planHash:digest([planHash,data.sha256,data.subject,data.input]),input:data.input,reportToAd:true,
-      limits:{maxRework:plan.limits.max_rework,maxTotalCalls:plan.limits.max_calls}})
+      limits:{maxRework:plan.limits.max_rework,maxTotalCalls:plan.limits.max_calls},
+      ...(preseeded && Object.keys(preseeded).length > 0 ? { preseeded_outputs: preseeded } : {}),
+      ...(overrideStages && overrideStages.length > 0 ? { override_when_stages: overrideStages } : {}),
+    }
+    const receipt=await client.start(startInput)
     return {status:'accepted',run_id:runId,workflow_id:receipt.workflowId,attached:receipt.existed}
   }
   if(!['request_rework','resume','cancel','pause'].includes(req.action))throw new Error('invalid decision or stale gate')

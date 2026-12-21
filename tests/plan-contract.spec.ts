@@ -75,3 +75,56 @@ test('compiled member meta carries when and allow_skipped_deps', () => {
   expect(byId.closure.meta.when).toBeUndefined()
   expect(byId.closure.meta.bindings.verdict).toBe('verify.output.verdict')
 })
+
+test('builder_verifier compiles max_local_retries into build and verify meta', () => {
+  const plan = {
+    api_version: 'dsh.plan/v1', id: 'bv_contract', version: 1, mode: 'fixed',
+    inputs: { scope: 'scope.v1' },
+    limits: { max_calls: 6, max_rework: 0, max_depth: 1 },
+    pipeline: {
+      pattern: 'combined_pipeline',
+      stages: [{
+        id: 'bv', pattern: 'builder_verifier', builder: 'builder', verifier: 'verifier',
+        inputs: { scope: '$input.scope' },
+        verifier_inputs: { candidate: '$candidate', evidence: '$input.scope' },
+        session: 'fresh', on_reject: 'request_decision', max_local_retries: 2, output: 'out.v1',
+      }],
+    },
+    result: 'bv.output',
+  }
+  const compiled = compilePlan(plan, {
+    builder: { family: 'fb', read_only: true },
+    verifier: { family: 'fv', read_only: true, isolated: true },
+  })
+  const byId = Object.fromEntries(compiled.manifest.members.map((member) => [member.member_id, member]))
+  expect(byId['bv.build'].meta.max_local_retries).toBe(2)
+  expect(byId.bv.meta.max_local_retries).toBe(2)
+  expect(byId.bv.meta.fresh).toBe(true)
+  expect(compiled.calls).toBe(6)
+})
+
+test('parallel channels compile optional_agents into channel and collect meta', () => {
+  const plan = {
+    api_version: 'dsh.plan/v1', id: 'optional_contract', version: 1, mode: 'fixed',
+    inputs: { scope: 'scope.v1' },
+    limits: { max_calls: 3, max_rework: 0, max_depth: 1 },
+    pipeline: {
+      pattern: 'combined_pipeline',
+      stages: [{
+        id: 'fan', pattern: 'parallel_channels', agents: ['a', 'b', 'c'], optional_agents: ['c'],
+        inputs: { scope: '$input.scope' }, join: 'all', output: 'out.v1',
+      }],
+    },
+    result: 'fan.output',
+  }
+  const compiled = compilePlan(plan, {
+    a: { family: 'fa', read_only: true },
+    b: { family: 'fb', read_only: true },
+    c: { family: 'fc', read_only: true },
+  })
+  const byId = Object.fromEntries(compiled.manifest.members.map((member) => [member.member_id, member]))
+  expect(byId['fan.c'].meta.optional_channel).toBe(true)
+  expect(byId['fan.a'].meta.optional_channel).toBeUndefined()
+  expect(byId['fan.b'].meta.optional_channel).toBeUndefined()
+  expect(byId.fan.meta.optional_members).toEqual(['c'])
+})

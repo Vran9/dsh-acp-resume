@@ -737,6 +737,15 @@ export const planSchema = {
                   "join": {
                     "const": "all"
                   },
+                  "optional_agents": {
+                    "type": "array",
+                    "minItems": 1,
+                    "uniqueItems": true,
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9_]*$"
+                    }
+                  },
                   "job_id": {
                     "type": "string",
                     "pattern": "^[a-z][a-z0-9_]*$"
@@ -936,6 +945,15 @@ export const planSchema = {
                   },
                   "join": {
                     "const": "all"
+                  },
+                  "optional_agents": {
+                    "type": "array",
+                    "minItems": 1,
+                    "uniqueItems": true,
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9_]*$"
+                    }
                   },
                   "job_id": {
                     "type": "string",
@@ -1158,6 +1176,12 @@ export const planSchema = {
                   },
                   "on_reject": {
                     "const": "request_decision"
+                  },
+                  "max_local_retries": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 2,
+                    "default": 0
                   },
                   "job_id": {
                     "type": "string",
