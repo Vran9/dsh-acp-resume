@@ -38,3 +38,40 @@ test('member stage without inputs or task is rejected to match Go ValidatePlan',
   }
   expect(() => compilePlan(plan, grants)).toThrow(/inputs or task/)
 })
+
+test('compiled member meta carries when and allow_skipped_deps', () => {
+  const plan = {
+    api_version: 'dsh.plan/v1', id: 'skip_contract', version: 1, mode: 'fixed',
+    inputs: { scope: 'scope.v1' },
+    limits: { max_calls: 3, max_rework: 0, max_depth: 1 },
+    pipeline: {
+      pattern: 'combined_pipeline',
+      stages: [
+        {
+          id: 'verify', kind: 'member', agent: 'writer', inputs: { scope: '$input.scope' }, output: 'verify.v1',
+          output_schema: {
+            type: 'object', additionalProperties: false, required: ['verdict'],
+            properties: { verdict: { type: 'string' } },
+          },
+        },
+        {
+          id: 'decision', kind: 'member', agent: 'writer', depends_on: ['verify'],
+          when: { ref: 'verify.output.verdict', op: 'eq', value: 'confirmed' },
+          inputs: { scope: '$input.scope', verdict: 'verify.output.verdict' }, output: 'decision.v1',
+        },
+        {
+          id: 'closure', kind: 'member', agent: 'writer', depends_on: ['verify', 'decision'],
+          allow_skipped_deps: ['decision'],
+          inputs: { scope: '$input.scope', verdict: 'verify.output.verdict' }, output: 'closure.v1',
+        },
+      ],
+    },
+    result: 'closure.output',
+  }
+  const compiled = compilePlan(plan, grants)
+  const byId = Object.fromEntries(compiled.manifest.members.map((member) => [member.member_id, member]))
+  expect(byId.decision.meta.when).toEqual({ ref: 'verify.output.verdict', op: 'eq', value: 'confirmed' })
+  expect(byId.closure.meta.allow_skipped_deps).toEqual(['decision'])
+  expect(byId.closure.meta.when).toBeUndefined()
+  expect(byId.closure.meta.bindings.verdict).toBe('verify.output.verdict')
+})

@@ -118,7 +118,7 @@ export const planSchema = {
                     "minProperties": 1,
                     "additionalProperties": {
                       "type": "string",
-                      "pattern": "^(\\$input\\.[a-z][a-z0-9_]*|[a-z][a-z0-9_]*\\.output)$"
+                      "pattern": "^(\\$input\\.[a-z][a-z0-9_]*(\\.[a-zA-Z0-9_]+){0,5}|\\$literal\\..+|[a-z][a-z0-9_]*\\.output(\\.[a-zA-Z0-9_]+){0,5})$"
                     }
                   },
                   "output": {
@@ -147,6 +147,135 @@ export const planSchema = {
                   "task": {
                     "type": "string",
                     "description": "optional constant task text; simple jobs use it as the task binding without explicit inputs"
+                  },
+                  "when": {
+                    "description": "optional deterministic condition; when false, stage is marked skipped without invoking experts",
+                    "oneOf": [
+                      {
+                        "type": "object",
+                        "required": [
+                          "ref",
+                          "op"
+                        ],
+                        "properties": {
+                          "ref": {
+                            "type": "string",
+                            "pattern": "^(\\$input\\.[a-z][a-z0-9_]*(\\.[a-zA-Z0-9_]+){0,5}|[a-z][a-z0-9_]*\\.output(\\.[a-zA-Z0-9_]+){0,5})$"
+                          },
+                          "op": {
+                            "enum": [
+                              "eq",
+                              "neq",
+                              "in",
+                              "not_in",
+                              "exists",
+                              "not_exists",
+                              "gt",
+                              "gte",
+                              "lt",
+                              "lte"
+                            ]
+                          },
+                          "value": {}
+                        },
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "required": [
+                          "all"
+                        ],
+                        "properties": {
+                          "all": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 8,
+                            "items": {
+                              "type": "object",
+                              "required": [
+                                "ref",
+                                "op"
+                              ],
+                              "properties": {
+                                "ref": {
+                                  "type": "string",
+                                  "pattern": "^(\\$input\\.[a-z][a-z0-9_]*(\\.[a-zA-Z0-9_]+){0,5}|[a-z][a-z0-9_]*\\.output(\\.[a-zA-Z0-9_]+){0,5})$"
+                                },
+                                "op": {
+                                  "enum": [
+                                    "eq",
+                                    "neq",
+                                    "in",
+                                    "not_in",
+                                    "exists",
+                                    "not_exists",
+                                    "gt",
+                                    "gte",
+                                    "lt",
+                                    "lte"
+                                  ]
+                                },
+                                "value": {}
+                              },
+                              "additionalProperties": false
+                            }
+                          }
+                        },
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "required": [
+                          "any"
+                        ],
+                        "properties": {
+                          "any": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 8,
+                            "items": {
+                              "type": "object",
+                              "required": [
+                                "ref",
+                                "op"
+                              ],
+                              "properties": {
+                                "ref": {
+                                  "type": "string",
+                                  "pattern": "^(\\$input\\.[a-z][a-z0-9_]*(\\.[a-zA-Z0-9_]+){0,5}|[a-z][a-z0-9_]*\\.output(\\.[a-zA-Z0-9_]+){0,5})$"
+                                },
+                                "op": {
+                                  "enum": [
+                                    "eq",
+                                    "neq",
+                                    "in",
+                                    "not_in",
+                                    "exists",
+                                    "not_exists",
+                                    "gt",
+                                    "gte",
+                                    "lt",
+                                    "lte"
+                                  ]
+                                },
+                                "value": {}
+                              },
+                              "additionalProperties": false
+                            }
+                          }
+                        },
+                        "additionalProperties": false
+                      }
+                    ]
+                  },
+                  "allow_skipped_deps": {
+                    "type": "array",
+                    "minItems": 1,
+                    "uniqueItems": true,
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9_]*$"
+                    }
                   }
                 },
                 "additionalProperties": false
@@ -184,7 +313,7 @@ export const planSchema = {
                     "minProperties": 1,
                     "additionalProperties": {
                       "type": "string",
-                      "pattern": "^(\\$input\\.[a-z][a-z0-9_]*|[a-z][a-z0-9_]*\\.output)$"
+                      "pattern": "^(\\$input\\.[a-z][a-z0-9_]*(\\.[a-zA-Z0-9_]+){0,5}|\\$literal\\..+|[a-z][a-z0-9_]*\\.output(\\.[a-zA-Z0-9_]+){0,5})$"
                     }
                   },
                   "output": {
@@ -208,6 +337,135 @@ export const planSchema = {
                   "output_schema": {
                     "type": "object",
                     "description": "optional step-level output schema overriding the selected job contract"
+                  },
+                  "when": {
+                    "description": "optional deterministic condition; when false, stage is marked skipped without invoking experts",
+                    "oneOf": [
+                      {
+                        "type": "object",
+                        "required": [
+                          "ref",
+                          "op"
+                        ],
+                        "properties": {
+                          "ref": {
+                            "type": "string",
+                            "pattern": "^(\\$input\\.[a-z][a-z0-9_]*(\\.[a-zA-Z0-9_]+){0,5}|[a-z][a-z0-9_]*\\.output(\\.[a-zA-Z0-9_]+){0,5})$"
+                          },
+                          "op": {
+                            "enum": [
+                              "eq",
+                              "neq",
+                              "in",
+                              "not_in",
+                              "exists",
+                              "not_exists",
+                              "gt",
+                              "gte",
+                              "lt",
+                              "lte"
+                            ]
+                          },
+                          "value": {}
+                        },
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "required": [
+                          "all"
+                        ],
+                        "properties": {
+                          "all": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 8,
+                            "items": {
+                              "type": "object",
+                              "required": [
+                                "ref",
+                                "op"
+                              ],
+                              "properties": {
+                                "ref": {
+                                  "type": "string",
+                                  "pattern": "^(\\$input\\.[a-z][a-z0-9_]*(\\.[a-zA-Z0-9_]+){0,5}|[a-z][a-z0-9_]*\\.output(\\.[a-zA-Z0-9_]+){0,5})$"
+                                },
+                                "op": {
+                                  "enum": [
+                                    "eq",
+                                    "neq",
+                                    "in",
+                                    "not_in",
+                                    "exists",
+                                    "not_exists",
+                                    "gt",
+                                    "gte",
+                                    "lt",
+                                    "lte"
+                                  ]
+                                },
+                                "value": {}
+                              },
+                              "additionalProperties": false
+                            }
+                          }
+                        },
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "required": [
+                          "any"
+                        ],
+                        "properties": {
+                          "any": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 8,
+                            "items": {
+                              "type": "object",
+                              "required": [
+                                "ref",
+                                "op"
+                              ],
+                              "properties": {
+                                "ref": {
+                                  "type": "string",
+                                  "pattern": "^(\\$input\\.[a-z][a-z0-9_]*(\\.[a-zA-Z0-9_]+){0,5}|[a-z][a-z0-9_]*\\.output(\\.[a-zA-Z0-9_]+){0,5})$"
+                                },
+                                "op": {
+                                  "enum": [
+                                    "eq",
+                                    "neq",
+                                    "in",
+                                    "not_in",
+                                    "exists",
+                                    "not_exists",
+                                    "gt",
+                                    "gte",
+                                    "lt",
+                                    "lte"
+                                  ]
+                                },
+                                "value": {}
+                              },
+                              "additionalProperties": false
+                            }
+                          }
+                        },
+                        "additionalProperties": false
+                      }
+                    ]
+                  },
+                  "allow_skipped_deps": {
+                    "type": "array",
+                    "minItems": 1,
+                    "uniqueItems": true,
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9_]*$"
+                    }
                   }
                 },
                 "additionalProperties": false
@@ -247,7 +505,7 @@ export const planSchema = {
                     "minProperties": 1,
                     "additionalProperties": {
                       "type": "string",
-                      "pattern": "^(\\$input\\.[a-z][a-z0-9_]*|[a-z][a-z0-9_]*\\.output)$"
+                      "pattern": "^(\\$input\\.[a-z][a-z0-9_]*(\\.[a-zA-Z0-9_]+){0,5}|\\$literal\\..+|[a-z][a-z0-9_]*\\.output(\\.[a-zA-Z0-9_]+){0,5})$"
                     }
                   },
                   "output": {
@@ -290,6 +548,135 @@ export const planSchema = {
                   "output_schema": {
                     "type": "object",
                     "description": "optional step-level output schema overriding the selected job contract"
+                  },
+                  "when": {
+                    "description": "optional deterministic condition; when false, stage is marked skipped without invoking experts",
+                    "oneOf": [
+                      {
+                        "type": "object",
+                        "required": [
+                          "ref",
+                          "op"
+                        ],
+                        "properties": {
+                          "ref": {
+                            "type": "string",
+                            "pattern": "^(\\$input\\.[a-z][a-z0-9_]*(\\.[a-zA-Z0-9_]+){0,5}|[a-z][a-z0-9_]*\\.output(\\.[a-zA-Z0-9_]+){0,5})$"
+                          },
+                          "op": {
+                            "enum": [
+                              "eq",
+                              "neq",
+                              "in",
+                              "not_in",
+                              "exists",
+                              "not_exists",
+                              "gt",
+                              "gte",
+                              "lt",
+                              "lte"
+                            ]
+                          },
+                          "value": {}
+                        },
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "required": [
+                          "all"
+                        ],
+                        "properties": {
+                          "all": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 8,
+                            "items": {
+                              "type": "object",
+                              "required": [
+                                "ref",
+                                "op"
+                              ],
+                              "properties": {
+                                "ref": {
+                                  "type": "string",
+                                  "pattern": "^(\\$input\\.[a-z][a-z0-9_]*(\\.[a-zA-Z0-9_]+){0,5}|[a-z][a-z0-9_]*\\.output(\\.[a-zA-Z0-9_]+){0,5})$"
+                                },
+                                "op": {
+                                  "enum": [
+                                    "eq",
+                                    "neq",
+                                    "in",
+                                    "not_in",
+                                    "exists",
+                                    "not_exists",
+                                    "gt",
+                                    "gte",
+                                    "lt",
+                                    "lte"
+                                  ]
+                                },
+                                "value": {}
+                              },
+                              "additionalProperties": false
+                            }
+                          }
+                        },
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "required": [
+                          "any"
+                        ],
+                        "properties": {
+                          "any": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 8,
+                            "items": {
+                              "type": "object",
+                              "required": [
+                                "ref",
+                                "op"
+                              ],
+                              "properties": {
+                                "ref": {
+                                  "type": "string",
+                                  "pattern": "^(\\$input\\.[a-z][a-z0-9_]*(\\.[a-zA-Z0-9_]+){0,5}|[a-z][a-z0-9_]*\\.output(\\.[a-zA-Z0-9_]+){0,5})$"
+                                },
+                                "op": {
+                                  "enum": [
+                                    "eq",
+                                    "neq",
+                                    "in",
+                                    "not_in",
+                                    "exists",
+                                    "not_exists",
+                                    "gt",
+                                    "gte",
+                                    "lt",
+                                    "lte"
+                                  ]
+                                },
+                                "value": {}
+                              },
+                              "additionalProperties": false
+                            }
+                          }
+                        },
+                        "additionalProperties": false
+                      }
+                    ]
+                  },
+                  "allow_skipped_deps": {
+                    "type": "array",
+                    "minItems": 1,
+                    "uniqueItems": true,
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9_]*$"
+                    }
                   }
                 },
                 "additionalProperties": false
@@ -328,7 +715,7 @@ export const planSchema = {
                     "minProperties": 1,
                     "additionalProperties": {
                       "type": "string",
-                      "pattern": "^(\\$input\\.[a-z][a-z0-9_]*|[a-z][a-z0-9_]*\\.output)$"
+                      "pattern": "^(\\$input\\.[a-z][a-z0-9_]*(\\.[a-zA-Z0-9_]+){0,5}|\\$literal\\..+|[a-z][a-z0-9_]*\\.output(\\.[a-zA-Z0-9_]+){0,5})$"
                     }
                   },
                   "output": {
@@ -361,6 +748,135 @@ export const planSchema = {
                   "output_schema": {
                     "type": "object",
                     "description": "optional step-level output schema overriding the selected job contract"
+                  },
+                  "when": {
+                    "description": "optional deterministic condition; when false, stage is marked skipped without invoking experts",
+                    "oneOf": [
+                      {
+                        "type": "object",
+                        "required": [
+                          "ref",
+                          "op"
+                        ],
+                        "properties": {
+                          "ref": {
+                            "type": "string",
+                            "pattern": "^(\\$input\\.[a-z][a-z0-9_]*(\\.[a-zA-Z0-9_]+){0,5}|[a-z][a-z0-9_]*\\.output(\\.[a-zA-Z0-9_]+){0,5})$"
+                          },
+                          "op": {
+                            "enum": [
+                              "eq",
+                              "neq",
+                              "in",
+                              "not_in",
+                              "exists",
+                              "not_exists",
+                              "gt",
+                              "gte",
+                              "lt",
+                              "lte"
+                            ]
+                          },
+                          "value": {}
+                        },
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "required": [
+                          "all"
+                        ],
+                        "properties": {
+                          "all": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 8,
+                            "items": {
+                              "type": "object",
+                              "required": [
+                                "ref",
+                                "op"
+                              ],
+                              "properties": {
+                                "ref": {
+                                  "type": "string",
+                                  "pattern": "^(\\$input\\.[a-z][a-z0-9_]*(\\.[a-zA-Z0-9_]+){0,5}|[a-z][a-z0-9_]*\\.output(\\.[a-zA-Z0-9_]+){0,5})$"
+                                },
+                                "op": {
+                                  "enum": [
+                                    "eq",
+                                    "neq",
+                                    "in",
+                                    "not_in",
+                                    "exists",
+                                    "not_exists",
+                                    "gt",
+                                    "gte",
+                                    "lt",
+                                    "lte"
+                                  ]
+                                },
+                                "value": {}
+                              },
+                              "additionalProperties": false
+                            }
+                          }
+                        },
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "required": [
+                          "any"
+                        ],
+                        "properties": {
+                          "any": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 8,
+                            "items": {
+                              "type": "object",
+                              "required": [
+                                "ref",
+                                "op"
+                              ],
+                              "properties": {
+                                "ref": {
+                                  "type": "string",
+                                  "pattern": "^(\\$input\\.[a-z][a-z0-9_]*(\\.[a-zA-Z0-9_]+){0,5}|[a-z][a-z0-9_]*\\.output(\\.[a-zA-Z0-9_]+){0,5})$"
+                                },
+                                "op": {
+                                  "enum": [
+                                    "eq",
+                                    "neq",
+                                    "in",
+                                    "not_in",
+                                    "exists",
+                                    "not_exists",
+                                    "gt",
+                                    "gte",
+                                    "lt",
+                                    "lte"
+                                  ]
+                                },
+                                "value": {}
+                              },
+                              "additionalProperties": false
+                            }
+                          }
+                        },
+                        "additionalProperties": false
+                      }
+                    ]
+                  },
+                  "allow_skipped_deps": {
+                    "type": "array",
+                    "minItems": 1,
+                    "uniqueItems": true,
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9_]*$"
+                    }
                   }
                 },
                 "additionalProperties": false
@@ -399,7 +915,7 @@ export const planSchema = {
                     "minProperties": 1,
                     "additionalProperties": {
                       "type": "string",
-                      "pattern": "^(\\$input\\.[a-z][a-z0-9_]*|[a-z][a-z0-9_]*\\.output)$"
+                      "pattern": "^(\\$input\\.[a-z][a-z0-9_]*(\\.[a-zA-Z0-9_]+){0,5}|\\$literal\\..+|[a-z][a-z0-9_]*\\.output(\\.[a-zA-Z0-9_]+){0,5})$"
                     }
                   },
                   "output": {
@@ -432,6 +948,135 @@ export const planSchema = {
                   "output_schema": {
                     "type": "object",
                     "description": "optional step-level output schema overriding the selected job contract"
+                  },
+                  "when": {
+                    "description": "optional deterministic condition; when false, stage is marked skipped without invoking experts",
+                    "oneOf": [
+                      {
+                        "type": "object",
+                        "required": [
+                          "ref",
+                          "op"
+                        ],
+                        "properties": {
+                          "ref": {
+                            "type": "string",
+                            "pattern": "^(\\$input\\.[a-z][a-z0-9_]*(\\.[a-zA-Z0-9_]+){0,5}|[a-z][a-z0-9_]*\\.output(\\.[a-zA-Z0-9_]+){0,5})$"
+                          },
+                          "op": {
+                            "enum": [
+                              "eq",
+                              "neq",
+                              "in",
+                              "not_in",
+                              "exists",
+                              "not_exists",
+                              "gt",
+                              "gte",
+                              "lt",
+                              "lte"
+                            ]
+                          },
+                          "value": {}
+                        },
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "required": [
+                          "all"
+                        ],
+                        "properties": {
+                          "all": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 8,
+                            "items": {
+                              "type": "object",
+                              "required": [
+                                "ref",
+                                "op"
+                              ],
+                              "properties": {
+                                "ref": {
+                                  "type": "string",
+                                  "pattern": "^(\\$input\\.[a-z][a-z0-9_]*(\\.[a-zA-Z0-9_]+){0,5}|[a-z][a-z0-9_]*\\.output(\\.[a-zA-Z0-9_]+){0,5})$"
+                                },
+                                "op": {
+                                  "enum": [
+                                    "eq",
+                                    "neq",
+                                    "in",
+                                    "not_in",
+                                    "exists",
+                                    "not_exists",
+                                    "gt",
+                                    "gte",
+                                    "lt",
+                                    "lte"
+                                  ]
+                                },
+                                "value": {}
+                              },
+                              "additionalProperties": false
+                            }
+                          }
+                        },
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "required": [
+                          "any"
+                        ],
+                        "properties": {
+                          "any": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 8,
+                            "items": {
+                              "type": "object",
+                              "required": [
+                                "ref",
+                                "op"
+                              ],
+                              "properties": {
+                                "ref": {
+                                  "type": "string",
+                                  "pattern": "^(\\$input\\.[a-z][a-z0-9_]*(\\.[a-zA-Z0-9_]+){0,5}|[a-z][a-z0-9_]*\\.output(\\.[a-zA-Z0-9_]+){0,5})$"
+                                },
+                                "op": {
+                                  "enum": [
+                                    "eq",
+                                    "neq",
+                                    "in",
+                                    "not_in",
+                                    "exists",
+                                    "not_exists",
+                                    "gt",
+                                    "gte",
+                                    "lt",
+                                    "lte"
+                                  ]
+                                },
+                                "value": {}
+                              },
+                              "additionalProperties": false
+                            }
+                          }
+                        },
+                        "additionalProperties": false
+                      }
+                    ]
+                  },
+                  "allow_skipped_deps": {
+                    "type": "array",
+                    "minItems": 1,
+                    "uniqueItems": true,
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9_]*$"
+                    }
                   }
                 },
                 "additionalProperties": false
@@ -473,7 +1118,7 @@ export const planSchema = {
                     "minProperties": 1,
                     "additionalProperties": {
                       "type": "string",
-                      "pattern": "^(\\$input\\.[a-z][a-z0-9_]*|[a-z][a-z0-9_]*\\.output)$"
+                      "pattern": "^(\\$input\\.[a-z][a-z0-9_]*(\\.[a-zA-Z0-9_]+){0,5}|\\$literal\\..+|[a-z][a-z0-9_]*\\.output(\\.[a-zA-Z0-9_]+){0,5})$"
                     }
                   },
                   "output": {
@@ -503,7 +1148,7 @@ export const planSchema = {
                       },
                       "evidence": {
                         "type": "string",
-                        "pattern": "^(\\$input\\.[a-z][a-z0-9_]*|[a-z][a-z0-9_]*\\.output)$"
+                        "pattern": "^(\\$input\\.[a-z][a-z0-9_]*(\\.[a-zA-Z0-9_]+){0,5}|\\$literal\\..+|[a-z][a-z0-9_]*\\.output(\\.[a-zA-Z0-9_]+){0,5})$"
                       }
                     },
                     "additionalProperties": false
@@ -525,6 +1170,135 @@ export const planSchema = {
                   "output_schema": {
                     "type": "object",
                     "description": "optional step-level output schema overriding the selected job contract"
+                  },
+                  "when": {
+                    "description": "optional deterministic condition; when false, stage is marked skipped without invoking experts",
+                    "oneOf": [
+                      {
+                        "type": "object",
+                        "required": [
+                          "ref",
+                          "op"
+                        ],
+                        "properties": {
+                          "ref": {
+                            "type": "string",
+                            "pattern": "^(\\$input\\.[a-z][a-z0-9_]*(\\.[a-zA-Z0-9_]+){0,5}|[a-z][a-z0-9_]*\\.output(\\.[a-zA-Z0-9_]+){0,5})$"
+                          },
+                          "op": {
+                            "enum": [
+                              "eq",
+                              "neq",
+                              "in",
+                              "not_in",
+                              "exists",
+                              "not_exists",
+                              "gt",
+                              "gte",
+                              "lt",
+                              "lte"
+                            ]
+                          },
+                          "value": {}
+                        },
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "required": [
+                          "all"
+                        ],
+                        "properties": {
+                          "all": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 8,
+                            "items": {
+                              "type": "object",
+                              "required": [
+                                "ref",
+                                "op"
+                              ],
+                              "properties": {
+                                "ref": {
+                                  "type": "string",
+                                  "pattern": "^(\\$input\\.[a-z][a-z0-9_]*(\\.[a-zA-Z0-9_]+){0,5}|[a-z][a-z0-9_]*\\.output(\\.[a-zA-Z0-9_]+){0,5})$"
+                                },
+                                "op": {
+                                  "enum": [
+                                    "eq",
+                                    "neq",
+                                    "in",
+                                    "not_in",
+                                    "exists",
+                                    "not_exists",
+                                    "gt",
+                                    "gte",
+                                    "lt",
+                                    "lte"
+                                  ]
+                                },
+                                "value": {}
+                              },
+                              "additionalProperties": false
+                            }
+                          }
+                        },
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "required": [
+                          "any"
+                        ],
+                        "properties": {
+                          "any": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 8,
+                            "items": {
+                              "type": "object",
+                              "required": [
+                                "ref",
+                                "op"
+                              ],
+                              "properties": {
+                                "ref": {
+                                  "type": "string",
+                                  "pattern": "^(\\$input\\.[a-z][a-z0-9_]*(\\.[a-zA-Z0-9_]+){0,5}|[a-z][a-z0-9_]*\\.output(\\.[a-zA-Z0-9_]+){0,5})$"
+                                },
+                                "op": {
+                                  "enum": [
+                                    "eq",
+                                    "neq",
+                                    "in",
+                                    "not_in",
+                                    "exists",
+                                    "not_exists",
+                                    "gt",
+                                    "gte",
+                                    "lt",
+                                    "lte"
+                                  ]
+                                },
+                                "value": {}
+                              },
+                              "additionalProperties": false
+                            }
+                          }
+                        },
+                        "additionalProperties": false
+                      }
+                    ]
+                  },
+                  "allow_skipped_deps": {
+                    "type": "array",
+                    "minItems": 1,
+                    "uniqueItems": true,
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9_]*$"
+                    }
                   }
                 },
                 "additionalProperties": false
@@ -587,6 +1361,135 @@ export const planSchema = {
                   "output_schema": {
                     "type": "object",
                     "description": "optional step-level output schema overriding the selected job contract"
+                  },
+                  "when": {
+                    "description": "optional deterministic condition; when false, stage is marked skipped without invoking experts",
+                    "oneOf": [
+                      {
+                        "type": "object",
+                        "required": [
+                          "ref",
+                          "op"
+                        ],
+                        "properties": {
+                          "ref": {
+                            "type": "string",
+                            "pattern": "^(\\$input\\.[a-z][a-z0-9_]*(\\.[a-zA-Z0-9_]+){0,5}|[a-z][a-z0-9_]*\\.output(\\.[a-zA-Z0-9_]+){0,5})$"
+                          },
+                          "op": {
+                            "enum": [
+                              "eq",
+                              "neq",
+                              "in",
+                              "not_in",
+                              "exists",
+                              "not_exists",
+                              "gt",
+                              "gte",
+                              "lt",
+                              "lte"
+                            ]
+                          },
+                          "value": {}
+                        },
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "required": [
+                          "all"
+                        ],
+                        "properties": {
+                          "all": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 8,
+                            "items": {
+                              "type": "object",
+                              "required": [
+                                "ref",
+                                "op"
+                              ],
+                              "properties": {
+                                "ref": {
+                                  "type": "string",
+                                  "pattern": "^(\\$input\\.[a-z][a-z0-9_]*(\\.[a-zA-Z0-9_]+){0,5}|[a-z][a-z0-9_]*\\.output(\\.[a-zA-Z0-9_]+){0,5})$"
+                                },
+                                "op": {
+                                  "enum": [
+                                    "eq",
+                                    "neq",
+                                    "in",
+                                    "not_in",
+                                    "exists",
+                                    "not_exists",
+                                    "gt",
+                                    "gte",
+                                    "lt",
+                                    "lte"
+                                  ]
+                                },
+                                "value": {}
+                              },
+                              "additionalProperties": false
+                            }
+                          }
+                        },
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "required": [
+                          "any"
+                        ],
+                        "properties": {
+                          "any": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 8,
+                            "items": {
+                              "type": "object",
+                              "required": [
+                                "ref",
+                                "op"
+                              ],
+                              "properties": {
+                                "ref": {
+                                  "type": "string",
+                                  "pattern": "^(\\$input\\.[a-z][a-z0-9_]*(\\.[a-zA-Z0-9_]+){0,5}|[a-z][a-z0-9_]*\\.output(\\.[a-zA-Z0-9_]+){0,5})$"
+                                },
+                                "op": {
+                                  "enum": [
+                                    "eq",
+                                    "neq",
+                                    "in",
+                                    "not_in",
+                                    "exists",
+                                    "not_exists",
+                                    "gt",
+                                    "gte",
+                                    "lt",
+                                    "lte"
+                                  ]
+                                },
+                                "value": {}
+                              },
+                              "additionalProperties": false
+                            }
+                          }
+                        },
+                        "additionalProperties": false
+                      }
+                    ]
+                  },
+                  "allow_skipped_deps": {
+                    "type": "array",
+                    "minItems": 1,
+                    "uniqueItems": true,
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9_]*$"
+                    }
                   }
                 },
                 "additionalProperties": false
@@ -628,7 +1531,7 @@ export const planSchema = {
                     "minProperties": 1,
                     "additionalProperties": {
                       "type": "string",
-                      "pattern": "^(\\$input\\.[a-z][a-z0-9_]*|[a-z][a-z0-9_]*\\.output)$"
+                      "pattern": "^(\\$input\\.[a-z][a-z0-9_]*(\\.[a-zA-Z0-9_]+){0,5}|\\$literal\\..+|[a-z][a-z0-9_]*\\.output(\\.[a-zA-Z0-9_]+){0,5})$"
                     }
                   },
                   "output": {
@@ -670,6 +1573,135 @@ export const planSchema = {
                   "output_schema": {
                     "type": "object",
                     "description": "optional step-level output schema overriding the selected job contract"
+                  },
+                  "when": {
+                    "description": "optional deterministic condition; when false, stage is marked skipped without invoking experts",
+                    "oneOf": [
+                      {
+                        "type": "object",
+                        "required": [
+                          "ref",
+                          "op"
+                        ],
+                        "properties": {
+                          "ref": {
+                            "type": "string",
+                            "pattern": "^(\\$input\\.[a-z][a-z0-9_]*(\\.[a-zA-Z0-9_]+){0,5}|[a-z][a-z0-9_]*\\.output(\\.[a-zA-Z0-9_]+){0,5})$"
+                          },
+                          "op": {
+                            "enum": [
+                              "eq",
+                              "neq",
+                              "in",
+                              "not_in",
+                              "exists",
+                              "not_exists",
+                              "gt",
+                              "gte",
+                              "lt",
+                              "lte"
+                            ]
+                          },
+                          "value": {}
+                        },
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "required": [
+                          "all"
+                        ],
+                        "properties": {
+                          "all": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 8,
+                            "items": {
+                              "type": "object",
+                              "required": [
+                                "ref",
+                                "op"
+                              ],
+                              "properties": {
+                                "ref": {
+                                  "type": "string",
+                                  "pattern": "^(\\$input\\.[a-z][a-z0-9_]*(\\.[a-zA-Z0-9_]+){0,5}|[a-z][a-z0-9_]*\\.output(\\.[a-zA-Z0-9_]+){0,5})$"
+                                },
+                                "op": {
+                                  "enum": [
+                                    "eq",
+                                    "neq",
+                                    "in",
+                                    "not_in",
+                                    "exists",
+                                    "not_exists",
+                                    "gt",
+                                    "gte",
+                                    "lt",
+                                    "lte"
+                                  ]
+                                },
+                                "value": {}
+                              },
+                              "additionalProperties": false
+                            }
+                          }
+                        },
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "required": [
+                          "any"
+                        ],
+                        "properties": {
+                          "any": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 8,
+                            "items": {
+                              "type": "object",
+                              "required": [
+                                "ref",
+                                "op"
+                              ],
+                              "properties": {
+                                "ref": {
+                                  "type": "string",
+                                  "pattern": "^(\\$input\\.[a-z][a-z0-9_]*(\\.[a-zA-Z0-9_]+){0,5}|[a-z][a-z0-9_]*\\.output(\\.[a-zA-Z0-9_]+){0,5})$"
+                                },
+                                "op": {
+                                  "enum": [
+                                    "eq",
+                                    "neq",
+                                    "in",
+                                    "not_in",
+                                    "exists",
+                                    "not_exists",
+                                    "gt",
+                                    "gte",
+                                    "lt",
+                                    "lte"
+                                  ]
+                                },
+                                "value": {}
+                              },
+                              "additionalProperties": false
+                            }
+                          }
+                        },
+                        "additionalProperties": false
+                      }
+                    ]
+                  },
+                  "allow_skipped_deps": {
+                    "type": "array",
+                    "minItems": 1,
+                    "uniqueItems": true,
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9_]*$"
+                    }
                   }
                 },
                 "additionalProperties": false
@@ -712,7 +1744,7 @@ export const planSchema = {
                     "minProperties": 1,
                     "additionalProperties": {
                       "type": "string",
-                      "pattern": "^(\\$input\\.[a-z][a-z0-9_]*|[a-z][a-z0-9_]*\\.output)$"
+                      "pattern": "^(\\$input\\.[a-z][a-z0-9_]*(\\.[a-zA-Z0-9_]+){0,5}|\\$literal\\..+|[a-z][a-z0-9_]*\\.output(\\.[a-zA-Z0-9_]+){0,5})$"
                     }
                   },
                   "output": {
@@ -755,6 +1787,135 @@ export const planSchema = {
                   "output_schema": {
                     "type": "object",
                     "description": "optional step-level output schema overriding the selected job contract"
+                  },
+                  "when": {
+                    "description": "optional deterministic condition; when false, stage is marked skipped without invoking experts",
+                    "oneOf": [
+                      {
+                        "type": "object",
+                        "required": [
+                          "ref",
+                          "op"
+                        ],
+                        "properties": {
+                          "ref": {
+                            "type": "string",
+                            "pattern": "^(\\$input\\.[a-z][a-z0-9_]*(\\.[a-zA-Z0-9_]+){0,5}|[a-z][a-z0-9_]*\\.output(\\.[a-zA-Z0-9_]+){0,5})$"
+                          },
+                          "op": {
+                            "enum": [
+                              "eq",
+                              "neq",
+                              "in",
+                              "not_in",
+                              "exists",
+                              "not_exists",
+                              "gt",
+                              "gte",
+                              "lt",
+                              "lte"
+                            ]
+                          },
+                          "value": {}
+                        },
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "required": [
+                          "all"
+                        ],
+                        "properties": {
+                          "all": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 8,
+                            "items": {
+                              "type": "object",
+                              "required": [
+                                "ref",
+                                "op"
+                              ],
+                              "properties": {
+                                "ref": {
+                                  "type": "string",
+                                  "pattern": "^(\\$input\\.[a-z][a-z0-9_]*(\\.[a-zA-Z0-9_]+){0,5}|[a-z][a-z0-9_]*\\.output(\\.[a-zA-Z0-9_]+){0,5})$"
+                                },
+                                "op": {
+                                  "enum": [
+                                    "eq",
+                                    "neq",
+                                    "in",
+                                    "not_in",
+                                    "exists",
+                                    "not_exists",
+                                    "gt",
+                                    "gte",
+                                    "lt",
+                                    "lte"
+                                  ]
+                                },
+                                "value": {}
+                              },
+                              "additionalProperties": false
+                            }
+                          }
+                        },
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "required": [
+                          "any"
+                        ],
+                        "properties": {
+                          "any": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 8,
+                            "items": {
+                              "type": "object",
+                              "required": [
+                                "ref",
+                                "op"
+                              ],
+                              "properties": {
+                                "ref": {
+                                  "type": "string",
+                                  "pattern": "^(\\$input\\.[a-z][a-z0-9_]*(\\.[a-zA-Z0-9_]+){0,5}|[a-z][a-z0-9_]*\\.output(\\.[a-zA-Z0-9_]+){0,5})$"
+                                },
+                                "op": {
+                                  "enum": [
+                                    "eq",
+                                    "neq",
+                                    "in",
+                                    "not_in",
+                                    "exists",
+                                    "not_exists",
+                                    "gt",
+                                    "gte",
+                                    "lt",
+                                    "lte"
+                                  ]
+                                },
+                                "value": {}
+                              },
+                              "additionalProperties": false
+                            }
+                          }
+                        },
+                        "additionalProperties": false
+                      }
+                    ]
+                  },
+                  "allow_skipped_deps": {
+                    "type": "array",
+                    "minItems": 1,
+                    "uniqueItems": true,
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9_]*$"
+                    }
                   }
                 },
                 "additionalProperties": false
