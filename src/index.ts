@@ -31,9 +31,10 @@ import { acpConfigurationFailure, type AcpRunSpec, DEFAULT_DISPOSE_EOF_GRACE_MS,
 import { AcpSessionPool, DEFAULT_BACKEND, type BackendSpec } from './pool.js'
 import { asyncPlanTool, backendStatusTool, chatSendTool, chatStaticTools, chatUsageTool, chatWorkflowCallTool, chatWorkflowContextTool, chatWorkflowResumeTool, chatWorkflowTool, teamListName, teamListTool, type ChatJobsFace, type RoleSupport } from './tools.js'
 import { agentTools } from './agent-tools.js'
+import { prepareAgentChatDirectSend, type AgentConnection } from './agent-catalog.js'
 import { UsageService } from './usage.js'
 import { registerAgentCatalogPrompt, registerTeamPrompt } from './team-prompt.js'
-import { AcpResumeInfoService, AcpResumePanelService } from './panel.js'
+import { AcpResumeInfoService, AcpResumePanelService, type PanelChatDeps } from './panel.js'
 import type { AcpSessionSpec, AcpSteerMode } from './connection.js'
 import { backendSteerModeFor } from './backend-compatibility.js'
 import { type AgentEngineSetting, buildChildArgs, type ModelSelect } from './engine.js'
@@ -675,6 +676,52 @@ export function apply(ctx: Context, config: LiveConfig): void {
       })
       // Registered in the tools scope: the tools are revoked when the service goes away.
       const chatPool = pool
+      const registerConnectionBackend = (connection: AgentConnection): string => {
+        const role = (connection.role || connection.agent_id).trim()
+        const endpoint = connection.connection.endpoint_url?.trim() ?? ''
+        if (!role || !endpoint) throw new Error('AD agent connection is missing role or endpoint')
+        const binding = connection.connection.managed_binding
+        const backendName = connection.connection.kind === 'managed_acp'
+          ? `ad_managed_${role}_v${binding?.agent_version}_${binding?.definition_hash}`
+          : `ad_${role}`
+        const existing = chatPool.getBackend(backendName)
+        if (existing !== undefined && existing.specBase.args[0] === endpoint) return backendName
+        chatPool.registerBackend({
+          name: backendName,
+          description: connection.name || backendName,
+          specBase: {
+            command: resolved.agentCatalogCommand || resolved.command,
+            args: [endpoint],
+            permission: 'reject',
+            env: { ...resolved.env },
+            disposeEofGraceMs: resolved.disposeEofGraceMs,
+            disposeGraceMs: resolved.disposeGraceMs,
+            spawn: spec => ctx.subprocess.spawn(spec),
+            onError: (error, stopReason) => {
+              ctx.logger.warn(`acp-resume agent chat child failed (${stopReason}): ${error.message}`)
+            },
+          },
+        })
+        readiness.registerDynamic({
+          id: backendName,
+          label: connection.name || backendName,
+          command: resolved.agentCatalogCommand || resolved.command,
+          args: [endpoint],
+          env: { ...resolved.env },
+          kind: undefined,
+          protocol: 'acp',
+          configured: true,
+        })
+        return backendName
+      }
+      // Direct sidebar follow-up on an `agent_chat:` expert refreshes its
+      // short-lived managed binding grant (and backend endpoint) per send.
+      const prepareDirectSend: NonNullable<PanelChatDeps['prepareDirectSend']> = (ownerSessionId, chatInfo) =>
+        prepareAgentChatDirectSend(ownerSessionId, chatInfo, {
+          catalogEnabled: resolved.agentCatalog.get(),
+          env: process.env,
+          registerConnectionBackend,
+        })
       usage ??= new UsageService(chatPool, undefined, undefined, () => new Set(readiness.snapshot().backends.filter(row => row.readiness === 'ready').map(row => row.id)))
       if (Object.values(resolved.backends ?? {}).some(backend => backend.protocol === 'codex')) {
         const usageTool = chatUsageTool(usage)
@@ -707,44 +754,7 @@ export function apply(ctx: Context, config: LiveConfig): void {
             env: process.env,
             getJobs: () => toolScope.get('jobs') as ChatJobsFace | undefined,
             workspaceDirFor: agent => agent === undefined ? undefined : sessionWorkingDirectory(ctx, agent),
-            registerConnectionBackend: connection => {
-              const role = (connection.role || connection.agent_id).trim()
-              const endpoint = connection.connection.endpoint_url?.trim() ?? ''
-              if (!role || !endpoint) throw new Error('AD agent connection is missing role or endpoint')
-              const binding = connection.connection.managed_binding
-              const backendName = connection.connection.kind === 'managed_acp'
-                ? `ad_managed_${role}_v${binding?.agent_version}_${binding?.definition_hash}`
-                : `ad_${role}`
-              const existing = chatPool.getBackend(backendName)
-              if (existing !== undefined && existing.specBase.args[0] === endpoint) return backendName
-              chatPool.registerBackend({
-                name: backendName,
-                description: connection.name || backendName,
-                specBase: {
-                  command: resolved.agentCatalogCommand || resolved.command,
-                  args: [endpoint],
-                  permission: 'reject',
-                  env: { ...resolved.env },
-                  disposeEofGraceMs: resolved.disposeEofGraceMs,
-                  disposeGraceMs: resolved.disposeGraceMs,
-                  spawn: spec => ctx.subprocess.spawn(spec),
-                  onError: (error, stopReason) => {
-                    ctx.logger.warn(`acp-resume agent chat child failed (${stopReason}): ${error.message}`)
-                  },
-                },
-              })
-              readiness.registerDynamic({
-                id: backendName,
-                label: connection.name || backendName,
-                command: resolved.agentCatalogCommand || resolved.command,
-                args: [endpoint],
-                env: { ...resolved.env },
-                kind: undefined,
-                protocol: 'acp',
-                configured: true,
-              })
-              return backendName
-            },
+            registerConnectionBackend,
             permissionResolverFor,
           })
           for (const definition of definitions) toolScope.effect(() => toolScope.tools.register(definition))
@@ -798,6 +808,7 @@ export function apply(ctx: Context, config: LiveConfig): void {
           permissionResolverFor: owner => permissionResolverFor(
             (ctx.get('agents') as { get(id: string): Agent | undefined } | undefined)?.get(owner),
           ),
+          prepareDirectSend,
         },
         workflowRuntime,
         eventSinks,

@@ -262,6 +262,70 @@ export async function fetchAgentConnection(
   }
 }
 
+/**
+ * Validate a managed-agent chat binding with the same strictness `agent_chat`
+ * uses. Chat bindings are short-lived grants scoped to one DSH session; a
+ * missing field or mismatched session means the expert must be rediscovered.
+ */
+export function requireManagedChatBinding(connection: AgentConnection, ownerSessionId: string): Record<string, unknown> {
+  const binding = connection.connection.managed_binding
+  if (!binding || binding.purpose !== 'chat' || binding.agent_id !== connection.agent_id
+      || binding.run_id !== 'chat:' + ownerSessionId || !binding.grant || !binding.agent_version || !binding.definition_hash) {
+    throw new Error('托管专家聊天授权不完整或会话不匹配，请重新发现专家')
+  }
+  return binding
+}
+
+/** Transient metadata prepared for one direct sidebar send; never persisted to the registry. */
+export interface DirectSendMeta {
+  readonly turnMeta?: Record<string, unknown>
+  readonly requestMeta?: {
+    readonly sessionNew?: Record<string, unknown>
+    readonly sessionLoad?: Record<string, unknown>
+  }
+}
+
+export interface PrepareAgentChatDirectSendOptions {
+  readonly catalogEnabled: boolean
+  readonly env?: NodeJS.ProcessEnv
+  readonly send?: typeof fetch
+  readonly registerConnectionBackend: (connection: AgentConnection) => string
+}
+
+/**
+ * Refresh the managed binding for an `agent_chat:<agent_id>` chat before a
+ * direct sidebar follow-up. Non-agent-chat chats and builtin experts need no
+ * transient metadata (builtin still refreshes its registered endpoint).
+ */
+export async function prepareAgentChatDirectSend(
+  ownerSessionId: string,
+  chatInfo: { readonly label?: string },
+  options: PrepareAgentChatDirectSendOptions,
+): Promise<DirectSendMeta | undefined> {
+  if (!options.catalogEnabled) return undefined
+  const label = chatInfo.label?.trim() ?? ''
+  if (!label.startsWith('agent_chat:')) return undefined
+  const agentId = label.slice('agent_chat:'.length).trim()
+  if (!agentId) throw new Error('agent_chat label is missing agent_id')
+  const connection = await fetchAgentConnection(ownerSessionId, agentId, 'chat', options.env ?? process.env, options.send ?? fetch)
+  if (connection.connection.kind === 'managed_acp') {
+    const binding = requireManagedChatBinding(connection, ownerSessionId)
+    options.registerConnectionBackend(connection)
+    return {
+      turnMeta: { managed_agent_v1: binding },
+      requestMeta: {
+        sessionNew: { managed_agent_v1: binding },
+        sessionLoad: { managed_agent_v1: binding },
+      },
+    }
+  }
+  if (connection.connection.kind === 'builtin_acp') {
+    options.registerConnectionBackend(connection)
+    return undefined
+  }
+  throw new Error('该专家当前不支持 ACP 直连对话；请使用 agent_delegate 委派正式任务')
+}
+
 export async function fetchAgentWorkflows(
   session: string,
   query: string,

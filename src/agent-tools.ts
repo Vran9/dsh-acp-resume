@@ -18,6 +18,7 @@ import {
   fetchAgentWorkflows,
   registerChatWorkflow,
   requireChatContext,
+  requireManagedChatBinding,
   type AgentCatalog,
   type AgentCatalogItem,
   type AgentCatalogJob,
@@ -245,11 +246,7 @@ export function agentTools(options: AgentToolsOptions): ToolDefinitionOf[] {
       const session = sessionOf(exec)
       const connection = await fetchAgentConnection(session, args.agent_id, 'chat', env, sendImpl)
       const managed = connection.connection.kind === 'managed_acp'
-      const binding = connection.connection.managed_binding
-      if (managed && (!binding || binding.purpose !== 'chat' || binding.agent_id !== connection.agent_id
-          || binding.run_id !== 'chat:' + session || !binding.grant || !binding.agent_version || !binding.definition_hash)) {
-        throw new Error('托管专家聊天授权不完整或会话不匹配，请重新发现专家')
-      }
+      const binding = managed ? requireManagedChatBinding(connection, session) : undefined
       const turnMeta = managed ? { managed_agent_v1: binding } : undefined
       const turn = turnMeta ? { turnMeta } : {}
       if ((!managed && connection.connection.kind !== 'builtin_acp') || !connection.connection.endpoint_url) {

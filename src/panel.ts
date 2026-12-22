@@ -25,7 +25,7 @@ import type { FailureKind } from './failure-class.js'
 import type { LiveFrame } from './live-buffer.js'
 import type { ChatOptions } from './chat-options.js'
 import type { PermissionRequestResolver } from './permission-request.js'
-import type { AcpSessionPool, PooledChatInfo, SessionWorkflows } from './pool.js'
+import type { AcpSessionPool, PooledChatInfo, PoolSendHooks, SessionWorkflows } from './pool.js'
 import type { PanelFeatures } from './panel-features.js'
 import { readSessionPresetFallback, restoreSessionDispatcherPreset, type SessionPresetFallback } from './preset-fallback.js'
 import { entryTeam } from './roster.js'
@@ -295,6 +295,19 @@ export interface PanelChatDeps {
   readonly jobs?: () => ChatJobsFace | undefined
   /** Resolve a `permission: ask` bridge for the owning DSH session's live Agent. */
   readonly permissionResolverFor?: (ownerSessionId: string) => PermissionRequestResolver | undefined
+  /**
+   * Resolve fresh transient metadata (e.g. a managed expert's short-lived chat
+   * binding grant) before a direct sidebar send. Called on both the quiet and
+   * the notifyOwner paths; anything returned is used for this send only and
+   * never persisted to the chat registry.
+   */
+  readonly prepareDirectSend?: (ownerSessionId: string, chatInfo: PooledChatInfo) => Promise<{
+    turnMeta?: Record<string, unknown>
+    requestMeta?: {
+      sessionNew?: Record<string, unknown>
+      sessionLoad?: Record<string, unknown>
+    }
+  } | undefined>
 }
 
 /** Options for opening a direct ACP chat from the right sidebar (D89). */
@@ -959,15 +972,9 @@ export class AcpResumePanelService extends TypertRemoteService {
       if (jobs === undefined) {
         throw new RemoteError('acp-resume/job-unavailable', 'background jobs are unavailable for this session', {})
       }
-      try {
-        this.pool.assertSendable(id)
-      } catch (error: unknown) {
-        if (this.pool.chatInfo(id)?.inFlight !== undefined
-          || (error instanceof Error && error.message.includes('already has a prompt in flight'))) {
-          throw new RemoteError('acp-resume/chat-busy', 'chat already has a turn in flight', { chatId: id })
-        }
-        throw new RemoteError('gateway/bad-request', 'chat cannot accept a new message right now', {})
-      }
+      this.assertSendable(id)
+      const sendMeta = await this.prepareSendMeta(owner, id)
+      this.assertSendable(id)
       const info = this.pool.chatInfo(id)
       const chatDisplay = info?.role ?? info?.label ?? id
       const label = jobLabel(`${PANEL_SYNC_LABEL_PREFIX} ${chatDisplay}`, message)
@@ -982,7 +989,7 @@ export class AcpResumePanelService extends TypertRemoteService {
           owner: ownerId,
           run: job => ({
             done: runTurnAsJob(
-              hooks => this.pool.send(id, message, controller.signal, hooks),
+              hooks => this.pool.send(id, message, controller.signal, { ...hooks, ...sendMeta }),
               controller.signal,
               job,
               permissionResolver,
@@ -1008,23 +1015,54 @@ export class AcpResumePanelService extends TypertRemoteService {
     }
 
     // D89/D94 quiet direct send path: single-flight guard + direct pool.send without mounting a host job.
-    try {
-      this.pool.assertSendable(id)
-    } catch (error: unknown) {
-      if (this.pool.chatInfo(id)?.inFlight !== undefined
-        || (error instanceof Error && error.message.includes('already has a prompt in flight'))) {
-        throw new RemoteError('acp-resume/chat-busy', 'chat already has a turn in flight', { chatId: id })
-      }
-      throw new RemoteError('gateway/bad-request', 'chat cannot accept a new message right now', {})
-    }
+    this.assertSendable(id)
+    const sendMeta = await this.prepareSendMeta(owner, id)
+    // Re-check after awaiting the hook: a concurrent send may have claimed the chat meanwhile.
+    this.assertSendable(id)
     const permissionResolver = this.panelChat?.permissionResolverFor?.(owner)
     const controller = new AbortController()
     this.directControllers.add(controller)
-    const pending = this.pool.send(id, message, controller.signal, { permissionResolver })
+    const pending = this.pool.send(id, message, controller.signal, { permissionResolver, ...sendMeta })
     void pending.catch(() => undefined).finally(() => {
       this.directControllers.delete(controller)
     })
     return { direct: true }
+  }
+
+  /** Single-flight refusal mapped to the panel's error codes (D6/D89/D93). */
+  private assertSendable(chatId: string): void {
+    try {
+      this.pool.assertSendable(chatId)
+    } catch (error: unknown) {
+      if (this.pool.chatInfo(chatId)?.inFlight !== undefined
+        || (error instanceof Error && error.message.includes('already has a prompt in flight'))) {
+        throw new RemoteError('acp-resume/chat-busy', 'chat already has a turn in flight', { chatId })
+      }
+      throw new RemoteError('gateway/bad-request', 'chat cannot accept a new message right now', {})
+    }
+  }
+
+  /**
+   * Ask the host for fresh transient send metadata before a direct sidebar
+   * send. A hook failure becomes a clear bad-request without echoing the raw
+   * error, so short-lived grants cannot leak through error text.
+   */
+  private async prepareSendMeta(owner: string, chatId: string): Promise<Pick<PoolSendHooks, 'turnMeta' | 'requestMeta'>> {
+    const prepare = this.panelChat?.prepareDirectSend
+    if (prepare === undefined) return {}
+    const info = this.pool.chatInfo(chatId)
+    if (info === undefined) return {}
+    let prepared
+    try {
+      prepared = await prepare(owner, info)
+    } catch {
+      throw new RemoteError('gateway/bad-request', 'acp-resume: failed to refresh managed agent authorization for this chat; rediscover the expert and retry', {})
+    }
+    if (prepared === undefined) return {}
+    return {
+      ...(prepared.turnMeta === undefined ? {} : { turnMeta: prepared.turnMeta }),
+      ...(prepared.requestMeta === undefined ? {} : { requestMeta: prepared.requestMeta }),
+    }
   }
 
   /**

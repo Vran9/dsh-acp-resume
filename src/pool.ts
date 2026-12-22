@@ -238,6 +238,12 @@ export interface PoolSendHooks {
   readonly permissionResolver?: PermissionRequestResolver
   /** Per-turn ACP `_meta` (structured task envelope) forwarded to session/prompt. */
   readonly turnMeta?: Readonly<Record<string, unknown>>
+  /**
+   * Transient managed-agent `_meta` for this send only: used when the chat must
+   * reconnect (session/load or a fresh session/new) before prompting. Never
+   * persisted to the registry, since it carries a short-lived grant.
+   */
+  readonly requestMeta?: AcpSessionSpec['requestMeta']
 }
 
 /** Pool construction inputs: the spawn base plus durability knobs. */
@@ -1121,8 +1127,12 @@ export class AcpSessionPool {
       const reconnect = (async (): Promise<FreshSessionReason | undefined> => {
         const forceFresh = (this.consecutiveErrorTurns.get(chatId) ?? 0) >= CONSECUTIVE_ERROR_FRESH_SESSION_THRESHOLD
         const chatMeta = hooks.turnMeta?.managed_agent_v1 !== undefined && !entry.structuredResult ? hooks.turnMeta : undefined
-        const resume = chatMeta ? { ...entry, requestMeta: { sessionNew: chatMeta, sessionLoad: chatMeta } } : entry
-        const opened = await this.reopen(resume, windowSignal(controller, signal), !chatMeta && forceFresh)
+        const sendMeta = !entry.structuredResult
+          ? (hooks.requestMeta ?? (chatMeta === undefined ? undefined : { sessionNew: chatMeta, sessionLoad: chatMeta }))
+          : undefined
+        const resume = sendMeta === undefined ? entry : { ...entry, requestMeta: sendMeta }
+        const managedMeta = sendMeta?.sessionNew?.managed_agent_v1 !== undefined || sendMeta?.sessionLoad?.managed_agent_v1 !== undefined
+        const opened = await this.reopen(resume, windowSignal(controller, signal), !managedMeta && forceFresh)
         if (this.disposed) await this.discard(opened.conn, 'acp-resume: pool already disposed')
         if (controller.signal.aborted) await this.discard(opened.conn, released)
         const current = this.registry.get(chatId)
