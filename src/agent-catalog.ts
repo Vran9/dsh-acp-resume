@@ -78,6 +78,7 @@ export interface AgentConnection {
     kind: string
     backend?: string
     managed_binding?: Record<string, unknown>
+    tool_binding?: Record<string, unknown>
     endpoint_url?: string
     protocol?: string
     permission?: string
@@ -255,6 +256,7 @@ export async function fetchAgentConnection(
       kind: str(connection.kind),
       backend: str(connection.backend) || undefined,
       ...(object(connection.managed_binding) ? { managed_binding: object(connection.managed_binding) } : {}),
+      ...(object(connection.tool_binding) ? { tool_binding: object(connection.tool_binding) } : {}),
       endpoint_url: str(connection.endpoint_url) || undefined,
       protocol: str(connection.protocol) || undefined,
       permission: str(connection.permission) || undefined,
@@ -276,6 +278,24 @@ export function requireManagedChatBinding(connection: AgentConnection, ownerSess
   return binding
 }
 
+/**
+ * Validate a builtin expert's per-invocation tool binding with the same
+ * strictness `agent_chat` uses. Chat bindings are short-lived grants scoped to
+ * one DSH session; a missing field or mismatched session requires rediscovery.
+ */
+export function requireBuiltinToolBinding(connection: AgentConnection, ownerSessionId: string): Record<string, unknown> {
+  const binding = connection.connection.tool_binding
+  const rawRuntime = binding?.runtime_kind
+  const runtimeKind = typeof rawRuntime === 'string' ? rawRuntime.trim() : ''
+  const badRuntime = rawRuntime !== undefined && runtimeKind !== 'builtin_acp' && runtimeKind !== 'omp'
+  if (!binding || binding.purpose !== 'chat' || binding.agent_id !== connection.agent_id
+      || binding.run_id !== 'chat:' + ownerSessionId
+      || typeof binding.grant !== 'string' || !binding.grant.trim() || badRuntime) {
+    throw new Error('内置专家聊天工具授权不完整或会话不匹配，请重新发现专家')
+  }
+  return binding
+}
+
 /** Transient metadata prepared for one direct sidebar send; never persisted to the registry. */
 export interface DirectSendMeta {
   readonly turnMeta?: Record<string, unknown>
@@ -293,9 +313,10 @@ export interface PrepareAgentChatDirectSendOptions {
 }
 
 /**
- * Refresh the managed binding for an `agent_chat:<agent_id>` chat before a
- * direct sidebar follow-up. Non-agent-chat chats and builtin experts need no
- * transient metadata (builtin still refreshes its registered endpoint).
+ * Refresh the short-lived per-turn binding for an `agent_chat:<agent_id>` chat
+ * before a direct sidebar follow-up. Managed experts carry managed_agent_v1;
+ * builtin experts carry tool_binding. Non-agent-chat chats need no transient
+ * metadata.
  */
 export async function prepareAgentChatDirectSend(
   ownerSessionId: string,
@@ -320,8 +341,15 @@ export async function prepareAgentChatDirectSend(
     }
   }
   if (connection.connection.kind === 'builtin_acp') {
+    const binding = requireBuiltinToolBinding(connection, ownerSessionId)
     options.registerConnectionBackend(connection)
-    return undefined
+    return {
+      turnMeta: { tool_binding: binding },
+      requestMeta: {
+        sessionNew: { tool_binding: binding },
+        sessionLoad: { tool_binding: binding },
+      },
+    }
   }
   throw new Error('该专家当前不支持 ACP 直连对话；请使用 agent_delegate 委派正式任务')
 }

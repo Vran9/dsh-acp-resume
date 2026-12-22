@@ -287,19 +287,29 @@ describe('prepareAgentChatDirectSend', () => {
     expect(registered).not.toHaveBeenCalled()
   })
 
-  it('refreshes builtin_acp registrations without returning managed metadata', async () => {
+  it('refreshes builtin_acp registrations and returns transient tool_binding metadata', async () => {
+    const toolBinding = {
+      runtime_kind: 'builtin_acp', agent_id: 'intel-analyst', role: 'intel_analyst', job_id: '',
+      purpose: 'chat', run_id: 'chat:' + OWNER, call_id: '', grant: 'builtin-secret-1',
+    }
     const send = (async () => new Response(JSON.stringify({
       code: 0,
       data: {
         agent_id: 'intel-analyst', role: 'intel_analyst', runtime_kind: 'builtin_acp', supported_modes: ['chat'],
-        connection: { kind: 'builtin_acp', backend: 'intel', endpoint_url: 'ws://acp-intel:9000/acp', protocol: 'acp' },
+        connection: { kind: 'builtin_acp', backend: 'intel', endpoint_url: 'ws://acp-intel:9000/acp', protocol: 'acp', tool_binding: toolBinding },
       },
     }))) as typeof fetch
     const registered: AgentConnection[] = []
     await expect(prepareAgentChatDirectSend(OWNER, { label: 'agent_chat:intel-analyst' }, {
       catalogEnabled: true, env: { DSH_EXECUTION_BASE_URL: 'http://ad.local' }, send,
       registerConnectionBackend: connection => { registered.push(connection); return 'ad_intel_analyst' },
-    })).resolves.toBeUndefined()
+    })).resolves.toEqual({
+      turnMeta: { tool_binding: toolBinding },
+      requestMeta: {
+        sessionNew: { tool_binding: toolBinding },
+        sessionLoad: { tool_binding: toolBinding },
+      },
+    })
     expect(registered).toHaveLength(1)
     expect(registered[0]?.connection.endpoint_url).toBe('ws://acp-intel:9000/acp')
   })

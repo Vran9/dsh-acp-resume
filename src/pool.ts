@@ -318,6 +318,11 @@ export interface PoolLifecycleEvent {
   readonly usage?: unknown
 }
 
+/** Short-lived builtin tool grants are never persisted to the registry. */
+function hasToolBindingMeta(meta: AcpSessionSpec['requestMeta'] | undefined): boolean {
+  return meta?.sessionNew?.tool_binding !== undefined || meta?.sessionLoad?.tool_binding !== undefined
+}
+
 interface RegistryEntry {
   chatId: string
   remoteSessionId: string
@@ -1040,7 +1045,7 @@ export class AcpSessionPool {
           command: backendSpec.specBase.command,
           args: backendSpec.specBase.args,
           lastActive: now,
-          ...(options.transientMeta || options.requestMeta === undefined ? {} : { requestMeta: options.requestMeta }),
+          ...(options.transientMeta || options.requestMeta === undefined || hasToolBindingMeta(options.requestMeta) ? {} : { requestMeta: options.requestMeta }),
           ...(options.structuredResult === true ? { structuredResult: true } : {}),
         })
       } catch (error: unknown) {
@@ -1126,13 +1131,14 @@ export class AcpSessionPool {
       const controller = new AbortController()
       const reconnect = (async (): Promise<FreshSessionReason | undefined> => {
         const forceFresh = (this.consecutiveErrorTurns.get(chatId) ?? 0) >= CONSECUTIVE_ERROR_FRESH_SESSION_THRESHOLD
-        const chatMeta = hooks.turnMeta?.managed_agent_v1 !== undefined && !entry.structuredResult ? hooks.turnMeta : undefined
+        const chatMeta = (hooks.turnMeta?.managed_agent_v1 !== undefined || hooks.turnMeta?.tool_binding !== undefined) && !entry.structuredResult ? hooks.turnMeta : undefined
         const sendMeta = !entry.structuredResult
           ? (hooks.requestMeta ?? (chatMeta === undefined ? undefined : { sessionNew: chatMeta, sessionLoad: chatMeta }))
           : undefined
         const resume = sendMeta === undefined ? entry : { ...entry, requestMeta: sendMeta }
-        const managedMeta = sendMeta?.sessionNew?.managed_agent_v1 !== undefined || sendMeta?.sessionLoad?.managed_agent_v1 !== undefined
-        const opened = await this.reopen(resume, windowSignal(controller, signal), !managedMeta && forceFresh)
+        const boundMeta = sendMeta?.sessionNew?.managed_agent_v1 !== undefined || sendMeta?.sessionLoad?.managed_agent_v1 !== undefined
+          || sendMeta?.sessionNew?.tool_binding !== undefined || sendMeta?.sessionLoad?.tool_binding !== undefined
+        const opened = await this.reopen(resume, windowSignal(controller, signal), !boundMeta && forceFresh)
         if (this.disposed) await this.discard(opened.conn, 'acp-resume: pool already disposed')
         if (controller.signal.aborted) await this.discard(opened.conn, released)
         const current = this.registry.get(chatId)

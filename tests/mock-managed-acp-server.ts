@@ -63,7 +63,7 @@ function handle(msg: any): void {
     }
     const sessionId = randomUUID()
     const table = sessions()
-    table[sessionId] = { binding }
+    table[sessionId] = { binding, tool_binding: meta?.tool_binding }
     saveSessions(table)
     result(id, {
       sessionId,
@@ -80,7 +80,17 @@ function handle(msg: any): void {
       return
     }
     const binding = meta?.managed_agent_v1
+    const toolBinding = meta?.tool_binding
     const stored = table[params.sessionId].binding
+    const storedTool = table[params.sessionId].tool_binding
+    if (toolBinding !== undefined || storedTool !== undefined) {
+      if (!toolBinding || !storedTool || toolBinding.agent_id !== storedTool.agent_id || toolBinding.purpose !== storedTool.purpose) {
+        error(id, -32011, 'SESSION_BINDING_MISMATCH')
+        return
+      }
+      result(id, { _meta: { tool_binding: { loaded: true, agent_id: toolBinding.agent_id } } })
+      return
+    }
     if (!binding || binding.definition_hash !== stored.definition_hash || binding.agent_version !== stored.agent_version) {
       error(id, -32011, 'SESSION_BINDING_MISMATCH')
       return
@@ -89,7 +99,7 @@ function handle(msg: any): void {
     return
   }
   if (method === 'session/prompt') {
-    if (mode === 'chat' && meta?.managed_agent_v1?.purpose === 'chat' && !meta?.structured_result_v1) {
+    if (mode === 'chat' && (meta?.managed_agent_v1?.purpose === 'chat' || meta?.tool_binding?.purpose === 'chat') && !meta?.structured_result_v1) {
       write({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '直接回复' } } } })
       result(id, { stopReason: 'end_turn' })
       return

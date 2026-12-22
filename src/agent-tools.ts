@@ -18,6 +18,7 @@ import {
   fetchAgentWorkflows,
   registerChatWorkflow,
   requireChatContext,
+  requireBuiltinToolBinding,
   requireManagedChatBinding,
   type AgentCatalog,
   type AgentCatalogItem,
@@ -246,12 +247,14 @@ export function agentTools(options: AgentToolsOptions): ToolDefinitionOf[] {
       const session = sessionOf(exec)
       const connection = await fetchAgentConnection(session, args.agent_id, 'chat', env, sendImpl)
       const managed = connection.connection.kind === 'managed_acp'
-      const binding = managed ? requireManagedChatBinding(connection, session) : undefined
-      const turnMeta = managed ? { managed_agent_v1: binding } : undefined
-      const turn = turnMeta ? { turnMeta } : {}
-      if ((!managed && connection.connection.kind !== 'builtin_acp') || !connection.connection.endpoint_url) {
+      const builtin = connection.connection.kind === 'builtin_acp'
+      const managedBinding = managed ? requireManagedChatBinding(connection, session) : undefined
+      if ((!managed && !builtin) || !connection.connection.endpoint_url) {
         throw new Error('该专家当前不支持 ACP 直连对话；请使用 agent_delegate 委派正式任务')
       }
+      const toolBinding = builtin ? requireBuiltinToolBinding(connection, session) : undefined
+      const turnMeta = managed ? { managed_agent_v1: managedBinding } : builtin ? { tool_binding: toolBinding } : undefined
+      const turn = turnMeta ? { turnMeta } : {}
       const backendName = options.registerConnectionBackend(connection)
       const permissionResolver = options.permissionResolverFor?.(exec.agent)
       // agent_chat is always synchronous — it is designed for instant
@@ -266,7 +269,7 @@ export function agentTools(options: AgentToolsOptions): ToolDefinitionOf[] {
           throw new Error(`chat_id ${chatId} does not belong to agent ${connection.agent_id}; start a new chat by omitting chat_id`)
         }
         const owner = info.ownerSessionId
-        if ((managed || owner) && owner !== session) throw new Error(`chat_id ${chatId} belongs to another DSH session`)
+        if ((managed || builtin || owner) && owner !== session) throw new Error(`chat_id ${chatId} belongs to another DSH session`)
       } else {
         const cwd = (typeof args.cwd === 'string' && args.cwd.trim())
           || options.workspaceDirFor?.(exec.agent)

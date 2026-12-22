@@ -193,7 +193,8 @@ describe('agent tools (AD unified catalog)', () => {
       '/execution/agent-connection': () => ({
         agent_id: 'intel-analyst', role: 'intel_analyst', name: '情报研判专家', runtime_kind: 'builtin_acp',
         supported_modes: ['chat', 'delegate', 'workflow'],
-        connection: { kind: 'builtin_acp', backend: 'intel-analyst', endpoint_url: 'ws://acp-intel:9000/acp', protocol: 'acp', permission: 'reject' },
+        connection: { kind: 'builtin_acp', backend: 'intel-analyst', endpoint_url: 'ws://acp-intel:9000/acp', protocol: 'acp', permission: 'reject',
+          tool_binding: { runtime_kind: 'builtin_acp', agent_id: 'intel-analyst', role: 'intel_analyst', job_id: '', purpose: 'chat', run_id: 'chat:session-1', call_id: '', grant: 'tool-grant-1' } },
       }),
     })) as typeof fetch
     const pool = new AcpSessionPool({
@@ -222,5 +223,40 @@ describe('agent tools (AD unified catalog)', () => {
     const second = JSON.parse((await chat.execute({ agent_id: 'intel-analyst', message: '继续', chat_id: first.chat_id }, toolContext()) as { text: string }).text)
     expect(second.chat_id).toBe(first.chat_id)
     expect(second.reply).toBe('第一轮答复')
+  })
+
+  it('renews builtin chat tool_binding grants for prompt and load without persisting them', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'builtin-chat-'))
+    dirs.push(dir)
+    const env = { DSH_EXECUTION_BASE_URL: 'http://ad.local', DSH_PLUGIN_TOKEN: 'plugin-token', MANAGED_MODE: 'chat',
+      MANAGED_ALLOW_UNBOUND: '1', MANAGED_LOG: join(dir, 'wire.log'), MANAGED_SESSION_FILE: join(dir, 'mock.json') }
+    let serial = 0
+    const send = (async (url: string, init: RequestInit = {}) => respond(url, init, {
+      '/execution/agent-connection': () => ({
+        agent_id: 'intel-analyst', role: 'intel_analyst', runtime_kind: 'builtin_acp', supported_modes: ['chat', 'delegate', 'workflow'],
+        connection: { kind: 'builtin_acp', backend: 'intel-analyst', endpoint_url: 'ws://builtin/intel', protocol: 'acp', permission: 'reject',
+          tool_binding: { runtime_kind: 'builtin_acp', agent_id: 'intel-analyst', role: 'intel_analyst', job_id: '', purpose: 'chat',
+            run_id: 'chat:session-1', call_id: '', grant: 'secret-' + ++serial } },
+      }),
+    })) as typeof fetch
+    const registryPath = join(dir, 'registry.json')
+    const specBase = { command: process.execPath, args: [fileURLToPath(new URL('./mock-managed-acp-server.ts', import.meta.url))],
+      permission: 'reject' as const, env, disposeEofGraceMs: 200, disposeGraceMs: 200, spawn: nodeSpawn }
+    const pool = new AcpSessionPool({ specBase, registryPath, idleTimeoutMs: 600_000 })
+    pools.push(pool)
+    pool.registerBackend({ name: 'intel-analyst', description: 'intel', specBase })
+    const chat = agentTools({ pool, env, send, registerConnectionBackend: () => 'intel-analyst', workspaceDirFor: () => dir }).find(t => t.name === 'agent_chat')!
+    const first = await chat.execute({ agent_id: 'intel-analyst', message: '你好' }, toolContext()) as any
+    expect(first.text).toContain('直接回复')
+    expect(first.text).not.toContain('secret-')
+    await pool.close(first.chat_id)
+    const args = { agent_id: 'intel-analyst', message: '继续', chat_id: first.chat_id }
+    await chat.execute(args, toolContext())
+    await expect(chat.execute(args, toolContext('other'))).rejects.toThrow()
+    expect(readFileSync(registryPath, 'utf8')).not.toContain('secret-')
+    expect(readFileSync(registryPath, 'utf8')).not.toContain('tool_binding')
+    const wire = readFileSync(env.MANAGED_LOG, 'utf8').trim().split('\n').map(s => JSON.parse(s))
+    expect(wire.filter(m => m.method.startsWith('session/')).map(m => m.meta?.tool_binding?.grant).filter(Boolean))
+      .toEqual(['secret-1', 'secret-1', 'secret-2', 'secret-2'])
   })
 })
