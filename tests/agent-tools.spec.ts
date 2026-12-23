@@ -7,6 +7,7 @@ import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { AcpSessionPool, type BackendSpec } from '../src/pool.ts'
 import { compilePlan } from '../src/plan.ts'
 import { agentTools, buildDelegatePlan } from '../src/agent-tools.ts'
+import { AGENT_CATALOG_INSTRUCTIONS } from '../src/team-prompt.ts'
 import type { AgentCatalogItem } from '../src/agent-catalog.ts'
 import { nodeSpawn } from './helpers/node-spawn.ts'
 
@@ -43,6 +44,16 @@ function respond(url: string, init: RequestInit, routes: Record<string, (body?: 
 }
 
 describe('agent tools (AD unified catalog)', () => {
+  it('defaults conversational expert collaboration to agent_chat', () => {
+    const tools = agentTools({ pool: {} as AcpSessionPool, env: {}, send: fetch, registerConnectionBackend: () => 'backend' })
+    const chat = tools.find(t => t.name === 'agent_chat')!
+    const delegate = tools.find(t => t.name === 'agent_delegate')!
+    expect(chat.description).toContain('默认入口')
+    expect(delegate.description).toContain('优先用 agent_chat')
+    expect(AGENT_CATALOG_INSTRUCTIONS).toContain('默认优先用 agent_chat')
+    expect(AGENT_CATALOG_INSTRUCTIONS).toContain('supported_modes 不含 chat')
+  })
+
   it('agent_discover returns safe catalog with supported modes and no endpoint', async () => {
     const env = { DSH_EXECUTION_TENANT: 'default', DSH_EXECUTION_BASE_URL: 'http://ad.local', DSH_PLUGIN_TOKEN: 'plugin-token' }
     const called: string[] = []

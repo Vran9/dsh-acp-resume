@@ -201,7 +201,7 @@ export function agentTools(options: AgentToolsOptions): ToolDefinitionOf[] {
 
   const discoverTool = defineTool({
     name: 'agent_discover',
-    description: '查询 AD 统一智能体能力目录（唯一权威数据源）。返回可用专家、说明、适用/避免场景、支持模式（chat/delegate/workflow）、工作项及必需输入。做任何专家委派或咨询前先调用本工具，不要读取或依赖本地 YAML。',
+    description: '查询 AD 统一智能体能力目录（唯一权威数据源）。返回可用专家、说明、适用/避免场景、支持模式（chat/delegate/workflow）、工作项及必需输入。做任何专家协作（agent_chat / agent_delegate / agent_plan）前先调用本工具，不要读取或依赖本地 YAML。',
     parameters: {
       query: { type: 'string', description: '可选关键词，按名称/角色/说明/工作项过滤。' },
       mode: { type: 'string', enum: ['chat', 'delegate', 'workflow'] as const, description: '只返回支持该执行模式的专家。' },
@@ -233,7 +233,7 @@ export function agentTools(options: AgentToolsOptions): ToolDefinitionOf[] {
 
   const chatTool = defineTool({
     name: 'agent_chat',
-    description: '与目录中支持 chat 的内置或托管专家进行 ACP 直连对话：适合即时咨询、轻量分析、方案讨论、连续追问、专家调试。返回 chat_id 以便后续续聊；不产生 Temporal 正式运行与审批账本。需要正式任务/长任务/审批/产物回投时改用 agent_delegate 或 agent_plan。',
+    description: '与目录中支持 chat 的内置或托管专家进行 ACP 直连对话：对话中与单个专家协作的默认入口，同步返回专家结论，可复用返回的 chat_id 续聊；不产生 Temporal 正式运行与审批账本。仅当用户明确要求正式运行/审批/产物账本，或任务需要长时间后台运行、重试恢复、多专家编排时，才改用 agent_delegate 或 agent_plan。',
     parameters: {
       agent_id: { type: 'string', required: true, description: '专家标识（来自 agent_discover 的 agent_id 或 role）。' },
       message: { type: 'string', required: true, description: '发给专家的自然语言消息。' },
@@ -299,7 +299,7 @@ export function agentTools(options: AgentToolsOptions): ToolDefinitionOf[] {
 
   const delegateTool = defineTool({
     name: 'agent_delegate',
-    description: '把单专家正式任务委派给 AD 统一登记并自动进入 Temporal 可靠执行：自动生成单步骤 dsh.plan/v1、绑定当前聊天消息并启动运行，返回 run_id。适合长任务、需要产物/审批/重试恢复的任务。任务输入自动从当前聊天消息与已核验业务上下文解析，不需要也不允许手工填写 messageId/taskIndex。缺少必要业务输入时先向用户追问。',
+    description: '把单专家正式任务委派给 AD 统一登记并自动进入 Temporal 可靠执行：自动生成单步骤 dsh.plan/v1、绑定当前聊天消息并启动运行，返回 run_id。仅在用户明确要求正式运行/审批/产物账本，或任务需要长时间后台运行、重试恢复时使用；对话中的常规专家协作优先用 agent_chat。任务输入自动从当前聊天消息与已核验业务上下文解析，不需要也不允许手工填写 messageId/taskIndex。缺少必要业务输入时先向用户追问。',
     parameters: {
       agent_id: { type: 'string', required: true, description: '专家标识（来自 agent_discover）。' },
       job_id: { type: 'string', description: '可选：工作项 ID；专家只有一个工作项时可省略，多个时必须指定。' },

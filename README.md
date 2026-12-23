@@ -468,8 +468,8 @@ templates:
 | `acp_workflow_resume` | `roles: true` 且 `workflow: true` | 恢复处于 `suspended` 的工作流，支持 `action`（`approve`/`reject`/`rerun`）、`choice`、`text`、`cardId` |
 | `acp_plan` | 始终注册（兼容控制入口） | 异步计划工具：`discover` / `preview` / `register` / `start` / `status` / `retry_report` / `resume` / `request_rework` / `cancel` / `pause`；校验冻结的 `dsh.plan/v1` 运行、角色授权与人工审批凭据，执行由 Temporal 持久化；`register` 缺省时自动读取当前聊天消息上下文 |
 | `agent_discover` | `agentCatalog: true` | 查询 AD 统一智能体能力目录（专家、工作项、适用场景、`supported_modes`），不含端点 |
-| `agent_chat` | `agentCatalog: true` | 通过 AD 直连支持 chat 的内置或托管专家，返回 `chat_id` 供追问，不启动 Temporal |
-| `agent_delegate` | `agentCatalog: true` | 单专家正式任务：自动生成单步骤 `dsh.plan/v1`，自动绑定当前消息登记并启动 Temporal，返回 `run_id`；失败不降级旧通道 |
+| `agent_chat` | `agentCatalog: true` | 对话中单个专家协作的默认入口：通过 AD 直连支持 chat 的内置或托管专家，返回 `chat_id` 供追问，不启动 Temporal |
+| `agent_delegate` | `agentCatalog: true` | 单专家正式任务（非对话默认，仅限用户明确要求正式运行/审批/产物账本或长任务/重试恢复）：自动生成单步骤 `dsh.plan/v1`，自动绑定当前消息登记并启动 Temporal，返回 `run_id`；失败不降级旧通道 |
 | `agent_plan` | `agentCatalog: true` | 多专家动态计划（与 `acp_plan` 同源）；`register` 自动绑定当前消息 `message_id/task_index` |
 | `agent_workflow` | `agentCatalog: true` | 发现（`action=discover`）并启动 AD 已发布固定流程（`action=start`），绑定当前聊天消息进入 Temporal |
 | `agent_status` | `agentCatalog: true` | 查询运行状态与已脱敏 waiting decision，不返回 proof/授权 |
@@ -579,4 +579,4 @@ npm run typecheck:client
 
 ### 托管专家咨询和通用任务
 
-`agent_chat` 每轮向 AD 获取当前会话的短期授权，连接和恢复时传给托管运行时。授权不写入聊天注册表。切换发布版本后须新开聊天。正式委派由 `agent_delegate` 生成单节点计划，通用工作 `general_v1` 接收用户消息引用和可用的已核验上下文。多节点计划可引用已声明依赖的上游输出，结果正文位于 `output.content`。需要特定业务字段时选择相应的专业工作。
+`agent_chat` 每轮向 AD 获取当前会话的短期授权，连接和恢复时传给托管运行时。授权不写入聊天注册表。切换发布版本后须新开聊天。对话中与单个专家协作默认优先用 `agent_chat`；仅当用户明确要求正式运行/审批/产物账本，或任务需要长时间后台运行、重试恢复时，才由 `agent_delegate` 生成单节点计划并进入 Temporal。通用工作 `general_v1` 接收用户消息引用和可用的已核验上下文。多节点计划可引用已声明依赖的上游输出，结果正文位于 `output.content`。需要特定业务字段时选择相应的专业工作。
