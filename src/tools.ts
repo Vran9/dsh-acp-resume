@@ -2287,7 +2287,7 @@ export function asyncPlanTool():ToolDefinitionOf {
     parameters:{
       action:{type:'string',required:true,enum:['discover','preview','register','start','status','retry_report','resume','request_rework','cancel','pause']},
       runId:{type:'string'},plan:{type:'string'},messageId:{type:'string'},taskIndex:{type:'number'},gateId:{type:'string'},decisionId:{type:'string'},
-      expectedGeneration:{type:'number'},targetMemberId:{type:'string'},reason:{type:'string'},answer:{type:'string'},
+      expectedGeneration:{type:'number'},targetMemberId:{type:'string'},reason:{type:'string'},answer:{type:'string'},title:{type:'string'},
     },
     output:PLAIN_TEXT_OUTPUT,
     isConcurrencySafe:()=>false,

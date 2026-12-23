@@ -303,6 +303,7 @@ export function agentTools(options: AgentToolsOptions): ToolDefinitionOf[] {
     parameters: {
       agent_id: { type: 'string', required: true, description: '专家标识（来自 agent_discover）。' },
       job_id: { type: 'string', description: '可选：工作项 ID；专家只有一个工作项时可省略，多个时必须指定。' },
+      title: { type: 'string', description: '可选：用一句中文简洁概括本次委托要办的事（≤20字，由模型生成），作为看板任务标题；不要写进 plan 对象。' },
     },
     output: JSON_OUTPUT,
     isConcurrencySafe: () => false,
@@ -325,9 +326,11 @@ export function agentTools(options: AgentToolsOptions): ToolDefinitionOf[] {
       }
       const context = await requireChatContext(session, env, sendImpl)
       const plan = buildDelegatePlan(item, job, { hasEntity: Boolean(context.entity_id) })
+      const title = typeof args.title === 'string' ? args.title.trim() : ''
       const registered = await planRequest({
         action: 'register', plan: JSON.stringify(plan),
         messageId: context.message_id, taskIndex: context.next_task_index,
+        ...(title ? { title } : {}),
       }, session, env, client, sendImpl) as any
       const runId = String(registered.run_id ?? '')
       if (!runId) throw new Error('chat plan registration returned no run_id')
@@ -379,6 +382,7 @@ export function agentTools(options: AgentToolsOptions): ToolDefinitionOf[] {
       targetMemberId: { type: 'string' },
       reason: { type: 'string' },
       answer: { type: 'string' },
+      title: { type: 'string', description: 'register 时可选：用一句中文简洁概括本次任务（≤20字，由模型生成），作为看板任务标题；不要写进 plan 对象。' },
     },
     output: JSON_OUTPUT,
     isConcurrencySafe: () => false,
@@ -396,6 +400,7 @@ export function agentTools(options: AgentToolsOptions): ToolDefinitionOf[] {
         targetMemberId: args.targetMemberId,
         reason: args.reason,
         answer: args.answer,
+        title: args.title,
       }, session, env, client, sendImpl)
       return { text: JSON.stringify(result) }
     },

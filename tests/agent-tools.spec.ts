@@ -126,13 +126,39 @@ describe('agent tools (AD unified catalog)', () => {
     pools.push(pool)
     const tools = agentTools({ pool, env, send, client: client as any, registerConnectionBackend: () => 'ad_intel_analyst' })
     const delegate = tools.find(t => t.name === 'agent_delegate')!
-    const out = await delegate.execute({ agent_id: 'intel-analyst' }, toolContext()) as { text: string }
+    const out = await delegate.execute({ agent_id: 'intel-analyst', title: ' 研判漏洞风险 ' }, toolContext()) as { text: string }
     const parsed = JSON.parse(out.text)
     expect(parsed).toMatchObject({ status: 'accepted', run_id: 'run-1', workflow_id: 'wf-1', agent_id: 'intel-analyst', role: 'intel_analyst', job_id: 'intel_risk', message_id: 'evt-1', task_index: 0 })
-    expect(registeredBody).toMatchObject({ message_id: 'evt-1', task_index: 0 })
+    expect(registeredBody).toMatchObject({ message_id: 'evt-1', task_index: 0, title: '研判漏洞风险' })
     expect(postedPlan.mode).toBe('dynamic')
+    expect(postedPlan).not.toHaveProperty('title')
     expect(started).toHaveLength(1)
     expect(started[0].runId).toBe('run-1')
+  })
+
+  it('agent_plan register passes title as a sibling field without changing the plan', async () => {
+    const env = { DSH_EXECUTION_TENANT: 'default', DSH_EXECUTION_BASE_URL: 'http://ad.local', DSH_PLUGIN_TOKEN: 'plugin-token' }
+    let registeredBody: any
+    const send = (async (url: string, init: RequestInit = {}) => {
+      return respond(url, init, {
+        '/execution/roles': () => ({ roles: { intel_analyst: { family: 'builtin', read_only: true, isolated: false } }, catalog: [catalogItem], catalog_revision: 'rev-1' }),
+        '/execution/chat-context': () => ({ dsh_session_id: 'session-1', session_id: 'chat-1', subject: 'u1', message_found: true, message_id: 'evt-2', next_task_index: 0 }),
+        '/execution/chat-plans': (body: any) => { registeredBody = body; return { run_id: 'run-2' } },
+      })
+    }) as typeof fetch
+    const pool = new AcpSessionPool({
+      specBase: { command: process.execPath, args: [mockServer], permission: 'reject', env: {}, disposeEofGraceMs: 200, disposeGraceMs: 200, spawn: nodeSpawn },
+      registryPath: join(mkdtempSync(join(tmpdir(), 'agent-tools-plan-title-')), 'registry.json'),
+      idleTimeoutMs: 600_000,
+    })
+    pools.push(pool)
+    const tools = agentTools({ pool, env, send, registerConnectionBackend: () => 'ad_intel_analyst' })
+    const planTool = tools.find(t => t.name === 'agent_plan')!
+    const plan = buildDelegatePlan(catalogItem, catalogItem.jobs[0]!, { hasEntity: false })
+    const out = await planTool.execute({ action: 'register', plan: JSON.stringify(plan), title: '漏洞情报研判' }, toolContext()) as { text: string }
+    expect(JSON.parse(out.text)).toMatchObject({ status: 'registered', run_id: 'run-2' })
+    expect(registeredBody).toMatchObject({ message_id: 'evt-2', task_index: 0, title: '漏洞情报研判' })
+    expect(registeredBody.plan).not.toHaveProperty('title')
   })
 
   it('compiles general delegates and mixed pipelines, preserving the selected job and upstream bindings', () => {

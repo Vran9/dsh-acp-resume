@@ -15,6 +15,7 @@ interface Request {
   reason?:string
   taskIndex?:number
   messageId?:string
+  title?:string
 }
 type RoleGrants = Record<string, { family: string; read_only?: boolean; isolated?: boolean; write_tier?: string; meta?: Record<string, unknown> }>
 
@@ -302,7 +303,8 @@ export async function planRequest(req: Request, session:string, env=process.env,
       if (taskIndex === undefined || !Number.isSafeInteger(taskIndex) || taskIndex < 0) taskIndex = context.next_task_index
     }
     if(compiled.plan.mode!=='dynamic' || !messageId || !Number.isSafeInteger(taskIndex) || taskIndex<0) throw new Error('invalid chat registration')
-    const registered=await request(registerUrl,{plan:compiled.plan,message_id:messageId,task_index:taskIndex})
+    const title=typeof req.title==='string'?req.title.trim():''
+    const registered=await request(registerUrl,{plan:compiled.plan,message_id:messageId,task_index:taskIndex,...(title?{title}:{})})
     return {status:'registered',run_id:registered.run_id,duplicate:registered.duplicate===true,message_id:messageId,task_index:taskIndex,catalog_revision:discovery.catalogRevision}
   }
   const runId=req.runId
