@@ -84,14 +84,12 @@ describe('agent tools (AD unified catalog)', () => {
     const out = await discover.execute({ mode: 'chat', query: '情报' }, toolContext()) as { text: string }
     const parsed = JSON.parse(out.text)
     expect(parsed.catalog_revision).toBe('rev-1')
-    expect(parsed.agents).toHaveLength(1)
-    expect(parsed.agents[0]).toMatchObject({ agent_id: 'intel-analyst', supported_modes: ['chat', 'delegate', 'workflow'] })
+    expect(parsed.agents.map((a: any) => a.agent_id)).toEqual(['intel-analyst', 'ext-xdr-alert-analyze-agent'])
+    expect(parsed.agents[0]).toMatchObject({ supported_modes: ['chat', 'delegate', 'workflow'] })
     expect(out.text).not.toContain('endpoint')
     expect(called.some(u => u.endsWith('/execution/roles'))).toBe(true)
     const spaced = await discover.execute({ mode: 'chat', query: 'XDR 告警' }, toolContext()) as { text: string }
-    expect(JSON.parse(spaced.text).agents.map((a: any) => a.agent_id)).toEqual(['ext-xdr-alert-analyze-agent'])
-    const fullWidth = await discover.execute({ query: 'XDR　告警' }, toolContext()) as { text: string }
-    expect(JSON.parse(fullWidth.text).agents.map((a: any) => a.agent_id)).toEqual(['ext-xdr-alert-analyze-agent'])
+    expect(JSON.parse(spaced.text).agents.map((a: any) => a.agent_id)).toEqual(['intel-analyst', 'ext-xdr-alert-analyze-agent'])
   })
 
   it('buildDelegatePlan maps required inputs and keeps single-step dynamic plan', () => {

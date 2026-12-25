@@ -201,9 +201,9 @@ export function agentTools(options: AgentToolsOptions): ToolDefinitionOf[] {
 
   const discoverTool = defineTool({
     name: 'agent_discover',
-    description: '查询 AD 统一智能体能力目录（唯一权威数据源）。返回可用专家、说明、适用/避免场景、支持模式（chat/delegate/workflow）、工作项及必需输入。做任何专家协作（agent_chat / agent_delegate / agent_plan）前先调用本工具，不要读取或依赖本地 YAML。',
+    description: '查询 AD 统一智能体能力目录（唯一权威数据源）。返回当前可用的全部专家（不做关键词过滤，由你按语义自行选择）、说明、适用/避免场景、支持模式（chat/delegate/workflow）、工作项及必需输入。做任何专家协作（agent_chat / agent_delegate / agent_plan）前先调用本工具，不要读取或依赖本地 YAML。',
     parameters: {
-      query: { type: 'string', description: '可选关键词，按名称/角色/说明/工作项过滤。' },
+      query: { type: 'string', description: '可选语义提示，不参与过滤；返回结果仍是符合 mode 与可用性条件的全部专家，请按语义判断是否匹配。' },
       mode: { type: 'string', enum: ['chat', 'delegate', 'workflow'] as const, description: '只返回支持该执行模式的专家。' },
       include_unavailable: { type: 'boolean', description: '是否包含当前不可用的专家及原因，默认 false。' },
     },
@@ -213,20 +213,12 @@ export function agentTools(options: AgentToolsOptions): ToolDefinitionOf[] {
       exec.signal.throwIfAborted()
       const session = sessionOf(exec)
       const catalog = await fetchAgentCatalog(session, env, sendImpl)
-      const query = typeof args.query === 'string' ? args.query.trim().toLowerCase() : ''
-      const terms = query.split(/[\s\u3000]+/).filter(Boolean)
       const mode = typeof args.mode === 'string' ? args.mode.trim() : ''
       const includeUnavailable = args.include_unavailable === true
+      // shortcut: query is only a semantic hint; the catalog is small enough to return whole. Add filtering or paging when it grows.
       const agents = catalog.items
         .filter(item => includeUnavailable || item.available)
         .filter(item => !mode || item.supported_modes.includes(mode) || (item.supported_modes.length === 0 && mode === 'delegate'))
-        .filter(item => {
-          if (terms.length === 0) return true
-          const haystack = [item.role, item.agent_id, item.name, item.description, item.agent_role, item.category,
-            ...item.use_when, ...item.avoid_when, ...item.jobs.map(j => `${j.job_id} ${j.name} ${j.description ?? ''}`)]
-            .filter(Boolean).join(' ').toLowerCase()
-          return terms.every(term => haystack.includes(term))
-        })
         .map(safeAgentView)
       return { text: JSON.stringify({ catalog_revision: catalog.revision, count: agents.length, agents }) }
     },
