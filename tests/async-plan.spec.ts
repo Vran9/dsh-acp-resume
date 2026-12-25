@@ -26,6 +26,18 @@ test('portable product adapter starts and signals without any status query',asyn
  await expect(planRequest(req,'session',env,client,product({generation:3,decision}))).rejects.toThrow(/stale/)
  expect(client.signal).toHaveBeenCalledTimes(1)
 })
+test('transient GET failures are retried before failing the plan request', async () => {
+  let contextCalls = 0
+  const send = vi.fn(async (url: string) => {
+    if (url.endsWith('/roles')) return new Response(JSON.stringify({ code: 0, data: { roles: grants } }))
+    contextCalls++
+    if (contextCalls < 3) throw new TypeError('fetch failed')
+    return new Response(JSON.stringify({ code: 0, data }))
+  })
+  const out = await planRequest({ action: 'start', runId: 'run' }, 'session', env, client, send)
+  expect(out).toMatchObject({ status: 'accepted' })
+  expect(contextCalls).toBe(3)
+})
 test('missing control ids bind to the fresh gate while explicit stale values still fail',async()=>{
  const decision={gate_id:'g',kind:'planning',member_id:'m'}
  const signal=vi.fn(async()=>undefined)

@@ -268,11 +268,29 @@ export async function planRequest(req: Request, session:string, env=process.env,
   const headers:Record<string,string>={...executionBackendHeaders(env,tenant),'X-DSH-Session':session,'Content-Type':'application/json'}
   if(env.DSH_PLUGIN_TOKEN)headers.Authorization='Bearer '+env.DSH_PLUGIN_TOKEN
   async function request(url:string, body?:unknown) {
-    const response=await send(url,{method:body?'POST':'GET',headers,body:body?JSON.stringify(body):undefined,signal:AbortSignal.timeout(10000),redirect:'error'})
-    if(!response.ok) throw new Error('execution service HTTP '+response.status)
-    const reply=await response.json() as any
-    if(reply.code!==0 || !reply.data) throw new Error(String(reply.msg || reply.message || ('execution service rejected request (code ' + reply.code + ')')))
-    return reply.data
+    const attempts = body === undefined ? 3 : 1
+    let lastError: unknown
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      let retryable = true
+      try {
+        const response=await send(url,{method:body?'POST':'GET',headers,body:body?JSON.stringify(body):undefined,signal:AbortSignal.timeout(10000),redirect:'error'})
+        if(!response.ok) {
+          if(response.status < 500) retryable = false
+          throw new Error('execution service HTTP '+response.status)
+        }
+        const reply=await response.json() as any
+        if(reply.code!==0 || !reply.data) {
+          retryable = false
+          throw new Error(String(reply.msg || reply.message || ('execution service rejected request (code ' + reply.code + ')')))
+        }
+        return reply.data
+      } catch (error) {
+        lastError = error
+        if (!retryable || attempt + 1 >= attempts) throw error
+        await new Promise(resolve => setTimeout(resolve, 500 * (attempt + 1)))
+      }
+    }
+    throw lastError instanceof Error ? lastError : new Error(String(lastError ?? 'execution service request failed'))
   }
   if (req.action==='discover') {
     const discovery = await resolveRoleDiscovery(env, headers, send)
