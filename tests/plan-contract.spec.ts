@@ -92,10 +92,12 @@ test('builder_verifier compiles max_local_retries into build and verify meta', (
     },
     result: 'bv.output',
   }
-  const compiled = compilePlan(plan, {
+  const legacyGrants = {
     builder: { family: 'fb', read_only: true },
     verifier: { family: 'fv', read_only: true, isolated: true },
-  })
+  }
+  expect(() => compilePlan(plan, legacyGrants)).toThrow(/retired plan pattern builder_verifier/)
+  const compiled = compilePlan(plan, legacyGrants, { legacy: true })
   const byId = Object.fromEntries(compiled.manifest.members.map((member) => [member.member_id, member]))
   expect(byId['bv.build'].meta.max_local_retries).toBe(2)
   expect(byId.bv.meta.max_local_retries).toBe(2)
@@ -240,7 +242,7 @@ test('stage 3 artifacts and planning_slot metadata compile into member meta', ()
       stages: [{
         id: 'slot', kind: 'planning_slot', inputs: { scope: '$input.scope' }, output: 'plan.v1',
         allowed_agents: ['a', 'b'],
-        allowed_patterns: ['member', 'parallel_channels', 'team_of_reviewers', 'builder_verifier'],
+        allowed_patterns: ['member', 'parallel_channels'],
         max_stages: 5, max_calls: 2,
       }],
     },
@@ -253,7 +255,7 @@ test('stage 3 artifacts and planning_slot metadata compile into member meta', ()
   const planMember = slotCompiled.manifest.members.find((m) => m.member_id === 'slot.plan')!
   const slotMeta = planMember.meta as Record<string, any>
   expect(slotMeta.allowed).toEqual(['a', 'b'])
-  expect(slotMeta.allowed_patterns).toEqual(['member', 'parallel_channels', 'team_of_reviewers', 'builder_verifier'])
+  expect(slotMeta.allowed_patterns).toEqual(['member', 'parallel_channels'])
   expect(slotMeta.max_stages).toBe(5)
   expect(slotMeta.max_calls).toBe(2)
   expect(slotMeta.output_type).toBe('plan.v1')
@@ -364,4 +366,113 @@ test('planHash stays byte-compatible with pre-v3 grants for read_only and high_r
   expect(compilePlan(hrPlan, { w: { family: 'fw', read_only: false } }).planHash).toBe(legacyHrHash)
   expect(compilePlan(hrPlan, { w: { family: 'fw', read_only: false, write_tier: 'high_risk_write' } }).planHash).toBe(legacyHrHash)
   expect(compilePlan(hrPlan, { w: { family: 'fw', read_only: false, write_tier: 'safe_write' } }).planHash).not.toBe(legacyHrHash)
+})
+
+test('new plans reject retired patterns and slot whitelist entries while frozen snapshots still replay', () => {
+  const memberPlan = {
+    api_version: 'dsh.plan/v1', id: 'retire_probe', version: 1, mode: 'fixed',
+    inputs: { scope: 'scope.v1' },
+    limits: { max_calls: 4, max_rework: 0, max_depth: 1 },
+    pipeline: {
+      pattern: 'combined_pipeline',
+      stages: [{ id: 'work', kind: 'member', agent: 'a', inputs: { scope: '$input.scope' }, output: 'out.v1' }],
+    },
+    result: 'work.output',
+  }
+  const readOnly = { a: { family: 'fa', read_only: true, isolated: true }, b: { family: 'fb', read_only: true, isolated: true }, c: { family: 'fc', read_only: true, isolated: true } }
+  const withStage = (stage: any, extra: Record<string, unknown> = {}) => ({
+    ...memberPlan, ...extra, limits: { ...memberPlan.limits, max_calls: 8 },
+    pipeline: { pattern: 'combined_pipeline', stages: [stage] }, result: `${stage.id}.output`,
+  })
+  const retiredPlans = [
+    withStage({ id: 'work', pattern: 'team_of_reviewers', agents: ['a', 'b'], join: 'all', inputs: { scope: '$input.scope' }, output: 'out.v1' }),
+    withStage({ id: 'work', pattern: 'best_of_n', agent: 'a', count: 2, workspace: 'isolated', test_suite: 'offline_checks_v1', selection: 'highest_passing', on_tie: 'request_decision', inputs: { scope: '$input.scope' }, output: 'out.v1' }),
+    withStage({ id: 'work', pattern: 'council_of_models', agents: ['a', 'b', 'c'], distinct_families: true, anonymous: true, allow_self_review: false, rounds: 1, inputs: { scope: '$input.scope' }, output: 'out.v1' }, { mode: 'dynamic' }),
+    withStage({ id: 'work', pattern: 'builder_verifier', builder: 'a', verifier: 'b', inputs: { scope: '$input.scope' }, verifier_inputs: { candidate: '$candidate', evidence: '$input.scope' }, session: 'fresh', on_reject: 'request_decision', output: 'out.v1' }),
+  ]
+  for (const plan of retiredPlans) {
+    expect(() => compilePlan(plan, readOnly)).toThrow(/retired plan pattern/)
+    const legacy = compilePlan(plan, readOnly, { legacy: true })
+    expect(legacy.calls).toBeGreaterThan(0)
+  }
+  const slotPlan = (allowed_patterns: string[]) => ({
+    api_version: 'dsh.plan/v1', id: 'slot_retire', version: 1, mode: 'hybrid',
+    inputs: { scope: 'scope.v1' },
+    limits: { max_calls: 2, max_rework: 0, max_depth: 2 },
+    pipeline: {
+      pattern: 'combined_pipeline',
+      stages: [{ id: 'slot', kind: 'planning_slot', inputs: { scope: '$input.scope' }, output: 'plan.v1', allowed_agents: ['a', 'b'], allowed_patterns, max_calls: 2 }],
+    },
+    result: 'slot.output',
+  })
+  expect(() => compilePlan(slotPlan(['member', 'team_of_reviewers']), readOnly)).toThrow()
+  expect(compilePlan(slotPlan(['member', 'parallel_channels']), readOnly).calls).toBe(2)
+  // A frozen legacy slot still accepts its old whitelist.
+  expect(compilePlan(slotPlan(['member', 'builder_verifier']), readOnly, { legacy: true }).calls).toBe(2)
+})
+
+test('expert_review_by_job compiles only the selected job into member meta and strips the mapping', () => {
+  const review = (mode: string, max_tasks = 4) => ({
+    version: 1, mode, perspectives: ['applicability', 'counter-evidence'],
+    max_tasks, max_parallel: 2, max_requests: 8, timeout_ms: 1800000,
+  })
+  const base = {
+    api_version: 'dsh.plan/v1', id: 'review_meta', version: 1, mode: 'fixed',
+    inputs: { scope: 'scope.v1' },
+    limits: { max_calls: 3, max_rework: 0, max_depth: 1 },
+    pipeline: {
+      pattern: 'combined_pipeline',
+      stages: [
+        { id: 'poc_plan', kind: 'member', agent: 'reviewer', job_id: 'poc_plan', inputs: { scope: '$input.scope' }, output: 'out.v1' },
+        { id: 'vuln_verify', kind: 'member', agent: 'reviewer', job_id: 'vuln_verify', depends_on: ['poc_plan'], inputs: { scope: '$input.scope' }, output: 'out.v1' },
+        { id: 'default_job', kind: 'member', agent: 'reviewer', depends_on: ['vuln_verify'], inputs: { scope: '$input.scope' }, output: 'out.v1' },
+      ],
+    },
+    result: 'default_job.output',
+  }
+  const meta = {
+    source: 'managed_agent', runtime_kind: 'managed_acp', agent_id: 'reviewer', agent_version: 2, definition_hash: 'h',
+    job_id: 'poc_plan', job_revision: 1, capability_id: 'poc_plan', schema_version: 1,
+    display_name: '复核专家',
+    expert_review_by_job: { poc_plan: review('off'), vuln_verify: review('required'), other_job: review('auto') },
+  }
+  const compiled = compilePlan(base, {
+    reviewer: { family: 'deepseek', read_only: true, isolated: true, meta },
+  })
+  const byId = Object.fromEntries(compiled.manifest.members.map((member) => [member.member_id, member]))
+  expect(byId.poc_plan.meta.expert_review).toEqual(review('off'))
+  expect(byId.vuln_verify.meta.expert_review).toEqual(review('required'))
+  expect(byId.default_job.meta.expert_review).toEqual(review('off'))
+  for (const member of compiled.manifest.members) {
+    expect(member.meta).not.toHaveProperty('expert_review_by_job')
+    expect(member.meta.display_name).toBe('复核专家')
+    expect(JSON.stringify(member.meta)).not.toContain('other_job')
+  }
+})
+
+test('expert_review metadata is ignored when absent, fails closed when malformed, and cannot be set by plan input', () => {
+  const plan = {
+    api_version: 'dsh.plan/v1', id: 'review_meta_edge', version: 1, mode: 'fixed',
+    inputs: { scope: 'scope.v1' },
+    limits: { max_calls: 1, max_rework: 0, max_depth: 1 },
+    pipeline: { pattern: 'combined_pipeline', stages: [{ id: 'work', kind: 'member', agent: 'reviewer', job_id: 'vuln_verify', inputs: { scope: '$input.scope' }, output: 'out.v1' }] },
+    result: 'work.output',
+  }
+  const oldMeta = { job_id: 'vuln_verify', display_name: '旧专家' }
+  const legacy = compilePlan(plan, { reviewer: { family: 'deepseek', read_only: true, meta: oldMeta } })
+  expect(legacy.manifest.members[0].meta).toMatchObject(oldMeta)
+  expect(legacy.manifest.members[0].meta).not.toHaveProperty('expert_review')
+
+  const noEntry = compilePlan(plan, {
+    reviewer: { family: 'deepseek', read_only: true, meta: { ...oldMeta, expert_review_by_job: { poc_plan: { version: 1 } } } },
+  })
+  expect(noEntry.manifest.members[0].meta).not.toHaveProperty('expert_review')
+  expect(noEntry.manifest.members[0].meta).not.toHaveProperty('expert_review_by_job')
+
+  const bad = compilePlan
+  expect(() => bad(plan, { reviewer: { family: 'deepseek', read_only: true, meta: { expert_review_by_job: [] } } })).toThrow(/expert_review_by_job/)
+  expect(() => bad(plan, { reviewer: { family: 'deepseek', read_only: true, meta: { expert_review_by_job: { vuln_verify: { version: 2 } } } } })).toThrow(/expert_review_by_job/)
+  expect(() => bad({ ...plan, pipeline: { ...plan.pipeline, stages: [{ ...plan.pipeline.stages[0], expert_review: { mode: 'required' } }] } }, {
+    reviewer: { family: 'deepseek', read_only: true },
+  })).toThrow(/invalid plan/)
 })

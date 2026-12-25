@@ -35,13 +35,15 @@ test('shared golden cases agree with Go ValidatePlan accept/reject decisions', (
     if (c.expect === 'accept') {
       let error: unknown
       try {
-        compilePlan(c.plan, c.grants)
+        // Shared golden cases cover the historical ValidatePlan contract;
+        // new-plan admission is checked separately below.
+        compilePlan(c.plan, c.grants, { legacy: true })
       } catch (e) {
         error = e
       }
       expect(error, `case ${c.name} should be accepted`).toBeUndefined()
     } else {
-      expect(() => compilePlan(c.plan, c.grants), `case ${c.name} should be rejected`).toThrow()
+      expect(() => compilePlan(c.plan, c.grants, { legacy: true }), `case ${c.name} should be rejected`).toThrow()
     }
   }
 })
@@ -87,7 +89,7 @@ function catalogItem(role: string, jobs: string[], available = true) {
   }
 }
 
-for (const kind of ['parallel_channels', 'team_of_reviewers'] as const) {
+for (const kind of ['parallel_channels'] as const) {
   test(`${kind} validates catalog availability for every agent`, async () => {
     const plan = basePlan(kind)
     // Missing role in catalog.
@@ -117,3 +119,9 @@ for (const kind of ['parallel_channels', 'team_of_reviewers'] as const) {
     expect(preview.catalog_revision).toBe('rev-1')
   })
 }
+
+test('retired team_of_reviewers is rejected for new chat plans before catalog lookup', async () => {
+  const plan = basePlan('team_of_reviewers')
+  const s = catalogServer([catalogItem('a', ['work']), catalogItem('b', ['work'])])
+  await expect(planRequest({ action: 'preview', plan }, 'session', s.env, s.client, s.send)).rejects.toThrow(/retired plan pattern team_of_reviewers/)
+})

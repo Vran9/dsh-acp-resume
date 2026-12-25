@@ -431,3 +431,85 @@ test('start rejects write_tier authorization changes between frozen and live rol
   expect(started.manifest.members[0].meta.write_tier).toBe('safe_write')
   expect(started.manifest.members[0].meta.write_permission).toBeUndefined()
 })
+
+test('new chat plans reject retired patterns while frozen legacy snapshots still start', async () => {
+  const legacyPlan = {
+    ...plan,
+    pipeline: {
+      pattern: 'combined_pipeline',
+      stages: [{
+        id: 'work', pattern: 'best_of_n', agent: 'writer', count: 2, workspace: 'isolated',
+        test_suite: 'offline_checks_v1', selection: 'highest_passing', on_tie: 'request_decision',
+        inputs: { source: '$input.source' }, output: 'text.v1',
+      }],
+    },
+  }
+  const legacyGrants = { writer: { family: 'alpha', read_only: true, isolated: true } }
+  const previewSend = vi.fn(async (url: string) => new Response(JSON.stringify({
+    code: 0, data: url.endsWith('/roles') ? { roles: legacyGrants, catalog: [] } : data,
+  }))) as any
+  await expect(planRequest({ action: 'preview', plan: legacyPlan }, 'session', env, client, previewSend))
+    .rejects.toThrow(/retired plan pattern best_of_n/)
+
+  const startClient = { start: vi.fn(async () => ({ workflowId: 'wf', temporalRunId: 't', existed: false })), query: vi.fn(), signal: vi.fn() }
+  const startSend = vi.fn(async (url: string) => new Response(JSON.stringify({
+    code: 0,
+    data: url.endsWith('/roles')
+      ? { roles: { writer: { family: 'alpha', read_only: true, isolated: true } } }
+      : { ...data, orchestration: { capability: 'async_decision_v1', plan: legacyPlan, grants: legacyGrants } },
+  }))) as any
+  const started = await planRequest({ action: 'start', runId: 'run' }, 'session', env, startClient as any, startSend) as any
+  expect(started).toMatchObject({ status: 'accepted' })
+  expect(startClient.start.mock.calls[0][0].manifest.members.map((m: any) => m.member_id)).toEqual(['work.candidate0', 'work.candidate1', 'work'])
+})
+
+test('start compiles selected job expert_review from frozen grant metadata only', async () => {
+  const reviewMeta = { version: 1, mode: 'required', perspectives: ['applicability', 'counter-evidence'], max_tasks: 4, max_parallel: 2, max_requests: 8, timeout_ms: 1800000 }
+  const reviewPlan = {
+    ...plan,
+    pipeline: { pattern: 'combined_pipeline', stages: [
+      { id: 'work', kind: 'member', agent: 'reviewer', job_id: 'vuln_verify', inputs: { source: '$input.source' }, output: 'text.v1' },
+    ] },
+  }
+  const frozenMeta = {
+    source: 'managed_agent', runtime_kind: 'managed_acp', agent_id: 'reviewer', agent_version: 2, definition_hash: 'h',
+    job_id: 'poc_plan', job_revision: 1, capability_id: 'poc_plan', schema_version: 1,
+    expert_review_by_job: { poc_plan: { ...reviewMeta, mode: 'off' }, vuln_verify: reviewMeta },
+  }
+  const frozenGrants = { reviewer: { family: 'deepseek', read_only: true, isolated: true, meta: frozenMeta } }
+  const startClient = { start: vi.fn(async () => ({ workflowId: 'wf', temporalRunId: 't', existed: false })), query: vi.fn(), signal: vi.fn() }
+  const startSend = vi.fn(async (url: string) => new Response(JSON.stringify({
+    code: 0,
+    data: url.endsWith('/roles')
+      ? { roles: { reviewer: { family: 'deepseek', read_only: true, isolated: true } } }
+      : { ...data, orchestration: { capability: 'async_decision_v1', plan: reviewPlan, grants: frozenGrants } },
+  }))) as any
+  await planRequest({ action: 'start', runId: 'run' }, 'session', env, startClient as any, startSend)
+  const member = startClient.start.mock.calls[0][0].manifest.members[0]
+  expect(member.meta.expert_review).toEqual(reviewMeta)
+  expect(member.meta).not.toHaveProperty('expert_review_by_job')
+  expect(member.meta).toMatchObject({ job_id: 'vuln_verify', agent_id: 'reviewer' })
+})
+
+test('legacy frozen planning slot still accepts its frozen retired whitelist', async () => {
+  const legacySlotPlan = {
+    ...planningPlan,
+    pipeline: { ...planningPlan.pipeline, stages: [{ ...planningPlan.pipeline.stages[0], allowed_patterns: ['member', 'builder_verifier'] }] },
+  }
+  const signal = vi.fn(async () => undefined)
+  const subplan = {
+    stages: [{
+      id: 'bv', pattern: 'builder_verifier', builder: 'a', verifier: 'b',
+      inputs: { scope: '$input.scope' }, verifier_inputs: { candidate: '$candidate', evidence: '$input.scope' },
+      session: 'fresh', on_reject: 'request_decision', output: 'bv.v1',
+    }],
+    result: 'bv.output',
+  }
+  const out = await planRequest(
+    { action: 'resume', runId: 'run', decisionId: 'dec-legacy-bv', expectedGeneration: 2, gateId: 'g', answer: JSON.stringify(subplan) },
+    'session', env, { ...client, signal } as any,
+    planningSend(legacySlotPlan, { ...planningGrants, b: { family: 'fb', read_only: true, isolated: true } }),
+  ) as any
+  expect(out).toMatchObject({ status: 'submitted' })
+  expect((signal.mock.calls[0][2] as any).subplan.manifest.members.map((m: any) => m.member_id)).toContain('bv.build')
+})

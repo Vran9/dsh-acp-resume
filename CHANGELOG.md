@@ -2,6 +2,14 @@
 
 本文件记录每个版本对使用者可见的变化。格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/),版本号遵循语义化版本。
 
+## [1.11.1] - 2026-12-25
+
+### 改了
+- **新计划退役四种外层模式**：`team_of_reviewers`、`council_of_models`、`best_of_n`、`builder_verifier` 不再用于新计划，新计划 `planning_slot.allowed_patterns` 只允许 `member`、`parallel_channels`；编译错误会指出被停用的模式。已冻结的旧快照仍按 `legacy` 语义回放，`discover` 的 `patterns` 不再列出已退役模式。
+- **专家研判元数据透传**：编译冻结授权时，按阶段选定 `job_id` 读取 `grant.meta.expert_review_by_job[job_id]`，校验后写入该成员 `meta.expert_review`；其余授权元数据照常透传，整个 `expert_review_by_job` 映射会被剔除，避免跨岗位串用。未携带该字段的旧授权行为不变；模型输入无法设置或扩权。
+
+[1.11.1]: https://github.com/Tureen/dsh-acp-resume/compare/v1.11.0...v1.11.1
+
 ## [1.10.0] - 2026-12-18
 
 ### 加了

@@ -22,11 +22,14 @@ type RoleGrants = Record<string, { family: string; read_only?: boolean; isolated
 function roleGrantFromItem(item: any): RoleGrants[string] {
   const tierRaw = typeof item.write_tier === 'string' ? item.write_tier : undefined
   const readOnly = tierRaw === 'read_only' ? true : tierRaw ? false : item.read_only === true
+  const meta = item.meta && typeof item.meta === 'object' && !Array.isArray(item.meta)
+    ? item.meta as Record<string, unknown> : undefined
   return {
     family: String(item.family ?? ''),
     read_only: readOnly,
     isolated: item.isolated === true,
     ...(tierRaw ? { write_tier: tierRaw } : {}),
+    ...(meta ? { meta } : {}),
   }
 }
 
@@ -340,7 +343,9 @@ export async function planRequest(req: Request, session:string, env=process.env,
       const b = safeProjection(current)
       if (a.family !== b.family || a.read_only !== b.read_only || a.isolated !== b.isolated || a.write_tier !== b.write_tier) throw new Error('role authorization changed: ' + role)
     }
-    const {plan,manifest,planHash}=compilePlan(snapshot.plan,snapshot.grants)
+    // Frozen snapshots are trusted history; they may still contain retired
+    // stage patterns and must replay with their original semantics.
+    const {plan,manifest,planHash}=compilePlan(snapshot.plan,snapshot.grants,{legacy:true})
     for (const member of manifest.members) {
       const meta = member.meta as Record<string, unknown> | undefined
       validateManagedGrantMeta(member.role, meta)

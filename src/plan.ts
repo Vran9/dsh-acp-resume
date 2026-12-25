@@ -5,8 +5,16 @@ import { planSchema } from './plan-schema.js'
 import type { TemporalManifestMember } from './temporal-bridge.js'
 
 const check = new Ajv2020({ strict: true }).compile(planSchema)
-export const patterns = ['combined_pipeline','parallel_channels','team_of_reviewers','verbatim_relay','builder_verifier','best_of_n','council_of_models']
-export const PLANNING_SLOT_PATTERNS = ['member', 'parallel_channels', 'team_of_reviewers', 'builder_verifier'] as const
+export const patterns = ['combined_pipeline','parallel_channels','verbatim_relay']
+export const PLANNING_SLOT_PATTERNS = ['member', 'parallel_channels'] as const
+// Frozen pre-retirement plans may still declare these in their frozen slot
+// whitelist; new plans are rejected by the admission check above.
+const LEGACY_PLANNING_SLOT_PATTERNS = ['member', 'parallel_channels', 'team_of_reviewers', 'builder_verifier'] as const
+const RETIRED_PATTERNS = new Set(['team_of_reviewers', 'council_of_models', 'best_of_n', 'builder_verifier'])
+export interface CompilePlanOptions {
+  /** Trusted frozen snapshot replay only; new plans must not set this. */
+  legacy?: boolean
+}
 export type WriteTier = 'read_only' | 'safe_write' | 'high_risk_write'
 export interface AgentGrant {
   family: string
@@ -61,6 +69,24 @@ const STEP_SCHEMA_TYPES = new Set(['object', 'array', 'string', 'boolean', 'inte
 const ONEOF_COMPANION_KEYWORDS = new Set(['oneOf', 'nullable', 'description', 'title', 'default', 'examples'])
 function isPlainObject(value: unknown): value is Record<string, any> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+}
+// Validate the trusted grant metadata entry for the selected job. Only the
+// authorization snapshot may supply this; stage/model input cannot.
+function validateExpertReviewEntry(raw: unknown, role: string, jobId: string): Record<string, unknown> {
+  const where = `expert_review_by_job.${jobId} (${role})`
+  if (!isPlainObject(raw)) throw new Error(`invalid ${where}: must be an object`)
+  if (raw.version !== 1) throw new Error(`invalid ${where}.version`)
+  if (raw.mode !== 'off' && raw.mode !== 'auto' && raw.mode !== 'required') throw new Error(`invalid ${where}.mode`)
+  if (!Array.isArray(raw.perspectives) || raw.perspectives.some(p => typeof p !== 'string' || !p.trim())) {
+    throw new Error(`invalid ${where}.perspectives`)
+  }
+  if (new Set(raw.perspectives).size !== raw.perspectives.length) throw new Error(`invalid ${where}.perspectives: duplicate`)
+  for (const key of ['max_tasks', 'max_parallel', 'max_requests', 'timeout_ms']) {
+    const value = raw[key]
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) throw new Error(`invalid ${where}.${key}`)
+  }
+  if ((raw.max_parallel as number) > (raw.max_tasks as number)) throw new Error(`invalid ${where}.max_parallel exceeds max_tasks`)
+  return { ...raw }
 }
 function schemaTypeMatches(type: string, value: unknown): boolean {
   switch (type) {
@@ -322,8 +348,17 @@ function validateAllowSkippedDeps(s: any, deps: string[]): Set<string> {
   return out
 }
 
-export function compilePlan(source: unknown, grants: Grants) {
+export function compilePlan(source: unknown, grants: Grants, options: CompilePlanOptions = {}) {
   const parsed = typeof source === 'string' ? parse(source, { maxAliasCount: 0 }) : source
+  const legacy = options.legacy === true
+  if (!legacy && isPlainObject(parsed) && isPlainObject(parsed.pipeline) && Array.isArray(parsed.pipeline.stages)) {
+    for (const stage of parsed.pipeline.stages) {
+      const kind = isPlainObject(stage) ? stage.kind ?? stage.pattern : undefined
+      if (typeof kind === 'string' && RETIRED_PATTERNS.has(kind)) {
+        throw new Error(`retired plan pattern ${kind}; use member, parallel_channels, gate, verbatim_relay or a restricted planning_slot`)
+      }
+    }
+  }
   if (!check(parsed)) throw new Error('invalid plan: ' + JSON.stringify(check.errors?.slice(0, 2)))
   const plan = parsed as Record<string, any>
   for (const key of Object.keys(isPlainObject(plan.inputs) ? plan.inputs : {})) {
@@ -436,8 +471,9 @@ export function compilePlan(source: unknown, grants: Grants) {
       }
       const grantMeta = g?.meta && typeof g.meta === 'object' && !Array.isArray(g.meta)
         ? g.meta as Record<string, unknown> : {}
+      const { expert_review_by_job: reviewByJob, ...grantPassthrough } = grantMeta
       const stageJobId = typeof s.job_id === 'string' ? s.job_id.trim() : ''
-      const stageMeta: Record<string, unknown> = { ...grantMeta, ...(stageJobId ? { job_id: stageJobId } : {}) }
+      const stageMeta: Record<string, unknown> = { ...grantPassthrough, ...(stageJobId ? { job_id: stageJobId } : {}) }
       // A role grant carries the default (first) job's capability_id. When a
       // stage selects another managed job, follow the per-job declaration from
       // the frozen job list so runtime contract checks see the matching
@@ -451,6 +487,13 @@ export function compilePlan(source: unknown, grants: Grants) {
           if (selectedJob.schema_version !== undefined) stageMeta.schema_version = selectedJob.schema_version
         }
         if (stageMeta.capability_id === grantMeta.job_id) stageMeta.capability_id = stageJobId
+      }
+      if (reviewByJob !== undefined) {
+        if (!isPlainObject(reviewByJob)) throw new Error('invalid expert_review_by_job metadata for role ' + role)
+        const selectedJob = stageJobId || (typeof grantMeta.job_id === 'string' ? grantMeta.job_id.trim() : '')
+        if (selectedJob && Object.hasOwn(reviewByJob, selectedJob)) {
+          stageMeta.expert_review = validateExpertReviewEntry(reviewByJob[selectedJob], role, selectedJob)
+        }
       }
       members.push({member_id:key, step_key:key, role:role || 'plan_internal', depends_on:needs,
         parallel_group:id, meta:{...stageMeta, plan_op:op, bindings, output_type:s.output, ...(g ? { write_tier: tier } : {}), ...(tier === 'high_risk_write' ? { write_permission: true } : {}), ...(approvalScope.length ? { approval_scope: approvalScope } : {}), ...(role ? contractMeta : {}), ...stageAllowMeta, ...stageArtifactMeta, ...options}})
@@ -480,8 +523,9 @@ export function compilePlan(source: unknown, grants: Grants) {
       }
       case 'planning_slot': {
         slots++
+        const slotPatterns: readonly string[] = legacy ? LEGACY_PLANNING_SLOT_PATTERNS : PLANNING_SLOT_PATTERNS
         if (!Array.isArray(s.allowed_patterns) || s.allowed_patterns.length < 1 ||
-          s.allowed_patterns.some((p: unknown) => typeof p !== 'string' || !(PLANNING_SLOT_PATTERNS as readonly string[]).includes(p))) {
+          s.allowed_patterns.some((p: unknown) => typeof p !== 'string' || !slotPatterns.includes(p))) {
           throw new Error('planning_slot allowed_patterns 无效')
         }
         if (s.max_stages !== undefined && (!Number.isInteger(s.max_stages) || s.max_stages < 1 || s.max_stages > 6)) {
@@ -627,7 +671,7 @@ export function compileSubplan(raw: unknown, grants: Grants, limits: PlanningSlo
     const kind = String(stage.kind ?? stage.pattern ?? '')
     if (!kind) throw new Error('invalid subplan: stage kind or pattern required')
     if (kind === 'gate' || kind === 'planning_slot') throw new Error(`invalid subplan: ${kind} is forbidden in a planning subplan`)
-    if (!(PLANNING_SLOT_PATTERNS as readonly string[]).includes(kind) || !patternSet.has(kind)) {
+    if (!(LEGACY_PLANNING_SLOT_PATTERNS as readonly string[]).includes(kind) || !patternSet.has(kind)) {
       throw new Error(`invalid subplan: pattern ${kind} is not allowed by the planning slot`)
     }
     if (typeof stage.id !== 'string' || !ID_RE.test(stage.id) || ids.has(stage.id)) throw new Error('invalid subplan: invalid or duplicate stage id')
@@ -651,7 +695,7 @@ export function compileSubplan(raw: unknown, grants: Grants, limits: PlanningSlo
     pipeline: { pattern: 'combined_pipeline', stages },
     result: raw.result,
   }
-  const compiled = compilePlan(synthetic, grants)
+  const compiled = compilePlan(synthetic, grants, { legacy: true })
   if (compiled.calls > limits.maxCalls) throw new Error(`invalid subplan: calls ${compiled.calls} exceed slot max_calls ${limits.maxCalls}`)
   if (compiled.calls > limits.parentMaxCalls) throw new Error(`invalid subplan: calls ${compiled.calls} exceed parent remaining budget ${limits.parentMaxCalls}`)
   const manifest = compiled.manifest
