@@ -56,11 +56,21 @@ describe('agent tools (AD unified catalog)', () => {
 
   it('agent_discover returns safe catalog with supported modes and no endpoint', async () => {
     const env = { DSH_EXECUTION_TENANT: 'default', DSH_EXECUTION_BASE_URL: 'http://ad.local', DSH_PLUGIN_TOKEN: 'plugin-token' }
+    const xdrItem: AgentCatalogItem = {
+      role: 'ext_xdr_alert_analyze_agent', agent_id: 'ext-xdr-alert-analyze-agent', name: 'XDR告警分析智能体',
+      description: '安全事件、告警分析', runtime_kind: 'builtin_acp',
+      use_when: [], avoid_when: [], builtin_skills: [], supported_modes: ['chat', 'delegate', 'workflow'],
+      jobs: [{
+        job_id: 'general_v1', job_revision: 1, name: '通用任务',
+        required_inputs: [], optional_inputs: [], outputs: [], skills: [], tools: [], read_only: true,
+      }],
+      available: true, unavailable_reasons: [],
+    }
     const called: string[] = []
     const send = (async (url: string) => {
       called.push(url)
       return respond(url, {}, {
-        '/execution/roles': () => ({ roles: {}, catalog: [catalogItem], catalog_revision: 'rev-1' }),
+        '/execution/roles': () => ({ roles: {}, catalog: [catalogItem, xdrItem], catalog_revision: 'rev-1' }),
       })
     }) as typeof fetch
     const pool = new AcpSessionPool({
@@ -78,6 +88,10 @@ describe('agent tools (AD unified catalog)', () => {
     expect(parsed.agents[0]).toMatchObject({ agent_id: 'intel-analyst', supported_modes: ['chat', 'delegate', 'workflow'] })
     expect(out.text).not.toContain('endpoint')
     expect(called.some(u => u.endsWith('/execution/roles'))).toBe(true)
+    const spaced = await discover.execute({ mode: 'chat', query: 'XDR 告警' }, toolContext()) as { text: string }
+    expect(JSON.parse(spaced.text).agents.map((a: any) => a.agent_id)).toEqual(['ext-xdr-alert-analyze-agent'])
+    const fullWidth = await discover.execute({ query: 'XDR　告警' }, toolContext()) as { text: string }
+    expect(JSON.parse(fullWidth.text).agents.map((a: any) => a.agent_id)).toEqual(['ext-xdr-alert-analyze-agent'])
   })
 
   it('buildDelegatePlan maps required inputs and keeps single-step dynamic plan', () => {

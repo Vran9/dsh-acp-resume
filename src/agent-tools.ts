@@ -214,17 +214,18 @@ export function agentTools(options: AgentToolsOptions): ToolDefinitionOf[] {
       const session = sessionOf(exec)
       const catalog = await fetchAgentCatalog(session, env, sendImpl)
       const query = typeof args.query === 'string' ? args.query.trim().toLowerCase() : ''
+      const terms = query.split(/[\s\u3000]+/).filter(Boolean)
       const mode = typeof args.mode === 'string' ? args.mode.trim() : ''
       const includeUnavailable = args.include_unavailable === true
       const agents = catalog.items
         .filter(item => includeUnavailable || item.available)
         .filter(item => !mode || item.supported_modes.includes(mode) || (item.supported_modes.length === 0 && mode === 'delegate'))
         .filter(item => {
-          if (!query) return true
+          if (terms.length === 0) return true
           const haystack = [item.role, item.agent_id, item.name, item.description, item.agent_role, item.category,
             ...item.use_when, ...item.avoid_when, ...item.jobs.map(j => `${j.job_id} ${j.name} ${j.description ?? ''}`)]
             .filter(Boolean).join(' ').toLowerCase()
-          return haystack.includes(query)
+          return terms.every(term => haystack.includes(term))
         })
         .map(safeAgentView)
       return { text: JSON.stringify({ catalog_revision: catalog.revision, count: agents.length, agents }) }
