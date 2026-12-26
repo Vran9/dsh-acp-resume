@@ -346,7 +346,7 @@ export async function planRequest(req: Request, session:string, env=process.env,
   }
   if(req.action==='status') {
     const status=await client.query(tenant,runId)
-    const safeGate=gate?Object.fromEntries(Object.entries(gate).filter(([k])=>k!=='proof')):undefined
+    const safeGate=gate?Object.fromEntries(Object.entries(gate).filter(([k])=>k!=='proof'&&k!=='artifacts')):undefined
     return {run_id:runId,status:status.status,run_status:data.status,generation:data.generation,decision:safeGate,blocked:status.blocked,controls:(status as any).controls,sync_error:status.syncError}
   }
   if(req.action==='start'){
@@ -430,6 +430,10 @@ export async function planRequest(req: Request, session:string, env=process.env,
     control.proof=gate.proof
   }
   if(gate?.kind==='human' && req.action==='resume' && (!control.proof || control.answer!=='approve'))throw new Error('verified human approval required')
+  if(req.action==='resume' && gate?.artifacts!==undefined){
+    if(!Array.isArray(gate.artifacts) || gate.artifacts.some((item: unknown)=>!item || typeof item!=='object' || Array.isArray(item))) throw new Error('invalid gate artifacts')
+    if(gate.artifacts.length>0) control.artifacts=gate.artifacts
+  }
   await client.signal(tenant,runId,control)
   return {status:'submitted',run_id:runId,decision_id:decisionId}
 }

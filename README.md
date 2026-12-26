@@ -466,7 +466,7 @@ templates:
 | `acp_team_list` | `roles: true` | 只读查看当前工作区团队角色分工及在本会话花名册中的状态 |
 | `acp_workflow` | `roles: true` 且 `workflow: true` | 按模板名、参数与可选 `meta` 执行多角色编排工作流；命中门控时返回 `suspended` |
 | `acp_workflow_resume` | `roles: true` 且 `workflow: true` | 恢复处于 `suspended` 的工作流，支持 `action`（`approve`/`reject`/`rerun`）、`choice`、`text`、`cardId` |
-| `acp_plan` | 始终注册（兼容控制入口） | 异步计划工具：`discover` / `preview` / `register` / `start` / `status` / `retry_report` / `resume` / `request_rework` / `cancel` / `pause`；校验冻结的 `dsh.plan/v1` 运行、角色授权与人工审批凭据，执行由 Temporal 持久化；`register` 缺省时自动读取当前聊天消息上下文；新计划支持 `member`、`parallel_channels`、`gate`、`verbatim_relay` 与受限 `planning_slot`，已冻结的旧计划按原语义回放 |
+| `acp_plan` | 始终注册（兼容控制入口） | 异步计划工具：`discover` / `preview` / `register` / `start` / `status` / `retry_report` / `resume` / `request_rework` / `cancel` / `pause`；校验冻结的 `dsh.plan/v1` 运行、角色授权与人工审批凭据，执行由 Temporal 持久化；`register` 缺省时自动读取当前聊天消息上下文；新计划支持 `member`、`parallel_channels`、`gate`、`verbatim_relay` 与受限 `planning_slot`，已冻结的旧计划按原语义回放；`resume` 自动绑定当前 gate 凭据并原样转发 AD 提供的通用 `artifacts`（见 [审批 gate 通用产物透传](docs/2026-12-26-gate-artifacts-forwarding.md)） |
 | `agent_discover` | `agentCatalog: true` | 查询 AD 统一智能体能力目录（专家、工作项、适用场景、`supported_modes`），不含端点 |
 | `agent_chat` | `agentCatalog: true` | 对话中单个专家协作的默认入口：通过 AD 直连支持 chat 的内置或托管专家，返回 `chat_id` 供追问，不启动 Temporal |
 | `agent_delegate` | `agentCatalog: true` | 单专家正式任务（非对话默认，仅限用户明确要求正式运行/审批/产物账本或长任务/重试恢复）：自动生成单步骤 `dsh.plan/v1`，自动绑定当前消息登记并启动 Temporal，返回 `run_id`；可选 `title`（模型生成 ≤20 字中文短标题，作为登记请求兄弟字段传给 AD 展示，不写入 plan）；失败不降级旧通道 |

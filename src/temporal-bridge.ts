@@ -81,6 +81,8 @@ export interface TemporalControlSignal {
   reason?: string
   answer?: string
   subplan?: TemporalSubplanSignal
+  /** Opaque, gate-bound evidence records from the trusted execution backend. */
+  artifacts?: unknown[]
 }
 
 export interface TemporalStartResult {

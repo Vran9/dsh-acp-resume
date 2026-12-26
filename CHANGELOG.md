@@ -2,6 +2,13 @@
 
 本文件记录每个版本对使用者可见的变化。格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/),版本号遵循语义化版本。
 
+## [1.11.2] - 2026-12-26
+
+### 加了
+- **审批 gate 通用产物透传**：`acp_plan resume` 读取本次从 AD 获取的受信任上下文 `decision.artifacts`，原样放入 Temporal control Signal 的 `artifacts` 字段；忽略模型入参中的 `artifacts`，非法结构 fail closed；`status` 安全投影隐藏 `proof` 与 `artifacts`。
+
+[1.11.2]: https://github.com/Tureen/dsh-acp-resume/compare/v1.11.1...v1.11.2
+
 ## [1.11.1] - 2026-12-25
 
 ### 改了

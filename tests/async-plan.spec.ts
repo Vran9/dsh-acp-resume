@@ -47,6 +47,32 @@ test('missing control ids bind to the fresh gate while explicit stale values sti
  expect(signal).toHaveBeenCalledWith('tenant','run',expect.objectContaining({action:'resume',expectedGeneration:2,gateId:'g'}))
  await expect(planRequest({action:'resume',runId:'run',gateId:'other'},'session',env,freshClient as any,product({status:'blocked',generation:2,decision}))).rejects.toThrow(/stale/)
 })
+test('human resume auto-binds trusted gate credentials and opaque artifacts',async()=>{
+ const artifacts=[{
+   artifact_key:'delivery_receipt',type:'delivery.receipt.v1',gate_id:'g',generation:2,digest:'d',card_id:'7',
+   summary:'submitted',ref:{plan_id:'dlv_1'},content:{state:'submitted'},
+ }]
+ const decision={gate_id:'g',card_id:'7',kind:'human',answered:true,answer:'approve',proof:'secret-proof',digest:'d',artifacts}
+ const signal=vi.fn(async()=>undefined)
+ const forged={
+   action:'resume',runId:'run',gateId:'g',cardId:'999',proof:'forged-proof',answer:'cancel',
+   artifacts:[{artifact_key:'forged'}],
+ }
+ const out=await planRequest(forged as any,'session',env,{...client,signal} as any,product({status:'blocked',generation:2,decision}))
+ expect(out).toMatchObject({status:'submitted',decision_id:'resume:run:g:2:7'})
+ expect(signal).toHaveBeenCalledTimes(1)
+ const control=signal.mock.calls[0][2] as any
+ expect(control).toMatchObject({gateId:'g',expectedGeneration:2,cardId:'7',answer:'approve',proof:'secret-proof'})
+ expect(control.artifacts).toEqual(artifacts)
+
+ const invalidSignal=vi.fn(async()=>undefined)
+ await expect(planRequest(
+   {action:'resume',runId:'run'},'session',env,{...client,signal:invalidSignal} as any,
+   product({status:'blocked',generation:2,decision:{...decision,artifacts:['not-an-object']}}),
+ )).rejects.toThrow(/invalid gate artifacts/)
+ expect(invalidSignal).not.toHaveBeenCalled()
+})
+
 test('wrong owner, mutable start, unapproved write, unknown data and cycle fail closed',async()=>{
  await expect(planRequest({action:'start',runId:'run'},'other',env,client,product())).rejects.toThrow(/untrusted/)
  await expect(planRequest({action:'start',runId:'run',plan:'replacement'},'session',env,client,product())).rejects.toThrow(/replace/)
@@ -71,14 +97,17 @@ test('dynamic chat registration uses configurable/default backend URL and preser
 })
 
 test('status returns fresh decision without approval proof and never exposes grants', async () => {
-  const decision = { gate_id: 'g', card_id: '7', kind: 'human', answered: true, answer: 'approve', proof: 'secret-proof', digest: 'd' }
+  const decision = { gate_id: 'g', card_id: '7', kind: 'human', answered: true, answer: 'approve', proof: 'secret-proof', digest: 'd',
+    artifacts: [{ artifact_key: 'delivery_receipt', type: 'delivery.receipt.v1', summary: 'submitted-secret-summary' }] }
   const query = vi.fn(async () => ({ status: 'blocked', generation: 2, blocked: { gateId: 'g', kind: 'human', memberId: 'm', stepKey: 'm', role: 'r', reason: 'wait', resumeStatus: 'blocked' }, syncError: '' }))
   const statusClient = { ...client, query }
   const out = await planRequest({ action: 'status', runId: 'run' }, 'session', env, statusClient as any, product({ status: 'blocked', generation: 2, decision }))
   expect(out).toMatchObject({ status: 'blocked', run_status: 'blocked', generation: 2 })
   expect((out as any).decision.proof).toBeUndefined()
+  expect((out as any).decision.artifacts).toBeUndefined()
   expect((out as any).decision.card_id).toBe('7')
   expect(JSON.stringify(out)).not.toContain('secret-proof')
+  expect(JSON.stringify(out)).not.toContain('submitted-secret-summary')
 })
 
 test('coordinator session can read/control a chat run but cannot start it', async () => {
